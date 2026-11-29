@@ -738,9 +738,18 @@ body {
   border-color: var(--accent);
 }
 
+.dash-grid.dash-grid-race {
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+}
+
 .race-panel {
   flex-shrink: 0;
-  margin-bottom: 10px;
+}
+
+.race-panel .panel-head {
+  height: 28px;
+  padding: 0 9px;
 }
 
 .dash-grid.dash-grid-2 {
@@ -792,9 +801,9 @@ body {
 
 .race-cards-unified {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
-  padding: 8px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding: 6px;
 }
 
 .race-card {
@@ -802,7 +811,7 @@ body {
   border: 1px solid var(--border);
   border-left: 3px solid var(--accent);
   border-radius: var(--radius);
-  padding: 8px 10px;
+  padding: 5px 6px;
   cursor: pointer;
   transition: border-color 0.12s ease, background 0.12s ease;
   min-width: 0;
@@ -821,37 +830,42 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 6px;
+  gap: 3px;
 }
 
 .race-who {
   display: flex;
   align-items: baseline;
-  gap: 5px;
+  gap: 3px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .race-player {
   font-weight: 700;
-  font-size: 12.5px;
+  font-size: 11px;
+  line-height: 1.25;
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  flex-shrink: 0;
+  max-width: 78%;
 }
 
 .race-team {
-  font-size: 11px;
+  font-size: 9.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .race-rem {
   font-family: var(--mono);
   font-weight: 700;
-  font-size: 12px;
+  font-size: 10.5px;
   color: var(--accent);
   flex-shrink: 0;
 }
@@ -860,41 +874,48 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
-  margin-top: 4px;
-  font-size: 11px;
+  gap: 3px;
+  margin-top: 2px;
+  font-size: 9.5px;
+  min-width: 0;
+}
+
+.race-card .tag {
+  font-size: 9.5px;
+  padding: 0 4px;
+  line-height: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.race-card .prog-wrap {
+  height: 3px;
+  margin: 3px 0 2px;
 }
 
 .race-foot {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  gap: 3px;
+  font-size: 9.5px;
   color: var(--text-muted);
   white-space: nowrap;
+}
+
+.race-foot > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
 }
 
 .race-eta {
   color: var(--accent);
   font-weight: 600;
   white-space: nowrap;
-}
-
-.race-panel {
   flex-shrink: 0;
-  margin-bottom: 10px;
-}
-
-.dash-grid.dash-grid-2 {
-  grid-template-columns: 1.55fr 1fr;
-  align-items: stretch;
-}
-
-.dash-table-tall {
-  height: 410px;
-  min-height: 410px;
-  max-height: 410px;
 }
 
 .almanac-grid {
@@ -1178,8 +1199,11 @@ body {
   flex-shrink: 0;
 }
 
-@media (max-width: 1180px) {
-  .race-cards-unified { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+@media (max-width: 1080px) {
+  .dash-grid.dash-grid-race,
+  .dash-grid.dash-grid-2 {
+    grid-template-columns: 1fr;
+  }
 }
 
 /* ---------- Toolbar Strip above Tables ---------- */

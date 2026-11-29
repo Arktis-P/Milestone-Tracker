@@ -1772,7 +1772,7 @@ def api_dashboard_highlights(
             c["player_name"] = loc_p(c["player_name"])
             c["team_name"] = loc_t(c["team_name"])
 
-        imminent_career = [c for c in all_cd if c["scope"] == "career"][:8]
+        imminent_career = [c for c in all_cd if c["scope"] == "career"][:9]
         # Major season milestones (200H, 30/40/50HR, 100RBI, 100R, 40SB, 180/200IP, 200K, 15/20W, 30/40SV)
         major_season = [
             c for c in all_cd
@@ -1888,7 +1888,7 @@ def api_dashboard_highlights(
             combined.append(item)
     combined.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
 
-    active_streaks = get_active_streaks(sid, league_id=league_id, team_id=team_id, limit=8)
+    active_streaks = get_active_streaks(sid, league_id=league_id, team_id=team_id, limit=9)
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
         for s in active_streaks:
@@ -1898,7 +1898,7 @@ def api_dashboard_highlights(
     return {
         "imminent_career": imminent_career,
         "major_season": major_season,
-        "race_cards": combined[:8],
+        "race_cards": combined[:9],
         "active_streaks": active_streaks,
     }
 

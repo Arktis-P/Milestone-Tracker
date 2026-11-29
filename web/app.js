@@ -519,7 +519,7 @@ async function loadDashboard() {
             <span class="tag ${tagCls}">${esc(x.label)}</span>
             <span class="mono muted">${Math.round(x.progress_pct)}%</span>
           </div>
-          <div class="prog-wrap" style="margin:6px 0 5px;"><div class="prog-fill ${x.progress_pct >= 95 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
+          <div class="prog-wrap"><div class="prog-fill ${x.progress_pct >= 95 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
           <div class="race-foot">
             <span class="mono">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</span>
             <span class="race-eta">${esc(x.pace_text || "")}</span>
@@ -548,9 +548,9 @@ async function loadDashboard() {
             <span class="tag ${tagCls}">${esc(x.label)}</span>
             <span class="mono muted">${Math.round(x.progress_pct)}%</span>
           </div>
-          <div class="prog-wrap" style="margin:6px 0 5px;"><div class="prog-fill ${x.progress_pct >= 85 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
+          <div class="prog-wrap"><div class="prog-fill ${x.progress_pct >= 85 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
           <div class="race-foot">
-            <span class="mono">${esc(x.target_label)}</span>
+            <span class="mono" title="${esc(x.target_label)}">${esc((x.target_label || "").replace(/^다음 목표\s*/, "목표 "))}</span>
             <span class="race-eta">${esc(x.last_date || "")}</span>
           </div>
         </div>`;
