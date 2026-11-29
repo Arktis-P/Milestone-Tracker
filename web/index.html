@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="ko" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>OOTP 27 Milestone Tracker</title>
+  <script>
+    try {
+      var savedTheme = localStorage.getItem("ootp_tracker_theme");
+      if (savedTheme === "dark" || savedTheme === "light") {
+        document.documentElement.setAttribute("data-theme", savedTheme);
+      }
+    } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Single Compact Top Utility Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <path d="M5.6 7.5c2.2 2.2 2.2 6.8 0 9"/>
+              <path d="M18.4 7.5c-2.2 2.2-2.2 6.8 0 9"/>
+            </svg>
+          </div>
+          <span class="brand-title">OOTP 27 DB</span>
+        </div>
+
+        <select id="saveSelect" class="ctrl-select" title="OOTP 세이브"></select>
+        <select id="leagueFilter" class="ctrl-select" title="리그 선택"></select>
+        <select id="myTeamSelect" class="ctrl-select" title="내 팀 선택">
+          <option value="">내 팀 미지정</option>
+        </select>
+
+        <div class="segmented" role="group" aria-label="조회 범위">
+          <button id="scopeMyTeamBtn" class="seg-btn" data-scope="team">내 팀</button>
+          <button id="scopeLeagueBtn" class="seg-btn active" data-scope="league">리그 전체</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <span id="watchBadge" class="watch-pill">
+          <span class="watch-dot"></span>
+          <span id="watchBadgeText">대기</span>
+        </span>
+        <button id="btnSync" class="btn btn-primary">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+          </svg>
+          <span id="btnSyncLabel">동기화</span>
+        </button>
+        <button id="btnVerifyExport" class="btn btn-secondary" title="OOTP import_export 폴더의 최신 스탯 파일(.txt)을 불러와 통산 기준선과 시즌 기록을 검증·갱신합니다">스탯 파일 갱신</button>
+        <div class="v-sep"></div>
+        <button id="btnThemeToggle" class="btn btn-secondary btn-theme-fixed" title="라이트 / 다크 모드 전환">
+          <svg id="themeIconSun" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
+            <circle cx="12" cy="12" r="4"/>
+            <path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/>
+            <path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+          </svg>
+          <svg id="themeIconMoon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+          <span id="themeLabel">다크</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Desktop Workspace: Left Nav Rail + Main Content -->
+    <div class="workspace">
+      <aside class="sidebar">
+        <div class="nav-groups">
+          <div>
+            <div class="nav-group-label">Overview</div>
+            <button class="nav-item active" data-tab="dashboard">
+              <span>대시보드</span>
+            </button>
+          </div>
+
+          <div>
+            <div class="nav-group-label">Records</div>
+            <button class="nav-item" data-tab="milestones">
+              <span>마일스톤</span>
+              <span class="nav-count" id="navCntMilestones">-</span>
+            </button>
+          </div>
+
+          <div>
+            <div class="nav-group-label">Database</div>
+            <button class="nav-item" data-tab="players">
+              <span>선수 DB</span>
+              <span class="nav-count" id="navCntPlayers">-</span>
+            </button>
+            <button class="nav-item" data-tab="almanac">
+              <span>시즌 연감</span>
+            </button>
+            <button class="nav-item" data-tab="events">
+              <span>리그 연대기</span>
+              <span class="nav-count" id="navCntEvents">-</span>
+            </button>
+          </div>
+
+          <div>
+            <div class="nav-group-label">System</div>
+            <button class="nav-item" data-tab="settings">
+              <span>설정</span>
+              <span class="nav-count nav-count-warn" id="navCntUnloc" style="display:none;" title="미등록 신규 이름">0</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="db-meta-row"><span>세이브</span><span class="db-meta-val" id="metaSaveName">-</span></div>
+          <div class="db-meta-row"><span>인게임 최신</span><span class="db-meta-val" id="metaLatestActivity">-</span></div>
+          <div class="db-meta-row"><span>최근 경기</span><span class="db-meta-val" id="metaLatestDate">-</span></div>
+          <div class="db-meta-row"><span>최근 동기화</span><span class="db-meta-val" id="metaLastSynced">-</span></div>
+          <div class="db-meta-row"><span>조회 범위</span><span class="db-meta-val" id="metaScope">MLB 전체</span></div>
+          <div class="db-meta-row"><span>표기 언어</span><span class="db-meta-val" id="metaLang">한글</span></div>
+          <div class="db-meta-row"><span>기준선</span><span class="db-meta-val" id="metaBaseline">-</span></div>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <!-- 1. DASHBOARD -->
+        <section id="tab-dashboard" class="tab-panel active">
+          <div id="seasonEndBanner" class="season-end-banner hidden"></div>
+          <div class="kpi-strip" id="kpiGrid"></div>
+
+          <div class="panel race-panel">
+            <div class="panel-head">
+              <h2>임박한 마일스톤 레이스 (통산 · 주요 시즌)</h2>
+              <span class="panel-meta">TOP 8 · 페이스 기반 예상일</span>
+            </div>
+            <div class="race-cards-unified" id="dashUnifiedRace"></div>
+          </div>
+
+          <div class="panel race-panel">
+            <div class="panel-head">
+              <h2>현재 진행 중인 연속 기록 (HOT STREAKS)</h2>
+              <span class="panel-meta">TOP 8 · 정규시즌 진행 중</span>
+            </div>
+            <div class="race-cards-unified" id="dashActiveStreaks"></div>
+          </div>
+
+          <div class="dash-grid dash-grid-2">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>최근 달성 마일스톤 (통산 · 시즌 · 경기)</h2>
+                <span class="panel-meta">LATEST 15</span>
+              </div>
+              <div class="table-scroll dash-table-tall">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>달성일</th>
+                      <th>등급</th>
+                      <th>구분</th>
+                      <th>선수 / 팀</th>
+                      <th>마일스톤</th>
+                      <th>상대 / 상세</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dashMilestonesBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>최근 구단 · 리그 이력 (수상 · 트레이드 · FA · 은퇴)</h2>
+                <span class="panel-meta">LATEST 15</span>
+              </div>
+              <div class="table-scroll dash-table-tall">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th style="width:82px;">날짜</th>
+                      <th style="width:74px;">구분</th>
+                      <th style="width:110px;">선수 / 팀</th>
+                      <th>상세 내용</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dashEventsBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 2. UNIFIED MILESTONES PAGE -->
+        <section id="tab-milestones" class="tab-panel">
+          <div class="toolbar-strip">
+            <div class="toolbar-left">
+              <div class="subtab-group" data-group="milestones">
+                <button class="subtab-btn active" data-subtab="ms-all">전체 마일스톤</button>
+                <button class="subtab-btn" data-subtab="ms-countdown">카운트다운</button>
+                <button class="subtab-btn" data-subtab="ms-preseason">프리시즌 예측</button>
+              </div>
+              <input id="msSearch" class="ctrl-input" placeholder="선수, 팀, 마일스톤, 상대 검색" />
+              <button id="btnAddManualMs" class="btn btn-primary">+ 기록 추가</button>
+            </div>
+            <div class="toolbar-right">
+              <span class="muted" style="font-size:11px;">셀 더블클릭 · F2/Enter 편집</span>
+              <span class="panel-meta" id="msRowCount">0 rows</span>
+            </div>
+          </div>
+
+          <!-- Unified Filter Button Bars -->
+          <div id="msFilterBars" class="toolbar-strip" style="padding:5px 10px; gap:12px;">
+            <div class="filter-row">
+              <span class="filter-label">시즌</span>
+              <select id="msSeasonFilter" class="ctrl-select" style="min-width:96px;">
+                <option value="">전체 시즌</option>
+              </select>
+            </div>
+            <div class="filter-row">
+              <span class="filter-label">구분</span>
+              <div class="chip-bar" id="msScopeChips">
+                <button class="chip active" data-scope="">전체</button>
+                <button class="chip" data-scope="career">통산</button>
+                <button class="chip" data-scope="season">시즌</button>
+                <button class="chip" data-scope="streak">연속</button>
+                <button class="chip" data-scope="postseason">포스트시즌</button>
+                <button class="chip" data-scope="game">경기</button>
+                <button class="chip" data-scope="history">이력 (수상·이적·부상)</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <span class="filter-label">대상</span>
+              <div class="chip-bar" id="msSubjectChips">
+                <button class="chip active" data-subject="">전체</button>
+                <button class="chip" data-subject="batting">타자</button>
+                <button class="chip" data-subject="pitching">투수</button>
+                <button class="chip" data-subject="team">팀</button>
+              </div>
+            </div>
+            <div class="filter-row">
+              <span class="filter-label">등급</span>
+              <div class="chip-bar" id="msTierChips">
+                <button class="chip active" data-tier="">전체</button>
+                <button class="chip" data-tier="legendary">Legendary</button>
+                <button class="chip" data-tier="epic">Epic</button>
+                <button class="chip" data-tier="rare">Rare</button>
+                <button class="chip" data-tier="common">Common</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="subtab-ms-all" class="subtab-panel active">
+            <div class="table-scroll bordered" style="max-height: calc(100vh - 196px);">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>날짜</th>
+                    <th>등급</th>
+                    <th>구분</th>
+                    <th>대상</th>
+                    <th>선수 / 팀</th>
+                    <th>소속팀</th>
+                    <th>마일스톤</th>
+                    <th>상대</th>
+                    <th>상세 기록 / 상황</th>
+                    <th style="width:46px;">편집</th>
+                  </tr>
+                </thead>
+                <tbody id="msUnifiedBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="subtab-ms-countdown" class="subtab-panel">
+            <div class="table-scroll bordered vh-table">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>등급</th>
+                    <th>리그</th>
+                    <th>선수</th>
+                    <th>팀</th>
+                    <th>목표 마일스톤</th>
+                    <th class="num">현재 / 목표</th>
+                    <th class="num">잔여</th>
+                    <th style="width: 150px;">진행률</th>
+                    <th style="width: 135px;">달성 예상 (페이스)</th>
+                  </tr>
+                </thead>
+                <tbody id="msCountdownBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div id="subtab-ms-preseason" class="subtab-panel">
+            <div class="notice-inline">
+              최근 시즌 페이스를 기준으로 다음 시즌 통산 마일스톤 달성 유력 선수를 추정합니다. (상단 <b>Export 기준선</b> 1회 실행 시 과거 통산 스탯 반영)
+            </div>
+            <div class="table-scroll bordered" style="max-height: calc(100vh - 190px);">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>등급</th>
+                    <th>리그</th>
+                    <th>선수</th>
+                    <th>팀</th>
+                    <th>예상 마일스톤</th>
+                    <th class="num">현재 통산</th>
+                    <th class="num">잔여</th>
+                    <th class="num">연간 페이스</th>
+                    <th class="num">가능성</th>
+                  </tr>
+                </thead>
+                <tbody id="msPreseasonBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3. PLAYERS DATABASE -->
+        <section id="tab-players" class="tab-panel">
+          <div class="toolbar-strip">
+            <div class="toolbar-left">
+              <input id="playerSearch" class="ctrl-input" placeholder="한글/영문 선수명 또는 팀명 검색" />
+              <label class="checkbox-label">
+                <input type="checkbox" id="retiredOnlyCheck" /> 은퇴 선수만
+              </label>
+            </div>
+            <div class="toolbar-right">
+              <span class="panel-meta" id="playersRowCount">0 rows</span>
+            </div>
+          </div>
+
+          <div class="split-pane">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>선수 목록</h2>
+                <span class="panel-meta">리그별 단독 합산</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>ID</th>
+                      <th>선수</th>
+                      <th>팀</th>
+                      <th>상태</th>
+                      <th class="num">H / HR</th>
+                      <th class="num">W / K</th>
+                      <th>기록</th>
+                    </tr>
+                  </thead>
+                  <tbody id="playersBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>선수 상세 레코드</h2>
+                <span class="panel-meta" id="playerDetailMeta">선택 대기</span>
+              </div>
+              <div class="detail-scroll" id="playerDetailPanel">
+                <div class="empty-state">좌측 테이블에서 선수를 선택하면 은퇴 후에도 영구 보존되는 커리어 기록을 확인할 수 있습니다.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 3.5 SEASON ALMANAC (Category-based Multi-Season Archive) -->
+        <section id="tab-almanac" class="tab-panel">
+          <div class="toolbar-strip">
+            <div class="toolbar-left">
+              <div class="chip-bar" id="almanacCategoryChips">
+                <button class="chip active" data-cat="major_awards">주요 개인상 (MVP·사이영·신인왕)</button>
+                <button class="chip" data-cat="champions">우승 · 포스트시즌</button>
+                <button class="chip" data-cat="all_star">올스타</button>
+                <button class="chip" data-cat="titles_batting">타격 타이틀</button>
+                <button class="chip" data-cat="titles_pitching">투수 타이틀</button>
+                <button class="chip" data-cat="pos_awards">포지션별 수상</button>
+                <button class="chip" data-cat="highlights">진기록 · 클럽</button>
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <span class="panel-meta" id="almanacMeta">시즌 연감</span>
+            </div>
+          </div>
+          <div class="detail-scroll" id="almanacBody" style="flex:1;padding:0;overflow-y:auto;">
+            <div class="empty-state">시즌 연감 데이터를 불러오는 중...</div>
+          </div>
+        </section>
+
+        <!-- 4. LEAGUE CHRONICLE (Full Raw News & Articles) -->
+        <section id="tab-events" class="tab-panel">
+          <div class="toolbar-strip">
+            <div class="toolbar-left">
+              <div class="chip-bar" id="eventChips"></div>
+            </div>
+            <div class="toolbar-right">
+              <input id="eventSearch" class="ctrl-input" placeholder="트레이드, FA, 수상, 부상 검색" />
+              <span class="panel-meta" id="eventsRowCount">0 rows</span>
+            </div>
+          </div>
+
+          <div class="split-pane" style="grid-template-columns: 1.35fr 0.85fr;">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>전체 리그 뉴스 · 이벤트 원문 (OOTP 저장 시 갱신)</h2>
+                <span class="panel-meta">최신 메시지순</span>
+              </div>
+              <div class="table-scroll">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th class="num">MSG</th>
+                      <th>분류</th>
+                      <th>리그</th>
+                      <th>제목</th>
+                    </tr>
+                  </thead>
+                  <tbody id="eventsBody"></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>메시지 원문</h2>
+                <span class="panel-meta" id="eventDetailMeta">선택 대기</span>
+              </div>
+              <div class="detail-scroll" id="eventDetailPanel">
+                <div class="empty-state">좌측 로그에서 항목을 선택하면 원문을 표시합니다.</div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. SETTINGS (Rules, Korean Localization, Teams & Leagues) -->
+        <section id="tab-settings" class="tab-panel">
+          <div class="toolbar-strip">
+            <div class="toolbar-left">
+              <div class="subtab-group" data-group="settings">
+                <button class="subtab-btn active" data-subtab="set-rules">마일스톤 기준 · 표시</button>
+                <button class="subtab-btn" data-subtab="set-loc">한글 표기 (로컬라이제이션) <span id="locUnlocSubBadge" class="subtab-badge hidden">0</span></button>
+                <button class="subtab-btn" data-subtab="set-teams">세이브 · 리그 · 팀 관리</button>
+              </div>
+            </div>
+            <div class="toolbar-right">
+              <span class="panel-meta" id="settingsMeta">전역 설정</span>
+            </div>
+          </div>
+
+          <!-- Settings Subtab 1: Milestone Rules (Grouped Accordion + Interval Generator) -->
+          <div id="subtab-set-rules" class="subtab-panel active">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>구간 일괄 생성기 (시작값 · 간격 · 등급 자동 배정)</h2>
+                <span class="panel-meta">Common → Rare → Epic → Legendary 자동 단계 배정</span>
+              </div>
+              <form id="ruleGenForm" class="rule-form">
+                <select id="genScope" class="ctrl-select">
+                  <option value="career">통산</option>
+                  <option value="season">시즌</option>
+                  <option value="streak">연속 (정규)</option>
+                  <option value="ps_career">PS 통산</option>
+                  <option value="ps_season">단일 PS</option>
+                  <option value="ps_streak">연속 (PS)</option>
+                  <option value="game">경기</option>
+                </select>
+                <select id="genStatType" class="ctrl-select">
+                  <option value="batting">타자</option>
+                  <option value="pitching">투수</option>
+                  <option value="team">팀</option>
+                </select>
+                <select id="genStatKey" class="ctrl-select">
+                  <option value="h">안타 (H)</option>
+                  <option value="hr">홈런 (HR)</option>
+                  <option value="rbi">타점 (RBI)</option>
+                  <option value="r">득점 (R)</option>
+                  <option value="sb">도루 (SB)</option>
+                  <option value="bb">볼넷 (BB)</option>
+                  <option value="g">경기수 (G)</option>
+                  <option value="gs">선발 (GS)</option>
+                  <option value="ip">이닝 (IP)</option>
+                  <option value="w">승리 (W)</option>
+                  <option value="sv">세이브 (SV)</option>
+                  <option value="hld">홀드 (HLD)</option>
+                  <option value="k">탈삼진 (K)</option>
+                  <option value="streak_h">연속 경기 안타</option>
+                  <option value="streak_hr">연속 경기 홈런</option>
+                  <option value="streak_ob">연속 경기 출루</option>
+                  <option value="streak_w">연승</option>
+                  <option value="streak_sv">연속 세이브</option>
+                  <option value="streak_qs">연속 QS</option>
+                </select>
+                <input id="genStart" type="number" class="ctrl-input" style="width:82px;min-width:74px;" placeholder="시작값" required />
+                <input id="genStep" type="number" class="ctrl-input" style="width:76px;min-width:68px;" placeholder="간격" required />
+                <input id="genMax" type="number" class="ctrl-input" style="width:82px;min-width:74px;" placeholder="최대값" required />
+                <input id="genCdMargin" type="number" class="ctrl-input" style="width:106px;min-width:96px;" placeholder="카운트다운 여유" title="예: 50 입력 시 1000안타는 950부터 카운트다운" />
+                <input id="genPrefix" type="text" class="ctrl-input" style="width:92px;min-width:82px;" placeholder="접두사 (통산 )" />
+                <input id="genSuffix" type="text" class="ctrl-input" style="width:82px;min-width:72px;" placeholder="접미사 (안타)" />
+                <button type="submit" class="btn btn-primary">구간 일괄 생성</button>
+              </form>
+
+              <details class="rule-single-details">
+                <summary>단일 규칙 직접 추가 (고급 · 배타 그룹 지정)</summary>
+                <form id="ruleForm" class="rule-form" style="border-top:1px solid var(--border-subtle);">
+                  <select id="ruleScope" class="ctrl-select">
+                    <option value="career">통산</option>
+                    <option value="season">시즌</option>
+                    <option value="streak">연속 (정규)</option>
+                    <option value="ps_career">PS 통산</option>
+                    <option value="ps_season">단일 PS</option>
+                    <option value="ps_streak">연속 (PS)</option>
+                    <option value="game">경기</option>
+                  </select>
+                  <select id="ruleStatType" class="ctrl-select">
+                    <option value="batting">타자</option>
+                    <option value="pitching">투수</option>
+                    <option value="team">팀</option>
+                  </select>
+                  <select id="ruleStatKey" class="ctrl-select">
+                    <option value="g">경기수 (G)</option>
+                    <option value="h">안타 (H)</option>
+                    <option value="hr">홈런 (HR)</option>
+                    <option value="rbi">타점 (RBI)</option>
+                    <option value="r">득점 (R)</option>
+                    <option value="sb">도루 (SB)</option>
+                    <option value="bb">볼넷 (BB)</option>
+                    <option value="avg">타율 (AVG×1000)</option>
+                    <option value="obp">출루율 (OBP×1000)</option>
+                    <option value="ops">OPS (OPS×1000)</option>
+                    <option value="gs">선발등판 (GS)</option>
+                    <option value="ip">이닝 (IP)</option>
+                    <option value="w">승리 (W)</option>
+                    <option value="hld">홀드 (HLD)</option>
+                    <option value="sv">세이브 (SV)</option>
+                    <option value="k">탈삼진 (K)</option>
+                    <option value="era">ERA (ERA×100)</option>
+                    <option value="fip">FIP (FIP×100)</option>
+                  </select>
+                  <input id="ruleThreshold" type="number" class="ctrl-input" style="min-width:86px;width:96px;" placeholder="달성 기준" required />
+                  <input id="ruleCountdownStart" type="number" class="ctrl-input" style="min-width:100px;width:112px;" placeholder="카운트다운 시작" />
+                  <select id="ruleTier" class="ctrl-select">
+                    <option value="common">Common</option>
+                    <option value="rare">Rare</option>
+                    <option value="epic">Epic</option>
+                    <option value="legendary">Legendary</option>
+                  </select>
+                  <input id="ruleLabel" type="text" class="ctrl-input" style="min-width:150px;" placeholder="표시 이름 (예: 통산 2,500안타)" required />
+                  <input id="ruleGroupKey" type="text" class="ctrl-input" style="min-width:95px;width:105px;" placeholder="그룹키(선택)" />
+                  <button type="submit" class="btn btn-primary">규칙 추가</button>
+                </form>
+              </details>
+            </div>
+
+            <div class="toolbar-strip" style="padding:5px 10px;flex-wrap:wrap;gap:6px;">
+              <div class="toolbar-left" style="gap:6px;flex-wrap:wrap;">
+                <div class="chip-bar" id="ruleScopeChips">
+                  <button class="chip active" data-rscope="">전체 항목</button>
+                  <button class="chip" data-rscope="career">통산</button>
+                  <button class="chip" data-rscope="season">시즌</button>
+                  <button class="chip" data-rscope="streak">연속</button>
+                  <button class="chip" data-rscope="postseason">포스트시즌</button>
+                  <button class="chip" data-rscope="game">경기</button>
+                </div>
+                <input id="ruleSearch" class="ctrl-input" style="width:170px;" placeholder="항목 · 라벨 검색" />
+              </div>
+              <div class="toolbar-right" style="gap:6px;">
+                <button type="button" class="btn btn-xs btn-secondary" onclick="expandAllRuleGroups(true)">전체 펼치기</button>
+                <button type="button" class="btn btn-xs btn-secondary" onclick="expandAllRuleGroups(false)">전체 접기</button>
+                <span class="panel-meta" id="rulesRowCount">0 rules</span>
+              </div>
+            </div>
+
+            <div class="notice-inline">
+              체크박스로 <b>화면 표시 / 숨김</b>을 즉시 전환할 수 있습니다. 숨김 처리해도 내부 DB에는 계속 기록되며, 언제든 다시 체크하면 바로 표시됩니다.
+            </div>
+
+            <div class="rules-grouped-wrap" id="msRulesGrouped"></div>
+          </div>
+
+          <!-- Settings Subtab 2: Korean Localization -->
+          <div id="subtab-set-loc" class="subtab-panel">
+            <div class="toolbar-strip" style="flex-wrap:wrap;gap:6px;">
+              <div class="toolbar-left" style="flex-wrap:wrap;gap:6px;">
+                <label class="checkbox-label" style="font-weight:600;color:var(--text);">
+                  <input type="checkbox" id="useKoreanNamesCheck" checked /> 앱 전체 한글 표기
+                </label>
+                <div class="v-sep"></div>
+                <div class="chip-bar" id="locSourceChips">
+                  <button class="chip active" data-lsource="auto">미등록 신규 <span id="locChipAutoCnt" class="chip-cnt"></span></button>
+                  <button class="chip" data-lsource="">전체</button>
+                  <button class="chip" data-lsource="curated">사전 등록</button>
+                  <button class="chip" data-lsource="manual">수동 확정</button>
+                </div>
+                <div class="v-sep"></div>
+                <div class="chip-bar" id="locTypeChips">
+                  <button class="chip active" data-ltype="">전체</button>
+                  <button class="chip" data-ltype="team">팀</button>
+                  <button class="chip" data-ltype="player">선수</button>
+                </div>
+                <label class="checkbox-label" title="현재 활성 세이브에 등장한 선수/팀만 표시">
+                  <input type="checkbox" id="locActiveOnlyCheck" checked /> 현재 세이브만
+                </label>
+                <input id="locSearch" class="ctrl-input" placeholder="영문명 또는 한글명 검색" />
+              </div>
+              <div class="toolbar-right" style="gap:6px;">
+                <button id="btnDownloadUnlocCsv" class="btn btn-secondary" title="미등록 신규 이름 목록을 CSV 파일로 다운로드">미등록 CSV 내보내기</button>
+                <button id="btnOpenBulkLocModal" class="btn btn-secondary" title="CSV / TXT / JSON으로 한글 표기 일괄 등록">CSV · JSON 일괄 등록</button>
+                <button id="btnRebuildLoc" class="btn btn-secondary">자동 수집 · 갱신</button>
+                <span class="panel-meta" id="locRowCount">0 rows</span>
+              </div>
+            </div>
+
+            <div class="notice-inline" id="locNoticeBar">
+              사전에 없는 신규 이름은 기계 음차 없이 <b>영문 원명 그대로</b> 표시되며, 자동으로 <b>미등록 신규</b> 목록(<code>data/unlocalized_names.csv</code> · <code>.json</code>)에 수집됩니다. 표기를 입력 후 <b>Enter</b>로 확정하거나 CSV/JSON으로 일괄 반영할 수 있습니다.
+            </div>
+
+            <div class="table-scroll bordered" style="max-height: calc(100vh - 255px);">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width:58px;">구분</th>
+                    <th>영문 원명</th>
+                    <th>소속 / 정보</th>
+                    <th>원어 분류</th>
+                    <th>한글 표기 (Enter 저장)</th>
+                    <th style="width:90px;">상태</th>
+                    <th style="width:66px;">저장</th>
+                  </tr>
+                </thead>
+                <tbody id="locTableBody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Settings Subtab 3: Saves Dir, Teams & Leagues -->
+          <div id="subtab-set-teams" class="subtab-panel">
+            <div class="panel" style="margin-bottom:8px;">
+              <div class="panel-head">
+                <h2>OOTP 세이브 폴더 위치 (<code>.lg</code> 폴더 상위 경로)</h2>
+                <span class="panel-meta" id="savesDirStatus">기본 위치</span>
+              </div>
+              <div class="rule-form" style="gap:6px;">
+                <input id="savesDirInput" type="text" class="ctrl-input" style="flex:1;min-width:280px;font-family:var(--mono);" placeholder="예: C:\Users\...\OOTP Baseball 27\saved_games" />
+                <button type="button" id="btnBrowseSavesDir" class="btn btn-secondary">폴더 찾아보기</button>
+                <button type="button" id="btnApplySavesDir" class="btn btn-primary">경로 적용</button>
+                <button type="button" id="btnResetSavesDir" class="btn btn-secondary">기본 위치 복원</button>
+              </div>
+            </div>
+
+            <div class="dash-grid">
+              <div class="panel">
+                <div class="panel-head">
+                  <h2>추적 리그 관리</h2>
+                  <span class="panel-meta">마이너·퓨처스 기본 제외</span>
+                </div>
+                <div class="table-scroll" style="max-height: calc(100vh - 180px);">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th class="num">ID</th>
+                        <th>리그명</th>
+                        <th>약어</th>
+                        <th class="num">팀</th>
+                        <th class="num">경기</th>
+                        <th>추적</th>
+                      </tr>
+                    </thead>
+                    <tbody id="leaguesManageBody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="panel">
+                <div class="panel-head">
+                  <h2>감지된 팀 DB (신생팀 자동 추적 · 개막 전 사전 등록)</h2>
+                  <span class="panel-meta" id="teamsRowCount">0 rows</span>
+                </div>
+                <form id="manualTeamForm" class="rule-form" style="border-bottom:1px solid var(--border);background:var(--surface-subtle);">
+                  <span class="filter-label">신생팀 사전 등록</span>
+                  <input id="manualTeamName" type="text" class="ctrl-input" style="min-width:190px;" placeholder="영문 팀명 (예: Nashville Stars)" required />
+                  <button type="submit" class="btn btn-xs btn-primary">사전 등록 + 내 팀 지정</button>
+                  <span class="muted" style="font-size:11px;">경기/뉴스 발생 시 실제 OOTP 팀 ID와 자동 병합</span>
+                </form>
+                <div class="table-scroll" style="max-height: calc(100vh - 220px);">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th class="num">ID</th>
+                        <th>리그</th>
+                        <th>팀명</th>
+                        <th>구분</th>
+                        <th class="num">경기</th>
+                        <th class="num">진기록</th>
+                        <th>내 팀</th>
+                      </tr>
+                    </thead>
+                    <tbody id="teamsBody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Manual Add / Edit Milestone Modal -->
+  <div id="msModal" class="modal-backdrop hidden">
+    <div class="modal-box">
+      <div class="modal-head">
+        <h3 id="msModalTitle">마일스톤 수동 추가</h3>
+        <button id="btnCloseMsModal" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <form id="msModalForm">
+        <input type="hidden" id="msModalRecordId" />
+        <div class="modal-body">
+          <div class="modal-field">
+            <label>날짜 (YYYY-MM-DD)</label>
+            <input id="msModalDate" type="text" class="ctrl-input" style="min-width:0;" required />
+          </div>
+          <div class="modal-field">
+            <label>등급</label>
+            <select id="msModalTier" class="ctrl-select">
+              <option value="common">Common</option>
+              <option value="rare">Rare</option>
+              <option value="epic">Epic</option>
+              <option value="legendary">Legendary</option>
+            </select>
+          </div>
+          <div class="modal-field" id="msModalScopeWrap">
+            <label>구분</label>
+            <select id="msModalScope" class="ctrl-select">
+              <option value="career">통산</option>
+              <option value="season">시즌</option>
+              <option value="game">경기</option>
+              <option value="history">이력</option>
+            </select>
+          </div>
+          <div class="modal-field" id="msModalSubjectWrap">
+            <label>대상</label>
+            <select id="msModalSubject" class="ctrl-select">
+              <option value="batting">타자</option>
+              <option value="pitching">투수</option>
+              <option value="team">팀</option>
+            </select>
+          </div>
+          <div class="modal-field" id="msModalPlayerWrap">
+            <label>선수 / 팀명</label>
+            <input id="msModalPlayer" type="text" class="ctrl-input" style="min-width:0;" />
+          </div>
+          <div class="modal-field" id="msModalTeamWrap">
+            <label>소속팀</label>
+            <input id="msModalTeam" type="text" class="ctrl-input" style="min-width:0;" />
+          </div>
+          <div class="modal-field">
+            <label>마일스톤 (라벨)</label>
+            <input id="msModalLabel" type="text" class="ctrl-input" style="min-width:0;" required />
+          </div>
+          <div class="modal-field" id="msModalOppWrap">
+            <label>상대팀</label>
+            <input id="msModalOpp" type="text" class="ctrl-input" style="min-width:0;" />
+          </div>
+          <div class="modal-field full">
+            <label>상세 기록 / 상황</label>
+            <input id="msModalContext" type="text" class="ctrl-input" style="min-width:0;" placeholder="예: 4회초 존 스몰츠 상대로 3점 홈런" />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btnDeleteMsRecord" class="btn btn-danger" style="display:none;">숨김 / 삭제</button>
+          <div style="margin-left:auto;display:flex;gap:6px;">
+            <button type="button" id="btnCancelMsModal" class="btn btn-secondary">취소</button>
+            <button type="submit" class="btn btn-primary">저장</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Box Score Summary Popup Modal -->
+  <div id="boxScoreModal" class="modal-backdrop hidden">
+    <div class="modal-box modal-box-wide">
+      <div class="modal-head">
+        <h3 id="boxModalTitle">경기 박스스코어 요약</h3>
+        <button id="btnCloseBoxModal" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <div id="boxModalBody" class="box-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- Export Guide Modal -->
+  <div id="exportGuideModal" class="modal-backdrop hidden">
+    <div class="modal-box" style="width:560px;">
+      <div class="modal-head">
+        <h3>비시즌 스탯 Export & 검증 방법</h3>
+        <button id="btnCloseExportGuide" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <div style="padding:14px 16px;font-size:12.5px;line-height:1.65;color:var(--text-secondary);">
+        <p style="margin:0 0 10px 0;">정규시즌 종료 후 OOTP에서 스탯을 한 번 내보내면, 지난 시즌 박스스코어 누적 기록과 공식 스탯을 대조 검증하고 신인 선수들의 풀네임을 최신화할 수 있습니다.</p>
+        <ol style="margin:0 0 12px 18px;padding:0;">
+          <li><b>OOTP 27</b> 상단 메뉴 → <b>Game → Game Settings → Database</b> 탭으로 이동</li>
+          <li><b>Database Tools</b>에서 <b>Export Stats (player_batting_stats.txt / player_pitching_stats.txt)</b> 및 필요 시 <b>Export Rosters</b> 실행</li>
+          <li>내보내기가 끝나면 이 앱 우측 상단의 <b>[Export 기준선]</b> 버튼을 클릭</li>
+          <li>자동으로 지난 시즌 누적 기록 일치 여부와 차이 내역이 검증됩니다.</li>
+        </ol>
+        <div class="notice-inline">이미 추적된 일별 박스스코어 기록은 덮어쓰지 않으므로 안심하고 실행하셔도 됩니다.</div>
+      </div>
+      <div class="modal-foot">
+        <button type="button" id="btnRunExportFromGuide" class="btn btn-primary" style="margin-left:auto;">지금 Export 검증 실행</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bulk Localization CSV / JSON Import Modal -->
+  <div id="bulkLocModal" class="modal-backdrop hidden">
+    <div class="modal-box" style="width:650px;">
+      <div class="modal-head">
+        <h3>한글 표기 일괄 등록 (CSV · TXT · JSON)</h3>
+        <button id="btnCloseBulkLoc" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <form id="bulkLocForm">
+        <div style="padding:14px 16px;display:flex;flex-direction:column;gap:10px;">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label style="font-size:12px;font-weight:600;">기본 구분</label>
+            <select id="bulkLocType" class="ctrl-select">
+              <option value="player">선수 (player)</option>
+              <option value="team">팀 (team)</option>
+            </select>
+            <label class="btn btn-xs btn-secondary" style="cursor:pointer;">
+              파일 불러오기 (.csv/.txt/.json)
+              <input type="file" id="bulkLocFile" accept=".csv,.txt,.json" style="display:none;" />
+            </label>
+            <label class="checkbox-label" style="margin-left:auto;">
+              <input type="checkbox" id="bulkLocSaveCurated" checked /> 공식 사전 파일에도 영구 반영
+            </label>
+          </div>
+          <div style="font-size:11.5px;color:var(--text-secondary);">
+            내보낸 <code>unlocalized_names.csv</code>(한글 채운 뒤) 그대로 붙여넣거나, <code>영문명,한글명</code> (CSV/탭 구분) 또는 <code>{"English Name": "한글 표기"}</code> JSON을 입력하세요.
+          </div>
+          <textarea id="bulkLocJsonInput" class="ctrl-input" rows="11" style="width:100%;font-family:var(--mono);font-size:12px;resize:vertical;padding:8px;" placeholder="Charlie Condon,찰리 콘돈&#10;Aidan Miller,에이든 밀러" required></textarea>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btnCancelBulkLoc" class="btn btn-secondary" style="margin-left:auto;">취소</button>
+          <button type="submit" class="btn btn-primary">일괄 적용</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

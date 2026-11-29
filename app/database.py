@@ -1,0 +1,491 @@
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+from .config import APP_DATA_DIR, DB_PATH, DEFAULT_MILESTONE_RULES
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS localization_names (
+    entity_type TEXT NOT NULL,
+    english_name TEXT NOT NULL,
+    korean_name TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT 'western',
+    is_manual INTEGER NOT NULL DEFAULT 0,
+    source TEXT NOT NULL DEFAULT 'auto',
+    first_seen_at TEXT,
+    updated_at TEXT,
+    PRIMARY KEY (entity_type, english_name)
+);
+
+CREATE TABLE IF NOT EXISTS saves (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL UNIQUE,
+    path TEXT NOT NULL UNIQUE,
+    last_synced_at TEXT,
+    last_export_verified_at TEXT,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    focus_team_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS leagues (
+    save_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    abbr TEXT,
+    tracked INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (save_id, league_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS teams (
+    save_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER,
+    name TEXT NOT NULL,
+    abbr TEXT,
+    subleague TEXT,
+    first_seen_date TEXT,
+    is_expansion INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, team_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS players (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    short_name TEXT,
+    current_team_id INTEGER,
+    league_id INTEGER,
+    position TEXT,
+    is_retired INTEGER NOT NULL DEFAULT 0,
+    retired_date TEXT,
+    PRIMARY KEY (save_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS games (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    season INTEGER NOT NULL,
+    away_team_id INTEGER NOT NULL,
+    home_team_id INTEGER NOT NULL,
+    away_score INTEGER NOT NULL,
+    home_score INTEGER NOT NULL,
+    away_hits INTEGER NOT NULL,
+    home_hits INTEGER NOT NULL,
+    away_errors INTEGER NOT NULL,
+    home_errors INTEGER NOT NULL,
+    innings INTEGER NOT NULL,
+    ballpark TEXT,
+    attendance INTEGER,
+    potg_player_id INTEGER,
+    potg_name TEXT,
+    box_file TEXT,
+    PRIMARY KEY (save_id, game_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS game_batting (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    is_starter INTEGER NOT NULL DEFAULT 0,
+    batting_order INTEGER NOT NULL DEFAULT 0,
+    position TEXT,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, game_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS game_pitching (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    is_starter INTEGER NOT NULL DEFAULT 0,
+    pitch_order INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    bf INTEGER NOT NULL DEFAULT 0,
+    pitches INTEGER NOT NULL DEFAULT 0,
+    decision TEXT,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    hld INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, game_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS career_baseline_batting (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    max_season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS career_baseline_pitching (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    max_season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS historical_seasons_batting (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS historical_seasons_pitching (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS export_season_batting (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    team_id INTEGER NOT NULL DEFAULT 0,
+    g INTEGER NOT NULL DEFAULT 0,
+    pa INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS export_season_pitching (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    team_id INTEGER NOT NULL DEFAULT 0,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    hld INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS milestone_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    stat_type TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    stat_key TEXT NOT NULL,
+    threshold INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    tier TEXT NOT NULL DEFAULT 'common',
+    countdown_start INTEGER,
+    group_key TEXT,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    visible INTEGER NOT NULL DEFAULT 1,
+    UNIQUE(stat_type, scope, stat_key, threshold)
+);
+
+CREATE TABLE IF NOT EXISTS milestones_achieved (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    save_id INTEGER NOT NULL,
+    rule_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_id INTEGER,
+    achieved_date TEXT NOT NULL,
+    value_before INTEGER,
+    value_after INTEGER NOT NULL,
+    opponent_team_id INTEGER,
+    opponent_player_id INTEGER,
+    opponent_player_name TEXT,
+    play_context TEXT,
+    UNIQUE(save_id, rule_id, player_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE,
+    FOREIGN KEY (rule_id) REFERENCES milestone_rules(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS special_feats (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    save_id INTEGER NOT NULL,
+    feat_type TEXT NOT NULL,
+    feat_label TEXT NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    team_id INTEGER NOT NULL,
+    opponent_team_id INTEGER NOT NULL,
+    player_id INTEGER,
+    player_name TEXT,
+    summary TEXT NOT NULL,
+    details_json TEXT,
+    rule_id INTEGER,
+    tier TEXT NOT NULL DEFAULT 'rare',
+    subject_type TEXT NOT NULL DEFAULT 'batting',
+    UNIQUE(save_id, feat_type, game_id, team_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS league_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    save_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    event_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    event_date TEXT,
+    season INTEGER,
+    league_id INTEGER,
+    primary_player_id INTEGER,
+    primary_team_id INTEGER,
+    player_ids_json TEXT,
+    team_ids_json TEXT,
+    UNIQUE(save_id, message_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS milestone_overrides (
+    save_id INTEGER NOT NULL,
+    record_id TEXT NOT NULL,
+    custom_date TEXT,
+    custom_tier TEXT,
+    custom_label TEXT,
+    custom_context TEXT,
+    is_hidden INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    PRIMARY KEY (save_id, record_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS manual_milestones (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    save_id INTEGER NOT NULL,
+    league_id INTEGER,
+    team_id INTEGER,
+    player_id INTEGER,
+    record_date TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    tier TEXT NOT NULL DEFAULT 'common',
+    player_name TEXT NOT NULL,
+    team_name TEXT,
+    label TEXT NOT NULL,
+    opponent_name TEXT,
+    context TEXT,
+    created_at TEXT,
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS game_pbp_summary (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    pbp_json TEXT NOT NULL,
+    PRIMARY KEY (save_id, game_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_games_save_league_date ON games(save_id, league_id, game_date);
+CREATE INDEX IF NOT EXISTS idx_gb_save_player ON game_batting(save_id, player_id, league_id, game_date);
+CREATE INDEX IF NOT EXISTS idx_gb_save_season ON game_batting(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_gp_save_player ON game_pitching(save_id, player_id, league_id, game_date);
+CREATE INDEX IF NOT EXISTS idx_gp_save_season ON game_pitching(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_feats_save_type ON special_feats(save_id, feat_type, game_date);
+CREATE INDEX IF NOT EXISTS idx_events_save_type ON league_events(save_id, event_type, message_id);
+CREATE INDEX IF NOT EXISTS idx_milestones_save ON milestones_achieved(save_id, achieved_date);
+CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
+"""
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, col: str, col_def: str) -> None:
+    existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+    if col not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
+
+def init_db(db_path: Path = DB_PATH) -> None:
+    APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(SCHEMA_SQL)
+
+        # Safe migrations for existing databases
+        _ensure_column(conn, "saves", "focus_team_id", "INTEGER")
+        _ensure_column(conn, "milestone_rules", "tier", "TEXT NOT NULL DEFAULT 'common'")
+        _ensure_column(conn, "milestone_rules", "countdown_start", "INTEGER")
+        _ensure_column(conn, "milestone_rules", "group_key", "TEXT")
+        _ensure_column(conn, "milestone_rules", "visible", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "milestones_achieved", "opponent_player_id", "INTEGER")
+        _ensure_column(conn, "milestones_achieved", "opponent_player_name", "TEXT")
+        _ensure_column(conn, "milestones_achieved", "play_context", "TEXT")
+        _ensure_column(conn, "special_feats", "rule_id", "INTEGER")
+        _ensure_column(conn, "special_feats", "tier", "TEXT NOT NULL DEFAULT 'rare'")
+        _ensure_column(conn, "special_feats", "subject_type", "TEXT NOT NULL DEFAULT 'batting'")
+        _ensure_column(conn, "game_batting", "hbp", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "game_batting", "sf", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "game_pitching", "hbp", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "career_baseline_pitching", "hld", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "doubles", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "triples", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "k", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "gs", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "l", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "h", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "er", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "bb", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "games", "is_postseason", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "teams", "subleague", "TEXT")
+        _ensure_column(conn, "historical_seasons_pitching", "hr", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "localization_names", "source", "TEXT NOT NULL DEFAULT 'auto'")
+        _ensure_column(conn, "localization_names", "first_seen_at", "TEXT")
+        conn.execute("UPDATE localization_names SET source = 'manual' WHERE is_manual = 1 AND source != 'manual'")
+        conn.execute("UPDATE localization_names SET first_seen_at = updated_at WHERE first_seen_at IS NULL AND updated_at IS NOT NULL")
+
+        # Seed / backfill default milestone rules (preserving user edits on existing rows)
+        for st, sc, sk, th, lbl, tier, cd_start, grp in DEFAULT_MILESTONE_RULES:
+            row = conn.execute(
+                "SELECT id, tier, countdown_start, group_key FROM milestone_rules "
+                "WHERE stat_type=? AND scope=? AND stat_key=? AND threshold=?",
+                (st, sc, sk, th),
+            ).fetchone()
+            if not row:
+                conn.execute(
+                    """INSERT INTO milestone_rules
+                       (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+                    (st, sc, sk, th, lbl, tier, cd_start, grp),
+                )
+            else:
+                # Backfill tier/countdown_start/group_key if still unset from old schema
+                if row[2] is None and cd_start is not None:
+                    conn.execute(
+                        "UPDATE milestone_rules SET tier=?, countdown_start=?, group_key=? WHERE id=?",
+                        (tier, cd_start, grp, row[0]),
+                    )
+
+        # Default app settings
+        conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('theme', 'light')")
+        conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('use_korean_names', '1')")
+        conn.commit()
+
+
+@contextmanager
+def get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys=ON;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()

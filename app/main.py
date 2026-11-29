@@ -1,0 +1,2619 @@
+import csv
+import io
+import json
+import re
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from .config import DEFAULT_OOTP_SAVES_DIR
+from .database import get_conn, init_db
+from .localization import (
+    UNLOCALIZED_CSV_PATH,
+    UNLOCALIZED_JSON_PATH,
+    auto_localize_name,
+    auto_localize_name_ex,
+    build_unlocalized_csv,
+    export_unlocalized_queue,
+    load_localization_maps,
+    merge_into_curated_json,
+    reload_curated_cache,
+    sync_localization_from_db,
+)
+from .parsers.event_details import (
+    infer_event_date,
+    is_fluff_event,
+    parse_all_star_event,
+    parse_award_events,
+    parse_championship_event,
+    parse_injury_event,
+    parse_signing_event,
+    parse_trade_events,
+)
+from .tracker import (
+    MLB_AL_TEAMS,
+    MLB_NL_TEAMS,
+    discover_ootp_saves,
+    get_active_save,
+    get_active_streaks,
+    get_countdowns,
+    get_preseason_preview,
+    get_saves_dir,
+    import_and_verify_exports,
+    recalculate_milestones,
+    register_or_activate_save,
+    sync_save,
+)
+from .watcher import SaveWatcher
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+app = FastAPI(title="OOTP 27 Milestone Tracker")
+
+
+@app.middleware("http")
+async def _no_cache_static(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache, must-revalidate"
+    return resp
+
+_sync_lock = threading.Lock()
+_sync_pending_lock = threading.Lock()
+_sync_pending = False
+
+NOTABLE_EVENT_TYPES = ("award", "championship", "trade", "signing", "retirement")
+HISTORY_MILESTONE_TYPES = ("award", "championship", "trade", "signing", "injury", "retirement")
+EVENT_TIER_MAP = {
+    "championship": "legendary",
+    "award": "epic",
+    "retirement": "rare",
+    "trade": "common",
+    "signing": "common",
+    "injury": "common",
+}
+EVENT_KO_LABEL = {
+    "championship": "우승 / 포스트시즌",
+    "award": "수상",
+    "trade": "트레이드",
+    "signing": "FA / 계약",
+    "injury": "부상",
+    "retirement": "은퇴",
+    "milestone": "마일스톤",
+}
+
+
+def _background_sync_active() -> None:
+    global _sync_pending
+    with _sync_pending_lock:
+        _sync_pending = True
+
+    while True:
+        if not _sync_lock.acquire(blocking=False):
+            return
+        try:
+            while True:
+                with _sync_pending_lock:
+                    if not _sync_pending:
+                        break
+                    _sync_pending = False
+                active = get_active_save()
+                if active:
+                    sync_save(active["id"])
+        except Exception as e:
+            print(f"[AutoSync] error: {e}")
+        finally:
+            _sync_lock.release()
+
+        # Re-check in case another file event arrived right before lock release
+        with _sync_pending_lock:
+            if not _sync_pending:
+                return
+
+
+watcher = SaveWatcher(on_change=_background_sync_active)
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+    with get_conn() as conn:
+        sync_localization_from_db(conn)
+    active = get_active_save()
+    if active and Path(active["path"]).exists():
+        watcher.start(Path(active["path"]))
+
+
+@app.on_event("shutdown")
+def on_shutdown() -> None:
+    watcher.stop()
+
+
+# ---------- Request Schemas ----------
+class SaveSelectReq(BaseModel):
+    path: str
+
+
+class RuleCreateReq(BaseModel):
+    stat_type: str  # batting | pitching | team
+    scope: str      # career | season | game
+    stat_key: str
+    threshold: int
+    label: str
+    tier: str = "common"
+    countdown_start: Optional[int] = None
+    group_key: Optional[str] = None
+
+
+class RuleUpdateReq(BaseModel):
+    enabled: Optional[bool] = None
+    visible: Optional[bool] = None
+    tier: Optional[str] = None
+    countdown_start: Optional[int] = None
+    clear_countdown_start: bool = False
+    label: Optional[str] = None
+    threshold: Optional[int] = None
+
+
+class RuleBulkVisibilityReq(BaseModel):
+    rule_ids: List[int]
+    visible: bool
+
+
+class RuleGenerateReq(BaseModel):
+    stat_type: str
+    scope: str
+    stat_key: str
+    start_val: int
+    step_val: int
+    max_val: int
+    label_prefix: str = ""
+    label_suffix: str = ""
+    countdown_margin: Optional[int] = None
+    tiers: List[str] = ["common", "rare", "epic", "legendary"]
+    group_key: Optional[str] = None
+
+
+class SavesDirReq(BaseModel):
+    path: str = ""
+    reset_default: bool = False
+
+
+class LeagueToggleReq(BaseModel):
+    tracked: bool
+
+
+class FocusTeamReq(BaseModel):
+    team_id: Optional[int] = None
+
+
+class SettingUpdateReq(BaseModel):
+    key: str
+    value: str
+
+
+class LocalizationUpdateReq(BaseModel):
+    entity_type: str  # player | team
+    english_name: str
+    korean_name: str
+    save_to_curated: bool = False
+
+
+class LocalizationBulkReq(BaseModel):
+    entity_type: str = "player"  # default entity_type for 2-col CSV or JSON
+    mappings: Optional[Dict[str, str]] = None
+    csv_text: Optional[str] = None
+    save_to_curated: bool = True
+
+
+class ManualTeamReq(BaseModel):
+    name: str
+    league_id: int
+    set_as_focus: bool = True
+
+
+class MilestoneOverrideReq(BaseModel):
+    record_id: str
+    date: Optional[str] = None
+    tier: Optional[str] = None
+    label: Optional[str] = None
+    context: Optional[str] = None
+    is_hidden: Optional[bool] = None
+
+
+class ManualMilestoneCreateReq(BaseModel):
+    league_id: Optional[int] = None
+    team_id: Optional[int] = None
+    player_id: Optional[int] = None
+    record_date: str
+    scope: str = "career"    # career | season | game | history
+    subject: str = "batting" # batting | pitching | team
+    tier: str = "common"
+    player_name: str
+    team_name: str = ""
+    label: str
+    opponent_name: str = ""
+    context: str = ""
+
+
+def _require_active_save():
+    active = get_active_save()
+    if not active:
+        raise HTTPException(status_code=404, detail="활성화된 OOTP 세이브가 없습니다.")
+    return active
+
+
+def _get_settings_dict(conn) -> Dict[str, str]:
+    return {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM app_settings")}
+
+
+def _loc_helpers(conn):
+    settings = _get_settings_dict(conn)
+    use_ko = settings.get("use_korean_names", "1") == "1"
+    p_map, t_map = load_localization_maps(conn) if use_ko else ({}, {})
+
+    def loc_p(name: Optional[str]) -> str:
+        if not name:
+            return ""
+        return p_map.get(name, name) if use_ko else name
+
+    def loc_t(name: Optional[str]) -> str:
+        if not name:
+            return ""
+        return t_map.get(name, name) if use_ko else name
+
+    return use_ko, loc_p, loc_t
+
+
+# ---------- App Settings & Localization ----------
+@app.get("/api/settings")
+def api_get_settings():
+    with get_conn() as conn:
+        return {"settings": _get_settings_dict(conn)}
+
+
+@app.post("/api/settings")
+def api_set_setting(req: SettingUpdateReq):
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (req.key, req.value),
+        )
+        return {"settings": _get_settings_dict(conn)}
+
+
+@app.get("/api/settings/saves-dir")
+def api_get_saves_dir():
+    cur = get_saves_dir()
+    try:
+        exists = cur.exists()
+    except OSError:
+        exists = False
+    return {
+        "path": str(cur),
+        "default_path": str(DEFAULT_OOTP_SAVES_DIR),
+        "is_default": str(cur) == str(DEFAULT_OOTP_SAVES_DIR),
+        "exists": exists,
+        "discovered": discover_ootp_saves(cur),
+    }
+
+
+@app.post("/api/settings/saves-dir")
+def api_set_saves_dir(req: SavesDirReq):
+    if req.reset_default or not req.path.strip():
+        with get_conn() as conn:
+            conn.execute("DELETE FROM app_settings WHERE key = 'ootp_saves_dir'")
+        target = DEFAULT_OOTP_SAVES_DIR
+    else:
+        target = Path(req.path.strip())
+        if not target.exists() or not target.is_dir():
+            raise HTTPException(status_code=400, detail=f"폴더를 찾을 수 없습니다: {target}")
+        with get_conn() as conn:
+            conn.execute(
+                "INSERT INTO app_settings (key, value) VALUES ('ootp_saves_dir', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (str(target),),
+            )
+    return {
+        "status": "ok",
+        "path": str(target),
+        "default_path": str(DEFAULT_OOTP_SAVES_DIR),
+        "is_default": str(target) == str(DEFAULT_OOTP_SAVES_DIR),
+        "discovered": discover_ootp_saves(target),
+    }
+
+
+@app.post("/api/settings/browse-folder")
+def api_browse_folder():
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+        root = tk.Tk()
+        root.withdraw()
+        root.attributes("-topmost", True)
+        initial = str(get_saves_dir()) if get_saves_dir().exists() else str(Path.home())
+        chosen = filedialog.askdirectory(title="OOTP 세이브 폴더(.lg 파일들이 있는 위치) 선택", initialdir=initial)
+        root.destroy()
+        return {"path": chosen or ""}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"폴더 선택 창을 열 수 없습니다: {e}")
+
+
+@app.get("/api/localization")
+def api_list_localization(
+    entity_type: Optional[str] = None,
+    origin: Optional[str] = None,
+    source: Optional[str] = None,  # auto | curated | manual
+    active_only: bool = False,
+    manual_only: bool = False,
+    q: Optional[str] = None,
+    limit: int = Query(250, le=1000),
+):
+    active = get_active_save()
+    sid = active["id"] if active else None
+    with get_conn() as conn:
+        _, _, loc_t = _loc_helpers(conn)
+        # Build active-save context maps
+        p_ctx: Dict[str, Dict[str, Any]] = {}
+        t_ctx: Dict[str, Dict[str, Any]] = {}
+        if sid is not None:
+            for r in conn.execute(
+                """SELECT p.player_id, p.name, p.position, l.abbr AS league_abbr, t.name AS team_name
+                   FROM players p
+                   LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
+                   LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
+                   WHERE p.save_id = ? AND p.name IS NOT NULL AND p.name != ''""",
+                (sid,),
+            ):
+                en = r["name"].strip()
+                if en not in p_ctx:
+                    p_ctx[en] = {
+                        "player_id": r["player_id"],
+                        "league_abbr": r["league_abbr"] or "",
+                        "team_name": loc_t(r["team_name"]) if r["team_name"] else "",
+                        "position": r["position"] or "",
+                    }
+            for r in conn.execute(
+                """SELECT t.team_id, t.name, l.abbr AS league_abbr
+                   FROM teams t
+                   LEFT JOIN leagues l ON l.save_id = t.save_id AND l.league_id = t.league_id
+                   WHERE t.save_id = ? AND t.name IS NOT NULL AND t.name != ''""",
+                (sid,),
+            ):
+                en = r["name"].strip()
+                if en not in t_ctx:
+                    t_ctx[en] = {
+                        "team_id": r["team_id"],
+                        "league_abbr": r["league_abbr"] or "",
+                    }
+
+        sql = "SELECT * FROM localization_names WHERE entity_type IN ('player', 'team')"
+        params: List[Any] = []
+        if entity_type:
+            sql += " AND entity_type = ?"
+            params.append(entity_type)
+        if origin:
+            sql += " AND origin = ?"
+            params.append(origin)
+        if manual_only:
+            sql += " AND is_manual = 1"
+        elif source == "manual":
+            sql += " AND is_manual = 1"
+        elif source == "auto":
+            sql += " AND is_manual = 0 AND source = 'auto'"
+        elif source == "curated":
+            sql += " AND is_manual = 0 AND source = 'curated'"
+        if q:
+            sql += " AND (english_name LIKE ? OR korean_name LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like])
+
+        if source == "auto":
+            sql += " ORDER BY COALESCE(first_seen_at, updated_at) DESC, entity_type DESC, english_name ASC"
+        else:
+            sql += " ORDER BY CASE WHEN is_manual = 1 THEN 0 WHEN source = 'auto' THEN 1 ELSE 2 END, entity_type DESC, english_name ASC"
+
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            et = d["entity_type"]
+            en = d["english_name"]
+            if et == "player":
+                ctx = p_ctx.get(en)
+                d["in_active_save"] = ctx is not None
+                if ctx:
+                    d.update(ctx)
+            elif et == "team":
+                ctx = t_ctx.get(en)
+                d["in_active_save"] = ctx is not None
+                if ctx:
+                    d.update(ctx)
+            else:
+                d["in_active_save"] = False
+            if active_only and not d["in_active_save"]:
+                continue
+            rows.append(d)
+            if len(rows) >= limit:
+                break
+
+        counts = {
+            r["entity_type"]: r["cnt"]
+            for r in conn.execute("SELECT entity_type, COUNT(*) AS cnt FROM localization_names GROUP BY entity_type")
+        }
+        src_counts = {"auto": 0, "curated": 0, "manual": 0}
+        active_unloc = 0
+        for r in conn.execute(
+            "SELECT entity_type, english_name, is_manual, source FROM localization_names WHERE entity_type IN ('player', 'team')"
+        ):
+            if r["is_manual"]:
+                src_counts["manual"] += 1
+            elif r["source"] == "curated":
+                src_counts["curated"] += 1
+            else:
+                src_counts["auto"] += 1
+                if (r["entity_type"] == "player" and r["english_name"] in p_ctx) or (
+                    r["entity_type"] == "team" and r["english_name"] in t_ctx
+                ):
+                    active_unloc += 1
+
+    return {
+        "items": rows,
+        "counts": counts,
+        "source_counts": src_counts,
+        "active_unlocalized_count": active_unloc,
+        "unlocalized_file": str(UNLOCALIZED_JSON_PATH),
+    }
+
+
+@app.put("/api/localization")
+def api_update_localization(req: LocalizationUpdateReq):
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    en = req.english_name.strip()
+    ko = req.korean_name.strip()
+    if not ko:
+        raise HTTPException(status_code=400, detail="한글 표기명을 입력하세요.")
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO localization_names
+               (entity_type, english_name, korean_name, origin, is_manual, source, first_seen_at, updated_at)
+               VALUES (?, ?, ?, 'manual', 1, 'manual', ?, ?)
+               ON CONFLICT(entity_type, english_name) DO UPDATE SET
+                 korean_name = excluded.korean_name,
+                 is_manual = 1,
+                 source = 'manual',
+                 updated_at = excluded.updated_at""",
+            (req.entity_type, en, ko, now_iso, now_iso),
+        )
+        if req.save_to_curated:
+            merge_into_curated_json(req.entity_type, {en: ko})
+        qinfo = export_unlocalized_queue(conn)
+    return {
+        "status": "ok",
+        "english_name": en,
+        "korean_name": ko,
+        "active_save_unlocalized": qinfo.get("active_save_unlocalized", 0),
+    }
+
+
+@app.get("/api/localization/unlocalized")
+def api_get_unlocalized(active_only: bool = True, entity_type: Optional[str] = None):
+    active = get_active_save()
+    sid = active["id"] if active else None
+    with get_conn() as conn:
+        payload = export_unlocalized_queue(conn, save_id=sid)
+    players = payload.get("players", [])
+    teams = payload.get("teams", [])
+    if active_only:
+        players = [p for p in players if p.get("in_active_save")]
+        teams = [t for t in teams if t.get("in_active_save")]
+    if entity_type == "player":
+        teams = []
+    elif entity_type == "team":
+        players = []
+    return {
+        "updated_at": payload.get("updated_at"),
+        "file_path": str(UNLOCALIZED_JSON_PATH),
+        "csv_path": str(UNLOCALIZED_CSV_PATH),
+        "players": players,
+        "teams": teams,
+        "counts": {
+            "players": len(players),
+            "teams": len(teams),
+            "total_all": payload.get("total_unlocalized", 0),
+            "active_all": payload.get("active_save_unlocalized", 0),
+        },
+    }
+
+
+@app.get("/api/localization/unlocalized.csv")
+def api_download_unlocalized_csv(active_only: bool = True, entity_type: Optional[str] = None):
+    active = get_active_save()
+    sid = active["id"] if active else None
+    with get_conn() as conn:
+        payload = export_unlocalized_queue(conn, save_id=sid)
+    players = payload.get("players", [])
+    teams = payload.get("teams", [])
+    if active_only:
+        players = [p for p in players if p.get("in_active_save")]
+        teams = [t for t in teams if t.get("in_active_save")]
+    if entity_type == "player":
+        teams = []
+    elif entity_type == "team":
+        players = []
+    csv_text = build_unlocalized_csv(teams, players)
+    return Response(
+        content=("\ufeff" + csv_text).encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="unlocalized_names.csv"'},
+    )
+
+
+@app.post("/api/localization/bulk")
+def api_bulk_localization(req: LocalizationBulkReq):
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    default_etype = req.entity_type if req.entity_type in ("player", "team", "league") else "player"
+    # Collect (entity_type, en, ko) entries from either JSON mappings or CSV/TSV text
+    grouped: Dict[str, Dict[str, str]] = {"player": {}, "team": {}, "league": {}}
+
+    if req.mappings:
+        for en, ko in req.mappings.items():
+            if isinstance(en, str) and isinstance(ko, str) and en.strip() and ko.strip():
+                grouped[default_etype][en.strip()] = ko.strip()
+
+    if req.csv_text and req.csv_text.strip():
+        raw_txt = req.csv_text.lstrip("\ufeff").strip()
+        first_line = raw_txt.splitlines()[0] if raw_txt.splitlines() else ""
+        delim = "\t" if ("\t" in first_line and "," not in first_line) else ","
+        reader = csv.reader(io.StringIO(raw_txt), delimiter=delim)
+        rows = [r for r in reader if any(cell.strip() for cell in r)]
+        if rows:
+            hdr = [c.strip().lower() for c in rows[0]]
+            if "english_name" in hdr and "korean_name" in hdr:
+                en_idx = hdr.index("english_name")
+                ko_idx = hdr.index("korean_name")
+                et_idx = hdr.index("entity_type") if "entity_type" in hdr else -1
+                for r in rows[1:]:
+                    if len(r) <= max(en_idx, ko_idx):
+                        continue
+                    en = r[en_idx].strip()
+                    ko = r[ko_idx].strip()
+                    if not en or not ko:
+                        continue
+                    et = r[et_idx].strip().lower() if (et_idx >= 0 and len(r) > et_idx and r[et_idx].strip().lower() in ("player", "team", "league")) else default_etype
+                    grouped[et][en] = ko
+            else:
+                # Simple 2-column (english_name, korean_name) or 3-column (entity_type, english_name, korean_name)
+                for r in rows:
+                    if len(r) >= 3 and r[0].strip().lower() in ("player", "team", "league"):
+                        et, en, ko = r[0].strip().lower(), r[1].strip(), r[2].strip()
+                    elif len(r) >= 2:
+                        et, en, ko = default_etype, r[0].strip(), r[1].strip()
+                    else:
+                        continue
+                    if en and ko and en.lower() != "english_name":
+                        grouped[et][en] = ko
+
+    total_entries = sum(len(d) for d in grouped.values())
+    if total_entries == 0:
+        raise HTTPException(status_code=400, detail="적용할 매핑 데이터가 비어 있습니다. (korean_name이 비어 있는 행은 제외됩니다)")
+
+    applied = 0
+    curated_added = 0
+    with get_conn() as conn:
+        for et, items in grouped.items():
+            if not items:
+                continue
+            for en, ko in items.items():
+                conn.execute(
+                    """INSERT INTO localization_names
+                       (entity_type, english_name, korean_name, origin, is_manual, source, first_seen_at, updated_at)
+                       VALUES (?, ?, ?, 'manual', 1, 'manual', ?, ?)
+                       ON CONFLICT(entity_type, english_name) DO UPDATE SET
+                         korean_name = excluded.korean_name,
+                         is_manual = 1,
+                         source = 'manual',
+                         updated_at = excluded.updated_at""",
+                    (et, en, ko, now_iso, now_iso),
+                )
+                applied += 1
+            if req.save_to_curated:
+                curated_added += merge_into_curated_json(et, items)
+        qinfo = export_unlocalized_queue(conn)
+    return {
+        "status": "ok",
+        "applied": applied,
+        "curated_added": curated_added,
+        "remaining_active": qinfo.get("active_save_unlocalized", 0),
+        "remaining_total": qinfo.get("total_unlocalized", 0),
+    }
+
+
+@app.post("/api/localization/rebuild")
+def api_rebuild_localization(reset_auto: bool = False):
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    reload_curated_cache()
+    with get_conn() as conn:
+        if reset_auto:
+            conn.execute("DELETE FROM localization_names WHERE is_manual = 0")
+        added = sync_localization_from_db(conn)
+        # Refresh non-manual curated matches too
+        updated = 0
+        for r in conn.execute("SELECT entity_type, english_name, korean_name, source FROM localization_names WHERE is_manual = 0"):
+            new_ko, origin, new_src = auto_localize_name_ex(r["entity_type"], r["english_name"])
+            if new_ko != r["korean_name"] or new_src != r["source"]:
+                conn.execute(
+                    "UPDATE localization_names SET korean_name=?, origin=?, source=?, updated_at=? WHERE entity_type=? AND english_name=?",
+                    (new_ko, origin, new_src, now_iso, r["entity_type"], r["english_name"]),
+                )
+                updated += 1
+        qinfo = export_unlocalized_queue(conn)
+    return {
+        "status": "ok",
+        **added,
+        "updated": updated,
+        "total_unlocalized": qinfo.get("total_unlocalized", 0),
+        "active_save_unlocalized": qinfo.get("active_save_unlocalized", 0),
+    }
+
+
+# ---------- Saves & Sync ----------
+@app.get("/api/saves/discover")
+def api_discover_saves():
+    discovered = discover_ootp_saves()
+    with get_conn() as conn:
+        registered = [dict(r) for r in conn.execute("SELECT * FROM saves ORDER BY is_active DESC, id DESC")]
+    return {"discovered": discovered, "registered": registered}
+
+
+@app.post("/api/saves/select")
+def api_select_save(req: SaveSelectReq):
+    try:
+        save = register_or_activate_save(req.path)
+    except FileNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    watcher.start(Path(save["path"]))
+    return {"save": save, "watching": watcher.is_running}
+
+
+@app.post("/api/saves/focus-team")
+def api_set_focus_team(req: FocusTeamReq):
+    active = _require_active_save()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE saves SET focus_team_id = ? WHERE id = ?",
+            (req.team_id, active["id"]),
+        )
+        _, _, loc_t = _loc_helpers(conn)
+        team = None
+        if req.team_id:
+            row = conn.execute(
+                "SELECT team_id, name, league_id FROM teams WHERE save_id = ? AND team_id = ?",
+                (active["id"], req.team_id),
+            ).fetchone()
+            if row:
+                team = dict(row)
+                team["display_name"] = loc_t(team["name"])
+    return {"focus_team_id": req.team_id, "team": team}
+
+
+def _flush_pending_sync_async() -> None:
+    with _sync_pending_lock:
+        if not _sync_pending:
+            return
+    threading.Thread(target=_background_sync_active, daemon=True).start()
+
+
+@app.post("/api/sync")
+def api_sync(include_all_leagues: bool = False):
+    active = _require_active_save()
+    with _sync_lock:
+        result = sync_save(active["id"], include_all_leagues=include_all_leagues)
+    _flush_pending_sync_async()
+    return result
+
+
+@app.post("/api/verify-exports")
+def api_verify_exports():
+    active = _require_active_save()
+    with _sync_lock:
+        result = import_and_verify_exports(active["id"])
+    _flush_pending_sync_async()
+    return result
+
+
+# ---------- Status & Teams ----------
+@app.get("/api/status")
+def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
+    active = get_active_save()
+    if not active:
+        return {"active_save": None, "watching": False, "leagues": [], "counts": {}, "settings": {}}
+    sid = active["id"]
+    with get_conn() as conn:
+        settings = _get_settings_dict(conn)
+        leagues = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT l.*,
+                          (SELECT COUNT(*) FROM games g WHERE g.save_id = l.save_id AND g.league_id = l.league_id) AS game_count,
+                          (SELECT COUNT(*) FROM teams t WHERE t.save_id = l.save_id AND t.league_id = l.league_id) AS team_count
+                   FROM leagues l WHERE l.save_id = ?
+                   ORDER BY l.tracked DESC, game_count DESC""",
+                (sid,),
+            )
+        ]
+
+        g_where, g_params = "save_id = ?", [sid]
+        t_where, t_params = "save_id = ?", [sid]
+        p_where, p_params = "save_id = ?", [sid]
+        m_where, m_params = "save_id = ?", [sid]
+        f_where, f_params = "save_id = ?", [sid]
+        e_where, e_params = "save_id = ?", [sid]
+
+        if league_id:
+            g_where += " AND league_id = ?"; g_params.append(league_id)
+            t_where += " AND league_id = ?"; t_params.append(league_id)
+            p_where += " AND league_id = ?"; p_params.append(league_id)
+            m_where += " AND league_id = ?"; m_params.append(league_id)
+            f_where += " AND league_id = ?"; f_params.append(league_id)
+            e_where += " AND league_id = ?"; e_params.append(league_id)
+        if team_id:
+            g_where += " AND (away_team_id = ? OR home_team_id = ?)"; g_params.extend([team_id, team_id])
+            p_where += " AND current_team_id = ?"; p_params.append(team_id)
+            m_where += " AND team_id = ?"; m_params.append(team_id)
+            f_where += " AND team_id = ?"; f_params.append(team_id)
+            e_where += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"; e_params.extend([team_id, f"%{team_id}%"])
+
+        ms_cnt = conn.execute(f"SELECT COUNT(*) FROM milestones_achieved WHERE {m_where}", m_params).fetchone()[0]
+        feat_cnt = conn.execute(f"SELECT COUNT(*) FROM special_feats WHERE {f_where}", f_params).fetchone()[0]
+        ev_cnt = conn.execute(f"SELECT COUNT(*) FROM league_events WHERE {e_where}", e_params).fetchone()[0]
+
+        # Detect completed regular seasons not yet covered by Export stats
+        # Only prompt during postseason/offseason of the LATEST season (hide once the next season has started!)
+        from .tracker import _get_completed_seasons
+        comp_seasons = _get_completed_seasons(conn, sid)
+        latest_by_lid = {
+            r["league_id"]: r["ms"]
+            for r in conn.execute("SELECT league_id, MAX(season) AS ms FROM games WHERE save_id = ? GROUP BY league_id", (sid,))
+        }
+        unverified_seasons = []
+        lid_to_abbr = {l["league_id"]: (l["abbr"] or l["name"]) for l in leagues}
+        for (c_lid, c_yr), (end_dt, _sched) in sorted(comp_seasons.items(), key=lambda x: (-x[0][1], x[0][0])):
+            if league_id and c_lid != league_id:
+                continue
+            if c_yr < latest_by_lid.get(c_lid, c_yr):
+                continue
+            max_ver = int(settings.get(f"export_max_season_{sid}_{c_lid}", "0") or 0)
+            if c_yr > max_ver:
+                unverified_seasons.append({
+                    "league_id": c_lid,
+                    "league_abbr": lid_to_abbr.get(c_lid, str(c_lid)),
+                    "season": c_yr,
+                    "end_date": end_dt,
+                })
+
+        unloc_active = conn.execute(
+            """SELECT COUNT(*) FROM localization_names ln
+               WHERE ln.is_manual = 0 AND ln.source = 'auto' AND (
+                 (ln.entity_type = 'player' AND EXISTS (SELECT 1 FROM players p WHERE p.save_id = ? AND p.name = ln.english_name))
+                 OR (ln.entity_type = 'team' AND EXISTS (SELECT 1 FROM teams t WHERE t.save_id = ? AND t.name = ln.english_name))
+               )""",
+            (sid, sid),
+        ).fetchone()[0]
+
+        latest_game_date = conn.execute(f"SELECT MAX(game_date) FROM games WHERE {g_where}", g_params).fetchone()[0]
+        latest_event_date = conn.execute(
+            f"SELECT MAX(event_date) FROM league_events WHERE {e_where} AND event_date IS NOT NULL AND event_date != ''",
+            e_params,
+        ).fetchone()[0]
+        latest_ms_date = conn.execute(
+            f"SELECT MAX(achieved_date) FROM milestones_achieved WHERE {m_where} AND achieved_date IS NOT NULL AND achieved_date != ''",
+            m_params,
+        ).fetchone()[0]
+        scope_dates = [d for d in (latest_game_date, latest_event_date, latest_ms_date) if d]
+        latest_activity_date = max(scope_dates) if scope_dates else None
+
+        g_all_game = conn.execute("SELECT MAX(game_date) FROM games WHERE save_id = ?", (sid,)).fetchone()[0]
+        g_all_ev = conn.execute(
+            "SELECT MAX(event_date) FROM league_events WHERE save_id = ? AND event_date IS NOT NULL AND event_date != ''",
+            (sid,),
+        ).fetchone()[0]
+        global_dates = [d for d in (g_all_game, g_all_ev) if d]
+        global_latest_activity_date = max(global_dates) if global_dates else None
+
+        counts = {
+            "games": conn.execute(f"SELECT COUNT(*) FROM games WHERE {g_where}", g_params).fetchone()[0],
+            "teams": conn.execute(f"SELECT COUNT(*) FROM teams WHERE {t_where}", t_params).fetchone()[0],
+            "expansion_teams": conn.execute(f"SELECT COUNT(*) FROM teams WHERE {t_where} AND is_expansion = 1", t_params).fetchone()[0],
+            "players": conn.execute(f"SELECT COUNT(*) FROM players WHERE {p_where}", p_params).fetchone()[0],
+            "retired_players": conn.execute(f"SELECT COUNT(*) FROM players WHERE {p_where} AND is_retired = 1", p_params).fetchone()[0],
+            "milestones": ms_cnt,
+            "feats": feat_cnt,
+            "unified_milestones": ms_cnt + feat_cnt,
+            "events": ev_cnt,
+            "has_baseline": conn.execute("SELECT COUNT(*) FROM career_baseline_batting WHERE save_id = ?", (sid,)).fetchone()[0] > 0,
+            "latest_game_date": latest_game_date,
+            "latest_event_date": latest_event_date,
+            "latest_activity_date": latest_activity_date,
+            "global_latest_activity_date": global_latest_activity_date,
+            "last_synced_at": active.get("last_synced_at"),
+            "unverified_completed_seasons": unverified_seasons,
+            "unlocalized_active": unloc_active,
+        }
+    return {
+        "active_save": active,
+        "watching": watcher.is_running,
+        "leagues": leagues,
+        "counts": counts,
+        "settings": settings,
+    }
+
+
+@app.post("/api/leagues/{league_id}/toggle")
+def api_toggle_league(league_id: int, req: LeagueToggleReq):
+    active = _require_active_save()
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE leagues SET tracked = ? WHERE save_id = ? AND league_id = ?",
+            (1 if req.tracked else 0, active["id"], league_id),
+        )
+    return {"league_id": league_id, "tracked": req.tracked}
+
+
+@app.get("/api/teams")
+def api_teams(league_id: Optional[int] = None):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, _, loc_t = _loc_helpers(conn)
+        sql = """
+            SELECT t.*, l.name AS league_name, l.abbr AS league_abbr,
+                   (SELECT COUNT(*) FROM games g WHERE g.save_id = t.save_id AND (g.away_team_id = t.team_id OR g.home_team_id = t.team_id)) AS games_played,
+                   (SELECT COUNT(*) FROM special_feats f WHERE f.save_id = t.save_id AND f.team_id = t.team_id) AS feats_count
+            FROM teams t
+            LEFT JOIN leagues l ON l.save_id = t.save_id AND l.league_id = t.league_id
+            WHERE t.save_id = ?
+        """
+        params: List[Any] = [sid]
+        if league_id:
+            sql += " AND t.league_id = ?"
+            params.append(league_id)
+        sql += " ORDER BY t.is_expansion DESC, l.name ASC, t.name ASC"
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            d["english_name"] = d["name"]
+            d["name"] = loc_t(d["name"])
+            rows.append(d)
+    return {"teams": rows}
+
+
+@app.post("/api/teams/manual")
+def api_add_manual_team(req: ManualTeamReq):
+    """
+    Pre-registers an expansion team before its first box score exists (using a temporary
+    negative team_id). Automatically merges into the real OOTP team_id on sync when a
+    matching team name appears in box scores or messages.
+    """
+    active = _require_active_save()
+    sid = active["id"]
+    tname = req.name.strip()
+    if not tname:
+        raise HTTPException(status_code=400, detail="팀 영문명을 입력하세요.")
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT team_id FROM teams WHERE save_id = ? AND LOWER(name) = LOWER(?)",
+            (sid, tname),
+        ).fetchone()
+        if existing:
+            tid = existing["team_id"]
+        else:
+            min_row = conn.execute("SELECT MIN(team_id) FROM teams WHERE save_id = ?", (sid,)).fetchone()
+            min_tid = min_row[0] if (min_row and min_row[0] is not None and min_row[0] < 0) else 0
+            tid = min_tid - 1
+            conn.execute(
+                """INSERT INTO teams (save_id, team_id, league_id, name, first_seen_date, is_expansion)
+                   VALUES (?, ?, ?, ?, '사전등록', 1)""",
+                (sid, tid, req.league_id, tname),
+            )
+            sync_localization_from_db(conn)
+        if req.set_as_focus:
+            conn.execute("UPDATE saves SET focus_team_id = ? WHERE id = ?", (tid, sid))
+    return {"status": "ok", "team_id": tid, "name": tname}
+
+
+# ---------- Unified Milestones Endpoint (Career + Season + Game + History) ----------
+@app.get("/api/milestones/unified")
+def api_milestones_unified(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    season: Optional[int] = None,    # None (all) or YYYY
+    scope: Optional[str] = None,     # "" | career | season | game | history
+    subject: Optional[str] = None,   # "" | batting | pitching | team
+    tier: Optional[str] = None,      # "" | legendary | epic | rare | common
+    q: Optional[str] = None,
+    limit: int = Query(250, le=600),
+):
+    active = _require_active_save()
+    sid = active["id"]
+    items: List[Dict[str, Any]] = []
+    available_seasons: List[int] = []
+
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        q_low = (q or "").strip().lower()
+
+        s_sql = "SELECT DISTINCT season FROM games WHERE save_id = ?"
+        s_params: List[Any] = [sid]
+        if league_id:
+            s_sql += " AND league_id = ?"; s_params.append(league_id)
+        s_sql += " ORDER BY season DESC"
+        available_seasons = [r[0] for r in conn.execute(s_sql, s_params) if r[0]]
+
+        # 1. Career, Season, Streak & Postseason Milestones (including Team Season Wins & League Titles!)
+        if scope in (None, "", "career", "season", "streak", "postseason"):
+            sql = """
+                SELECT m.*, r.label, r.stat_type, r.scope, r.stat_key, r.threshold, r.tier,
+                       p.name AS player_name, p.is_retired,
+                       t.name AS team_name, opp.name AS opponent_name,
+                       l.abbr AS league_abbr
+                FROM milestones_achieved m
+                JOIN milestone_rules r ON r.id = m.rule_id
+                LEFT JOIN players p ON p.save_id = m.save_id AND p.player_id = m.player_id
+                LEFT JOIN teams t ON t.save_id = m.save_id AND t.team_id = m.team_id
+                LEFT JOIN teams opp ON opp.save_id = m.save_id AND opp.team_id = m.opponent_team_id
+                LEFT JOIN leagues l ON l.save_id = m.save_id AND l.league_id = m.league_id
+                WHERE m.save_id = ? AND r.visible = 1
+            """
+            params: List[Any] = [sid]
+            if league_id:
+                sql += " AND m.league_id = ?"; params.append(league_id)
+            if team_id:
+                sql += " AND m.team_id = ?"; params.append(team_id)
+            if season:
+                sql += " AND m.season = ?"; params.append(season)
+            if scope in ("career", "season", "streak"):
+                sql += " AND r.scope = ?"; params.append(scope)
+            elif scope == "postseason":
+                sql += " AND r.scope IN ('ps_career', 'ps_season', 'ps_streak')"
+            if subject in ("batting", "pitching", "team"):
+                sql += " AND r.stat_type = ?"; params.append(subject)
+            if tier:
+                sql += " AND r.tier = ?"; params.append(tier)
+            sql += " ORDER BY m.achieved_date DESC, m.id DESC LIMIT ?"
+            params.append(limit)
+            for r in conn.execute(sql, params):
+                d = dict(r)
+                is_team_ms = (d["stat_type"] == "team" or not d["player_id"])
+                tname_disp = loc_t(d["team_name"])
+                pname_disp = tname_disp if is_team_ms else loc_p(d["player_name"])
+                opp_disp = loc_t(d["opponent_name"])
+                opp_p_disp = loc_p(d.get("opponent_player_name"))
+                ctx = d.get("play_context") or ""
+                if "{opp}" in ctx:
+                    ctx = ctx.replace("{opp}", opp_p_disp or d.get("opponent_player_name") or "")
+                lbl = d["label"]
+                if (d.get("stat_key") or "").startswith("title_") and ctx.startswith("["):
+                    m_sub = re.match(r"^\[(AL|NL|KBO)\]\s*(.*)$", ctx)
+                    if m_sub:
+                        lbl = f"{m_sub.group(1)} {lbl}"
+                        ctx = m_sub.group(2)
+                items.append({
+                    "record_id": f"ms_{d['id']}",
+                    "date": d["achieved_date"],
+                    "sort_key": (d["achieved_date"], 2, d["id"]),
+                    "league_abbr": d["league_abbr"] or "",
+                    "scope": d["scope"],
+                    "subject": d["stat_type"],
+                    "tier": d["tier"] or "common",
+                    "label": lbl,
+                    "player_id": None if is_team_ms else d["player_id"],
+                    "player_name": pname_disp,
+                    "player_name_en": d["team_name"] if is_team_ms else (d["player_name"] or ""),
+                    "is_retired": False if is_team_ms else bool(d["is_retired"]),
+                    "team_name": tname_disp,
+                    "opponent_name": opp_disp,
+                    "opponent_player_name": opp_p_disp,
+                    "value_text": f"{d['value_after']:,}",
+                    "context": ctx,
+                    "message_id": None,
+                    "game_id": d["game_id"] if d.get("game_id") else None,
+                })
+
+        # 2. Single-Game Milestones & Special Feats (also shown in postseason filter if is_postseason=1)
+        if scope in (None, "", "game", "postseason"):
+            sql = """
+                SELECT f.*, t.name AS team_name, opp.name AS opponent_name,
+                       l.abbr AS league_abbr, p.name AS full_player_name, p.is_retired,
+                       COALESCE(g.is_postseason, 0) AS is_postseason
+                FROM special_feats f
+                LEFT JOIN milestone_rules r ON r.id = f.rule_id
+                LEFT JOIN games g ON g.save_id = f.save_id AND g.game_id = f.game_id
+                LEFT JOIN teams t ON t.save_id = f.save_id AND t.team_id = f.team_id
+                LEFT JOIN teams opp ON opp.save_id = f.save_id AND opp.team_id = f.opponent_team_id
+                LEFT JOIN leagues l ON l.save_id = f.save_id AND l.league_id = f.league_id
+                LEFT JOIN players p ON p.save_id = f.save_id AND p.player_id = f.player_id
+                WHERE f.save_id = ? AND COALESCE(r.visible, 1) = 1
+            """
+            params = [sid]
+            if scope == "postseason":
+                sql += " AND COALESCE(g.is_postseason, 0) = 1"
+            if league_id:
+                sql += " AND f.league_id = ?"; params.append(league_id)
+            if team_id:
+                sql += " AND f.team_id = ?"; params.append(team_id)
+            if season:
+                sql += " AND f.season = ?"; params.append(season)
+            if subject in ("batting", "pitching", "team"):
+                sql += " AND f.subject_type = ?"; params.append(subject)
+            if tier:
+                sql += " AND f.tier = ?"; params.append(tier)
+            sql += " ORDER BY f.game_date DESC, f.game_id DESC LIMIT ?"
+            params.append(limit)
+            for r in conn.execute(sql, params):
+                d = dict(r)
+                raw_pname = d["full_player_name"] or d["player_name"] or ""
+                is_team_feat = not d["player_id"]
+                pname_disp = loc_t(d["team_name"]) if is_team_feat else loc_p(raw_pname)
+                tname_disp = loc_t(d["team_name"])
+                opp_disp = loc_t(d["opponent_name"])
+                ctx = d["summary"] or ""
+                if (d.get("feat_type") or "").startswith("b2b_hr") and d.get("details_json"):
+                    try:
+                        dj = json.loads(d["details_json"])
+                        bnames_ko = ", ".join(loc_p(x.get("name") or "") for x in (dj.get("batters") or []))
+                        if bnames_ko:
+                            ctx = f"{dj.get('inning', '')} {bnames_ko} ({dj.get('count', 2)}연속 홈런)".strip()
+                    except Exception:
+                        pass
+                if " | " in ctx:
+                    left, right = ctx.split(" | ", 1)
+                    extra = left.replace(d["feat_label"], "").strip()
+                    ctx = f"{extra} {right}".strip() if extra else right
+                if d.get("is_postseason"):
+                    ctx = f"[PS] {ctx}".strip()
+                items.append({
+                    "record_id": f"ft_{d['id']}",
+                    "date": d["game_date"],
+                    "sort_key": (d["game_date"], 1, d["id"]),
+                    "league_abbr": d["league_abbr"] or "",
+                    "scope": "game",
+                    "subject": d.get("subject_type") or ("team" if is_team_feat else "batting"),
+                    "tier": d.get("tier") or "rare",
+                    "label": d["feat_label"],
+                    "player_id": d["player_id"] if d["player_id"] else None,
+                    "player_name": pname_disp,
+                    "player_name_en": raw_pname,
+                    "is_retired": bool(d.get("is_retired")),
+                    "team_name": tname_disp,
+                    "opponent_name": opp_disp,
+                    "opponent_player_name": "",
+                    "value_text": "-",
+                    "context": ctx,
+                    "message_id": None,
+                    "game_id": d["game_id"] if d.get("game_id") else None,
+                })
+
+        # 3. History Milestones (Awards, Championships, Trades, FA, Injuries, Retirements)
+        if scope in (None, "", "history"):
+            known_teams = {
+                r["name"].lower(): r["name"]
+                for r in conn.execute("SELECT name FROM teams WHERE save_id = ?", (sid,))
+            }
+            player_name_to_id = {
+                r["name"].lower(): r["player_id"]
+                for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (sid,))
+            }
+            filter_team_en = None
+            if team_id:
+                trow = conn.execute(
+                    "SELECT name FROM teams WHERE save_id = ? AND team_id = ?", (sid, team_id)
+                ).fetchone()
+                if trow:
+                    filter_team_en = trow["name"]
+
+            latest_gdate_row = conn.execute(
+                "SELECT MAX(game_date) FROM games WHERE save_id = ?", (sid,)
+            ).fetchone()
+            default_ev_date = (latest_gdate_row[0] if (latest_gdate_row and latest_gdate_row[0]) else "2026-10-31")
+
+            sql = """
+                SELECT e.*, t.name AS team_name, p.name AS player_name, p.position AS player_pos,
+                       p.is_retired, l.abbr AS league_abbr
+                FROM league_events e
+                LEFT JOIN teams t ON t.save_id = e.save_id AND t.team_id = e.primary_team_id
+                LEFT JOIN players p ON p.save_id = e.save_id AND p.player_id = e.primary_player_id
+                LEFT JOIN leagues l ON l.save_id = e.save_id AND l.league_id = e.league_id
+                WHERE e.save_id = ? AND e.event_type IN ('award','championship','trade','signing','injury','retirement')
+            """
+            params = [sid]
+            if league_id:
+                sql += " AND e.league_id = ?"; params.append(league_id)
+            if team_id:
+                if filter_team_en:
+                    sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ? OR e.body LIKE ?)"
+                    params.extend([team_id, f"%{team_id}%", f"%{filter_team_en}%"])
+                else:
+                    sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
+                    params.extend([team_id, f"%{team_id}%"])
+            sql += " ORDER BY e.message_id DESC LIMIT ?"
+            params.append(min(limit, 180))
+
+            for r in conn.execute(sql, params):
+                d = dict(r)
+                et = d["event_type"]
+                if is_fluff_event(d.get("title", ""), d.get("body", "")):
+                    continue
+
+                parsed_list: List[Dict[str, Any]] = []
+                if et == "trade":
+                    parsed_list.extend(
+                        parse_trade_events(d, known_teams, player_name_to_id, loc_p, loc_t, default_date=default_ev_date)
+                    )
+                elif et == "award":
+                    parsed_list.extend(
+                        parse_award_events(
+                            d, player_name_to_id, loc_p, loc_t,
+                            filter_team_name_en=filter_team_en, default_date=default_ev_date,
+                        )
+                    )
+                elif et == "championship":
+                    one = parse_championship_event(d, known_teams, loc_p, loc_t, default_date=default_ev_date)
+                    if one:
+                        parsed_list.append(one)
+                elif et == "signing":
+                    one = parse_signing_event(d, loc_p, loc_t, default_date=default_ev_date)
+                    if one:
+                        parsed_list.append(one)
+                elif et == "injury":
+                    one = parse_injury_event(d, loc_p, loc_t, default_date=default_ev_date)
+                    if one:
+                        parsed_list.append(one)
+                else:
+                    # retirement
+                    pos = (d.get("player_pos") or "").upper()
+                    has_player = bool(d.get("primary_player_id") and d.get("player_name"))
+                    if has_player:
+                        ev_subj = "pitching" if pos in ("SP", "RP", "CL", "P") else "batting"
+                        disp_dt, sort_dt = infer_event_date(d, default_ev_date)
+                        p_disp = loc_p(d["player_name"])
+                        t_disp = loc_t(d["team_name"])
+                        ret_ctx = f"{t_disp} {p_disp} 은퇴 선언".strip()
+                        parsed_list.append({
+                            "record_id": f"ev_{d['message_id']}",
+                            "date": disp_dt,
+                            "sort_key": (sort_dt, 0, d["message_id"]),
+                            "league_abbr": d["league_abbr"] or "",
+                            "scope": "history",
+                            "subject": ev_subj,
+                            "tier": "rare",
+                            "label": "은퇴",
+                            "player_id": d["primary_player_id"],
+                            "player_name": p_disp,
+                            "player_name_en": d["player_name"],
+                            "is_retired": True,
+                            "team_name": t_disp,
+                            "opponent_name": "",
+                            "opponent_player_name": "",
+                            "value_text": f"MSG#{d['message_id']}",
+                            "context": ret_ctx,
+                            "message_id": d["message_id"],
+                        })
+
+                for pit in parsed_list:
+                    if tier and pit["tier"] != tier:
+                        continue
+                    if subject and pit["subject"] != subject:
+                        continue
+                    items.append(pit)
+
+        # 4. Manual Milestones (User-added)
+        m_sql = "SELECT * FROM manual_milestones WHERE save_id = ?"
+        m_params: List[Any] = [sid]
+        if league_id:
+            m_sql += " AND (league_id IS NULL OR league_id = ?)"; m_params.append(league_id)
+        if team_id:
+            m_sql += " AND (team_id IS NULL OR team_id = ?)"; m_params.append(team_id)
+        if scope:
+            m_sql += " AND scope = ?"; m_params.append(scope)
+        if subject:
+            m_sql += " AND subject = ?"; m_params.append(subject)
+        if tier:
+            m_sql += " AND tier = ?"; m_params.append(tier)
+        for mr in conn.execute(m_sql, m_params):
+            d = dict(mr)
+            items.append({
+                "record_id": f"man_{d['id']}",
+                "date": d["record_date"],
+                "sort_key": (d["record_date"], 3, d["id"]),
+                "league_abbr": "",
+                "scope": d["scope"],
+                "subject": d["subject"],
+                "tier": d["tier"] or "common",
+                "label": d["label"],
+                "player_id": d["player_id"],
+                "player_name": d["player_name"],
+                "player_name_en": d["player_name"],
+                "is_retired": False,
+                "team_name": d["team_name"] or "",
+                "opponent_name": d["opponent_name"] or "",
+                "opponent_player_name": "",
+                "value_text": "수동",
+                "context": d["context"] or "",
+                "message_id": None,
+                "is_manual": True,
+            })
+
+        # 5. Apply User Inline Overrides (preserves edits across re-syncs!)
+        overrides = {
+            r["record_id"]: dict(r)
+            for r in conn.execute("SELECT * FROM milestone_overrides WHERE save_id = ?", (sid,))
+        }
+
+    filtered_items: List[Dict[str, Any]] = []
+    for it in items:
+        ov = overrides.get(it["record_id"])
+        if ov:
+            if ov.get("is_hidden"):
+                continue
+            if ov.get("custom_date"):
+                it["date"] = ov["custom_date"]
+            if ov.get("custom_tier"):
+                it["tier"] = ov["custom_tier"]
+            if ov.get("custom_label"):
+                it["label"] = ov["custom_label"]
+            if ov.get("custom_context") is not None:
+                it["context"] = ov["custom_context"]
+            it["is_edited"] = True
+        filtered_items.append(it)
+    items = filtered_items
+
+    if q_low:
+        items = [
+            it for it in items
+            if q_low in (it["player_name"] or "").lower()
+            or q_low in (it["player_name_en"] or "").lower()
+            or q_low in (it["team_name"] or "").lower()
+            or q_low in (it["label"] or "").lower()
+            or q_low in (it["context"] or "").lower()
+            or q_low in (it["opponent_name"] or "").lower()
+        ]
+
+    if season:
+        season_prefix = f"{season}-"
+        items = [it for it in items if (it.get("date") or "").startswith(season_prefix)]
+
+    items.sort(key=lambda x: x["sort_key"], reverse=True)
+    for it in items:
+        it.pop("sort_key", None)
+    return {"items": items[:limit], "total": len(items), "seasons": available_seasons}
+
+
+@app.put("/api/milestones/override")
+def api_override_milestone(req: MilestoneOverrideReq):
+    active = _require_active_save()
+    sid = active["id"]
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        if req.record_id.startswith("man_"):
+            mid = int(req.record_id.split("_", 1)[1])
+            row = conn.execute("SELECT * FROM manual_milestones WHERE id = ? AND save_id = ?", (mid, sid)).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="수동 기록을 찾을 수 없습니다.")
+            conn.execute(
+                """UPDATE manual_milestones
+                   SET record_date = COALESCE(?, record_date),
+                       tier = COALESCE(?, tier),
+                       label = COALESCE(?, label),
+                       context = COALESCE(?, context)
+                   WHERE id = ? AND save_id = ?""",
+                (req.date, req.tier, req.label, req.context, mid, sid),
+            )
+            return {"status": "ok", "record_id": req.record_id}
+
+        existing = conn.execute(
+            "SELECT * FROM milestone_overrides WHERE save_id = ? AND record_id = ?",
+            (sid, req.record_id),
+        ).fetchone()
+        c_date = req.date if req.date is not None else (existing["custom_date"] if existing else None)
+        c_tier = req.tier if req.tier is not None else (existing["custom_tier"] if existing else None)
+        c_label = req.label if req.label is not None else (existing["custom_label"] if existing else None)
+        c_ctx = req.context if req.context is not None else (existing["custom_context"] if existing else None)
+        c_hid = (1 if req.is_hidden else 0) if req.is_hidden is not None else (existing["is_hidden"] if existing else 0)
+        conn.execute(
+            """INSERT INTO milestone_overrides
+               (save_id, record_id, custom_date, custom_tier, custom_label, custom_context, is_hidden, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT(save_id, record_id) DO UPDATE SET
+                 custom_date = excluded.custom_date,
+                 custom_tier = excluded.custom_tier,
+                 custom_label = excluded.custom_label,
+                 custom_context = excluded.custom_context,
+                 is_hidden = excluded.is_hidden,
+                 updated_at = excluded.updated_at""",
+            (sid, req.record_id, c_date, c_tier, c_label, c_ctx, c_hid, now_iso),
+        )
+    return {"status": "ok", "record_id": req.record_id}
+
+
+@app.post("/api/milestones/manual")
+def api_create_manual_milestone(req: ManualMilestoneCreateReq):
+    active = _require_active_save()
+    sid = active["id"]
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT INTO manual_milestones
+               (save_id, league_id, team_id, player_id, record_date, scope, subject, tier,
+                player_name, team_name, label, opponent_name, context, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                sid, req.league_id, req.team_id, req.player_id, req.record_date.strip(),
+                req.scope, req.subject, req.tier, req.player_name.strip(),
+                req.team_name.strip(), req.label.strip(), req.opponent_name.strip(),
+                req.context.strip(), now_iso,
+            ),
+        )
+        new_id = cur.lastrowid
+    return {"status": "ok", "record_id": f"man_{new_id}"}
+
+
+@app.delete("/api/milestones/record/{record_id}")
+def api_delete_or_hide_milestone(record_id: str):
+    active = _require_active_save()
+    sid = active["id"]
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with get_conn() as conn:
+        if record_id.startswith("man_"):
+            mid = int(record_id.split("_", 1)[1])
+            conn.execute("DELETE FROM manual_milestones WHERE id = ? AND save_id = ?", (mid, sid))
+            return {"status": "deleted"}
+        conn.execute(
+            """INSERT INTO milestone_overrides (save_id, record_id, is_hidden, updated_at)
+               VALUES (?, ?, 1, ?)
+               ON CONFLICT(save_id, record_id) DO UPDATE SET is_hidden = 1, updated_at = excluded.updated_at""",
+            (sid, record_id, now_iso),
+        )
+    return {"status": "hidden"}
+
+
+@app.get("/api/milestones")
+def api_milestones(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    scope: Optional[str] = None,
+    stat_type: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(150, le=500),
+):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        sql = """
+            SELECT m.*, r.label, r.stat_type, r.scope, r.stat_key, r.threshold, r.tier,
+                   p.name AS player_name, p.is_retired,
+                   t.name AS team_name, opp.name AS opponent_name,
+                   l.abbr AS league_abbr
+            FROM milestones_achieved m
+            JOIN milestone_rules r ON r.id = m.rule_id
+            LEFT JOIN players p ON p.save_id = m.save_id AND p.player_id = m.player_id
+            LEFT JOIN teams t ON t.save_id = m.save_id AND t.team_id = m.team_id
+            LEFT JOIN teams opp ON opp.save_id = m.save_id AND opp.team_id = m.opponent_team_id
+            LEFT JOIN leagues l ON l.save_id = m.save_id AND l.league_id = m.league_id
+            WHERE m.save_id = ?
+        """
+        params: List[Any] = [sid]
+        if league_id:
+            sql += " AND m.league_id = ?"; params.append(league_id)
+        if team_id:
+            sql += " AND m.team_id = ?"; params.append(team_id)
+        if scope:
+            sql += " AND r.scope = ?"; params.append(scope)
+        if stat_type:
+            sql += " AND r.stat_type = ?"; params.append(stat_type)
+        if q:
+            sql += " AND (p.name LIKE ? OR r.label LIKE ? OR t.name LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like, like])
+        sql += " ORDER BY m.achieved_date DESC, m.id DESC LIMIT ?"
+        params.append(limit)
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            d["player_name"] = loc_p(d["player_name"])
+            d["team_name"] = loc_t(d["team_name"])
+            d["opponent_name"] = loc_t(d["opponent_name"])
+            opp_p = loc_p(d.get("opponent_player_name"))
+            if d.get("play_context") and "{opp}" in d["play_context"]:
+                d["play_context"] = d["play_context"].replace("{opp}", opp_p or d.get("opponent_player_name") or "")
+            rows.append(d)
+    return {"milestones": rows}
+
+
+# ---------- Milestone Rules CRUD ----------
+@app.get("/api/milestones/rules")
+def api_get_rules():
+    with get_conn() as conn:
+        rules = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT * FROM milestone_rules
+                   ORDER BY CASE scope
+                              WHEN 'career' THEN 1
+                              WHEN 'season' THEN 2
+                              WHEN 'streak' THEN 3
+                              WHEN 'ps_career' THEN 4
+                              WHEN 'ps_season' THEN 5
+                              WHEN 'ps_streak' THEN 6
+                              ELSE 7
+                            END,
+                            stat_type, stat_key, threshold"""
+            )
+        ]
+    return {"rules": rules}
+
+
+@app.post("/api/milestones/rules")
+def api_add_rule(req: RuleCreateReq):
+    with get_conn() as conn:
+        cur = conn.execute(
+            """INSERT OR REPLACE INTO milestone_rules
+               (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled, visible)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)""",
+            (req.stat_type, req.scope, req.stat_key, req.threshold, req.label, req.tier, req.countdown_start, req.group_key),
+        )
+        rid = cur.lastrowid
+    active = get_active_save()
+    if active:
+        recalculate_milestones(active["id"])
+    return {"id": rid, "status": "ok"}
+
+
+@app.post("/api/milestones/rules/bulk-visibility")
+def api_bulk_rule_visibility(req: RuleBulkVisibilityReq):
+    if not req.rule_ids:
+        return {"status": "ok", "updated": 0}
+    vis = 1 if req.visible else 0
+    with get_conn() as conn:
+        ph = ",".join("?" for _ in req.rule_ids)
+        cur = conn.execute(
+            f"UPDATE milestone_rules SET visible = ? WHERE id IN ({ph})",
+            [vis] + req.rule_ids,
+        )
+    return {"status": "ok", "updated": cur.rowcount}
+
+
+@app.post("/api/milestones/rules/generate")
+def api_generate_rules(req: RuleGenerateReq):
+    if req.step_val <= 0 or req.max_val < req.start_val:
+        raise HTTPException(status_code=400, detail="시작값, 간격, 최대값을 올바르게 입력하세요.")
+    thresholds = list(range(req.start_val, req.max_val + 1, req.step_val))
+    if len(thresholds) > 30:
+        raise HTTPException(status_code=400, detail="한 번에 최대 30개 단계까지만 생성할 수 있습니다.")
+    tier_palette = req.tiers if req.tiers else ["common", "rare", "epic", "legendary"]
+    created = 0
+    with get_conn() as conn:
+        n = len(thresholds)
+        for idx, th in enumerate(thresholds):
+            tier_idx = min(len(tier_palette) - 1, int(idx * len(tier_palette) / max(1, n)))
+            tier = tier_palette[tier_idx]
+            cd_start = max(1, th - req.countdown_margin) if (req.countdown_margin and req.scope in ("career", "season")) else None
+            lbl = f"{req.label_prefix}{th:,}{req.label_suffix}".strip()
+            conn.execute(
+                """INSERT INTO milestone_rules
+                   (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled, visible)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+                   ON CONFLICT(stat_type, scope, stat_key, threshold) DO UPDATE SET
+                     label = excluded.label,
+                     tier = excluded.tier,
+                     countdown_start = excluded.countdown_start,
+                     enabled = 1,
+                     visible = 1""",
+                (req.stat_type, req.scope, req.stat_key, th, lbl, tier, cd_start, req.group_key),
+            )
+            created += 1
+    active = get_active_save()
+    if active:
+        recalculate_milestones(active["id"])
+    return {"status": "ok", "created": created}
+
+
+@app.put("/api/milestones/rules/{rule_id}")
+def api_update_rule(rule_id: int, req: RuleUpdateReq):
+    need_recalc = False
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM milestone_rules WHERE id = ?", (rule_id,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="규칙을 찾을 수 없습니다.")
+        enabled = (1 if req.enabled else 0) if req.enabled is not None else row["enabled"]
+        visible = (1 if req.visible else 0) if req.visible is not None else row["visible"]
+        tier = req.tier if req.tier is not None else row["tier"]
+        cd_start = None if req.clear_countdown_start else (req.countdown_start if req.countdown_start is not None else row["countdown_start"])
+        label = req.label if req.label is not None else row["label"]
+        threshold = req.threshold if req.threshold is not None else row["threshold"]
+        if enabled != row["enabled"] or threshold != row["threshold"] or tier != row["tier"] or label != row["label"]:
+            need_recalc = True
+        conn.execute(
+            "UPDATE milestone_rules SET enabled=?, visible=?, tier=?, countdown_start=?, label=?, threshold=? WHERE id=?",
+            (enabled, visible, tier, cd_start, label, threshold, rule_id),
+        )
+    if need_recalc:
+        active = get_active_save()
+        if active:
+            recalculate_milestones(active["id"])
+    return {"status": "ok", "id": rule_id}
+
+
+@app.delete("/api/milestones/rules/{rule_id}")
+def api_delete_rule(rule_id: int):
+    with get_conn() as conn:
+        conn.execute("DELETE FROM milestone_rules WHERE id = ?", (rule_id,))
+    active = get_active_save()
+    if active:
+        recalculate_milestones(active["id"])
+    return {"status": "deleted"}
+
+
+# ---------- Countdowns & Preseason ----------
+@app.get("/api/countdowns")
+def api_countdowns(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    limit: int = Query(50, le=200),
+):
+    active = _require_active_save()
+    rows = get_countdowns(active["id"], league_id=league_id, team_id=team_id, limit=limit)
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        for r in rows:
+            r["player_name"] = loc_p(r["player_name"])
+            r["team_name"] = loc_t(r["team_name"])
+    return {"countdowns": rows}
+
+
+@app.get("/api/preseason-preview")
+def api_preseason_preview(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    limit: int = Query(40, le=200),
+):
+    active = _require_active_save()
+    rows = get_preseason_preview(active["id"], league_id=league_id, team_id=team_id, limit=limit)
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        for r in rows:
+            r["player_name"] = loc_p(r["player_name"])
+            r["team_name"] = loc_t(r["team_name"])
+    return {"previews": rows}
+
+
+@app.get("/api/feats")
+def api_feats(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    feat_type: Optional[str] = None,
+    q: Optional[str] = None,
+    limit: int = Query(150, le=500),
+):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        sql = """
+            SELECT f.*, t.name AS team_name, opp.name AS opponent_name,
+                   l.abbr AS league_abbr, p.name AS full_player_name, p.is_retired
+            FROM special_feats f
+            LEFT JOIN teams t ON t.save_id = f.save_id AND t.team_id = f.team_id
+            LEFT JOIN teams opp ON opp.save_id = f.save_id AND opp.team_id = f.opponent_team_id
+            LEFT JOIN leagues l ON l.save_id = f.save_id AND l.league_id = f.league_id
+            LEFT JOIN players p ON p.save_id = f.save_id AND p.player_id = f.player_id
+            WHERE f.save_id = ?
+        """
+        params: List[Any] = [sid]
+        if league_id:
+            sql += " AND f.league_id = ?"; params.append(league_id)
+        if team_id:
+            sql += " AND f.team_id = ?"; params.append(team_id)
+        if feat_type:
+            sql += " AND f.feat_type = ?"; params.append(feat_type)
+        if q:
+            sql += " AND (f.summary LIKE ? OR f.player_name LIKE ? OR t.name LIKE ? OR p.name LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like, like, like])
+        sql += " ORDER BY f.game_date DESC, f.game_id DESC LIMIT ?"
+        params.append(limit)
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            d["team_name"] = loc_t(d["team_name"])
+            d["opponent_name"] = loc_t(d["opponent_name"])
+            d["full_player_name"] = loc_p(d["full_player_name"] or d["player_name"])
+            d["player_name"] = loc_p(d["player_name"])
+            rows.append(d)
+    return {"feats": rows}
+
+
+@app.get("/api/events")
+def api_events(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    event_type: Optional[str] = None,
+    notable_only: bool = False,
+    q: Optional[str] = None,
+    limit: int = Query(120, le=500),
+):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        sql = """
+            SELECT e.*, t.name AS team_name, p.name AS player_name, l.abbr AS league_abbr
+            FROM league_events e
+            LEFT JOIN teams t ON t.save_id = e.save_id AND t.team_id = e.primary_team_id
+            LEFT JOIN players p ON p.save_id = e.save_id AND p.player_id = e.primary_player_id
+            LEFT JOIN leagues l ON l.save_id = e.save_id AND l.league_id = e.league_id
+            WHERE e.save_id = ?
+        """
+        params: List[Any] = [sid]
+        if league_id:
+            sql += " AND e.league_id = ?"; params.append(league_id)
+        if team_id:
+            sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
+            params.extend([team_id, f"%{team_id}%"])
+        if notable_only:
+            sql += " AND e.event_type IN ('award','championship','trade','signing','retirement')"
+        if event_type:
+            sql += " AND e.event_type = ?"; params.append(event_type)
+        if q:
+            sql += " AND (e.title LIKE ? OR e.body LIKE ?)"
+            like = f"%{q}%"
+            params.extend([like, like])
+        sql += " ORDER BY e.message_id DESC LIMIT ?"
+        params.append(limit * 2 if notable_only else limit)
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            if notable_only and is_fluff_event(d.get("title", ""), d.get("body", "")):
+                continue
+            d["team_name"] = loc_t(d["team_name"])
+            d["player_name"] = loc_p(d["player_name"])
+            rows.append(d)
+            if len(rows) >= limit:
+                break
+
+        tc_sql = "SELECT event_type, COUNT(*) AS cnt FROM league_events WHERE save_id = ?"
+        tc_params: List[Any] = [sid]
+        if league_id:
+            tc_sql += " AND league_id = ?"; tc_params.append(league_id)
+        if team_id:
+            tc_sql += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"
+            tc_params.extend([team_id, f"%{team_id}%"])
+        tc_sql += " GROUP BY event_type ORDER BY cnt DESC"
+        type_counts = [dict(r) for r in conn.execute(tc_sql, tc_params)]
+    return {"events": rows, "type_counts": type_counts}
+
+
+@app.get("/api/games/{game_id}")
+def api_game_boxscore(game_id: int):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        g = conn.execute(
+            """SELECT g.*, ta.name AS away_team, th.name AS home_team,
+                      l.abbr AS league_abbr, p.name AS potg_name
+               FROM games g
+               LEFT JOIN teams ta ON ta.save_id = g.save_id AND ta.team_id = g.away_team_id
+               LEFT JOIN teams th ON th.save_id = g.save_id AND th.team_id = g.home_team_id
+               LEFT JOIN leagues l ON l.save_id = g.save_id AND l.league_id = g.league_id
+               LEFT JOIN players p ON p.save_id = g.save_id AND p.player_id = g.potg_player_id
+               WHERE g.save_id = ? AND g.game_id = ?""",
+            (sid, game_id),
+        ).fetchone()
+        if not g:
+            raise HTTPException(status_code=404, detail="경기 기록을 찾을 수 없습니다.")
+        gd = dict(g)
+        gd["away_team"] = loc_t(gd["away_team"])
+        gd["home_team"] = loc_t(gd["home_team"])
+        gd["potg_name"] = loc_p(gd["potg_name"]) if gd.get("potg_name") else ""
+
+        bat_rows = [
+            {**dict(r), "player_name": loc_p(r["player_name"])}
+            for r in conn.execute(
+                """SELECT gb.*, p.name AS player_name
+                   FROM game_batting gb
+                   LEFT JOIN players p ON p.save_id = gb.save_id AND p.player_id = gb.player_id
+                   WHERE gb.save_id = ? AND gb.game_id = ?
+                   ORDER BY gb.batting_order ASC, gb.is_starter DESC, gb.player_id ASC""",
+                (sid, game_id),
+            )
+        ]
+        pit_rows = [
+            {**dict(r), "player_name": loc_p(r["player_name"])}
+            for r in conn.execute(
+                """SELECT gp.*, p.name AS player_name
+                   FROM game_pitching gp
+                   LEFT JOIN players p ON p.save_id = gp.save_id AND p.player_id = gp.player_id
+                   WHERE gp.save_id = ? AND gp.game_id = ?
+                   ORDER BY gp.pitch_order ASC, gp.is_starter DESC, gp.player_id ASC""",
+                (sid, game_id),
+            )
+        ]
+
+        away_tid = g["away_team_id"]
+        home_tid = g["home_team_id"]
+        return {
+            "game": gd,
+            "away_batting": [r for r in bat_rows if r["team_id"] == away_tid],
+            "home_batting": [r for r in bat_rows if r["team_id"] == home_tid],
+            "away_pitching": [r for r in pit_rows if r["team_id"] == away_tid],
+            "home_pitching": [r for r in pit_rows if r["team_id"] == home_tid],
+        }
+
+
+@app.get("/api/dashboard/highlights")
+def api_dashboard_highlights(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+):
+    """Returns imminent career milestones, major season race counters, and recent notable highlights."""
+    active = _require_active_save()
+    sid = active["id"]
+    all_cd = get_countdowns(sid, league_id=league_id, team_id=team_id, limit=80)
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        for c in all_cd:
+            c["player_name"] = loc_p(c["player_name"])
+            c["team_name"] = loc_t(c["team_name"])
+
+        imminent_career = [c for c in all_cd if c["scope"] == "career"][:8]
+        # Major season milestones (200H, 30/40/50HR, 100RBI, 100R, 40SB, 180/200IP, 200K, 15/20W, 30/40SV)
+        major_season = [
+            c for c in all_cd
+            if c["scope"] == "season" and (
+                (c["stat_key"] == "h" and c["threshold"] >= 180)
+                or (c["stat_key"] == "hr" and c["threshold"] >= 30)
+                or (c["stat_key"] in ("rbi", "r") and c["threshold"] >= 100)
+                or (c["stat_key"] == "sb" and c["threshold"] >= 40)
+                or (c["stat_key"] == "ip" and c["threshold"] >= 180)
+                or (c["stat_key"] == "k" and c["threshold"] >= 200)
+                or (c["stat_key"] == "w" and c["threshold"] >= 15)
+                or (c["stat_key"] == "sv" and c["threshold"] >= 30)
+            )
+        ][:6]
+
+        # Check if the latest regular season is already completed (postseason/offseason)
+        from .tracker import _get_completed_seasons
+        comp_seasons = _get_completed_seasons(conn, sid)
+        if league_id:
+            cur_s_row = conn.execute(
+                "SELECT MAX(season) AS ms FROM games WHERE save_id = ? AND league_id = ? AND is_postseason = 0",
+                (sid, league_id),
+            ).fetchone()
+            cur_s = cur_s_row["ms"] if (cur_s_row and cur_s_row["ms"]) else 2026
+            season_ended = (league_id, cur_s) in comp_seasons
+        else:
+            cur_s_row = conn.execute(
+                "SELECT MAX(season) AS ms FROM games WHERE save_id = ? AND is_postseason = 0", (sid,)
+            ).fetchone()
+            cur_s = cur_s_row["ms"] if (cur_s_row and cur_s_row["ms"]) else 2026
+            tracked_lids = [
+                r[0] for r in conn.execute("SELECT league_id FROM leagues WHERE save_id = ? AND tracked = 1", (sid,))
+            ]
+            season_ended = bool(tracked_lids) and all((lid, cur_s) in comp_seasons for lid in tracked_lids)
+
+        if season_ended:
+            major_season = []
+
+        # Mid-season fallback: only while regular season is still active
+        if not season_ended and len(major_season) < 6:
+            lid_f = "AND gb.league_id = ?" if league_id else ""
+            tid_f = "AND p.current_team_id = ?" if team_id else ""
+            params_b: List[Any] = [sid, cur_s] + ([league_id] if league_id else []) + ([team_id] if team_id else [])
+            seen_keys = {(c["player_id"], c["label"]) for c in major_season}
+            # Batting leaders chasing 40HR / 200H / 100RBI / 40SB
+            candidates: List[Dict[str, Any]] = []
+            for r in conn.execute(
+                f"""SELECT gb.player_id, p.name AS pname, t.name AS tname,
+                           SUM(gb.h) AS h, SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi, SUM(gb.sb) AS sb
+                    FROM game_batting gb
+                    JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                    LEFT JOIN players p ON p.save_id = gb.save_id AND p.player_id = gb.player_id
+                    LEFT JOIN teams t ON t.save_id = gb.save_id AND t.team_id = p.current_team_id
+                    WHERE gb.save_id = ? AND gb.season = ? AND COALESCE(p.is_retired, 0) = 0 {lid_f} {tid_f}
+                    GROUP BY gb.player_id""",
+                params_b,
+            ):
+                for sk, target, lbl, tier in (
+                    ("hr", 40, "시즌 40홈런", "rare"),
+                    ("h", 200, "시즌 200안타", "epic"),
+                    ("rbi", 100, "시즌 100타점", "common"),
+                    ("sb", 40, "시즌 40도루", "common"),
+                ):
+                    v = r[sk] or 0
+                    if 0 < v < target and (v / target) >= 0.55 and (r["player_id"], lbl) not in seen_keys:
+                        pct = round((v / target) * 100, 1)
+                        candidates.append({
+                            "player_id": r["player_id"], "player_name": loc_p(r["pname"]),
+                            "team_name": loc_t(r["tname"]), "label": lbl, "tier": tier,
+                            "current": v, "threshold": target, "remaining": target - v,
+                            "progress_pct": pct, "pace_text": f"진행 {round(pct)}%",
+                        })
+            lid_fp = "AND gp.league_id = ?" if league_id else ""
+            params_p: List[Any] = [sid, cur_s] + ([league_id] if league_id else []) + ([team_id] if team_id else [])
+            for r in conn.execute(
+                f"""SELECT gp.player_id, p.name AS pname, t.name AS tname,
+                           SUM(gp.outs) / 3 AS ip, SUM(gp.k) AS k, SUM(gp.w) AS w, SUM(gp.sv) AS sv
+                    FROM game_pitching gp
+                    JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                    LEFT JOIN players p ON p.save_id = gp.save_id AND p.player_id = gp.player_id
+                    LEFT JOIN teams t ON t.save_id = gp.save_id AND t.team_id = p.current_team_id
+                    WHERE gp.save_id = ? AND gp.season = ? AND COALESCE(p.is_retired, 0) = 0 {lid_fp} {tid_f}
+                    GROUP BY gp.player_id""",
+                params_p,
+            ):
+                for sk, target, lbl, tier in (
+                    ("w", 20, "시즌 20승", "epic"),
+                    ("k", 200, "시즌 200탈삼진", "common"),
+                    ("ip", 200, "시즌 200이닝", "rare"),
+                    ("sv", 30, "시즌 30세이브", "common"),
+                ):
+                    v = r[sk] or 0
+                    if 0 < v < target and (v / target) >= 0.55 and (r["player_id"], lbl) not in seen_keys:
+                        pct = round((v / target) * 100, 1)
+                        candidates.append({
+                            "player_id": r["player_id"], "player_name": loc_p(r["pname"]),
+                            "team_name": loc_t(r["tname"]), "label": lbl, "tier": tier,
+                            "current": v, "threshold": target, "remaining": target - v,
+                            "progress_pct": pct, "pace_text": f"진행 {round(pct)}%",
+                        })
+            candidates.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+            major_season.extend(candidates[: 6 - len(major_season)])
+
+    # Unified combined race list (career + major season, deduped, sorted by progress & urgency)
+    combined = []
+    seen_c = set()
+    for item in imminent_career + major_season:
+        k = (item["player_id"], item["label"])
+        if k not in seen_c:
+            seen_c.add(k)
+            if "scope" not in item:
+                item["scope"] = "season"
+            combined.append(item)
+    combined.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+
+    active_streaks = get_active_streaks(sid, league_id=league_id, team_id=team_id, limit=8)
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        for s in active_streaks:
+            s["player_name"] = loc_p(s["player_name"])
+            s["team_name"] = loc_t(s["team_name"])
+
+    return {
+        "imminent_career": imminent_career,
+        "major_season": major_season,
+        "race_cards": combined[:8],
+        "active_streaks": active_streaks,
+    }
+
+
+def _build_postseason_bracket(
+    conn, save_id: int, league_id: Optional[int], season: int, is_kbo: bool, loc_t
+) -> Optional[Dict[str, Any]]:
+    """Deterministically reconstructs MLB AL/NL tree bracket or KBO stepladder bracket from games(is_postseason=1)."""
+    sql = """
+        SELECT game_id, game_date, away_team_id, home_team_id, away_score, home_score
+        FROM games
+        WHERE save_id = ? AND season = ? AND is_postseason = 1
+    """
+    params: List[Any] = [save_id, season]
+    if league_id:
+        sql += " AND league_id = ?"; params.append(league_id)
+    sql += " ORDER BY game_date ASC, game_id ASC"
+    rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        return None
+
+    teams_en = {
+        r["team_id"]: r["name"]
+        for r in conn.execute("SELECT team_id, name FROM teams WHERE save_id = ?", (save_id,))
+    }
+
+    series_map: Dict[tuple, Dict[str, Any]] = {}
+    for r in rows:
+        a, h = r["away_team_id"], r["home_team_id"]
+        pair = (min(a, h), max(a, h))
+        if pair not in series_map:
+            series_map[pair] = {
+                "t1": pair[0], "t2": pair[1],
+                "w1": 0, "w2": 0,
+                "start": r["game_date"], "end": r["game_date"],
+                "games": 0,
+            }
+        s = series_map[pair]
+        s["games"] += 1
+        if r["game_date"] < s["start"]:
+            s["start"] = r["game_date"]
+        if r["game_date"] > s["end"]:
+            s["end"] = r["game_date"]
+        if (r["away_score"] or 0) > (r["home_score"] or 0):
+            if a == s["t1"]:
+                s["w1"] += 1
+            else:
+                s["w2"] += 1
+        elif (r["home_score"] or 0) > (r["away_score"] or 0):
+            if h == s["t1"]:
+                s["w1"] += 1
+            else:
+                s["w2"] += 1
+
+    all_series = []
+    for s in series_map.values():
+        t1_en = teams_en.get(s["t1"], str(s["t1"]))
+        t2_en = teams_en.get(s["t2"], str(s["t2"]))
+        winner_id = s["t1"] if s["w1"] >= s["w2"] else s["t2"]
+        loser_id = s["t2"] if winner_id == s["t1"] else s["t1"]
+        all_series.append({
+            "t1": s["t1"], "t2": s["t2"],
+            "t1_en": t1_en, "t2_en": t2_en,
+            "t1_name": loc_t(t1_en), "t2_name": loc_t(t2_en),
+            "w1": s["w1"], "w2": s["w2"],
+            "winner_id": winner_id,
+            "winner_name": loc_t(teams_en.get(winner_id, str(winner_id))),
+            "loser_name": loc_t(teams_en.get(loser_id, str(loser_id))),
+            "score": f"{max(s['w1'], s['w2'])}-{min(s['w1'], s['w2'])}",
+            "start": s["start"], "end": s["end"],
+            "games": s["games"],
+        })
+    all_series.sort(key=lambda x: (x["start"], x["end"]))
+
+    # KBO stepladder format (4 rounds: WC -> Semi-PO -> PO -> KS)
+    if is_kbo or len(all_series) <= 5:
+        round_names_map = {
+            4: ["와일드카드 결정전", "준플레이오프", "플레이오프", "한국시리즈"],
+            3: ["준플레이오프", "플레이오프", "한국시리즈"],
+            2: ["플레이오프", "한국시리즈"],
+            1: ["한국시리즈"],
+        }
+        rnames = round_names_map.get(len(all_series), [f"{i+1}라운드" for i in range(len(all_series))])
+        steps = []
+        for idx, ser in enumerate(all_series):
+            steps.append({**ser, "round": rnames[idx] if idx < len(rnames) else f"라운드 {idx+1}"})
+        final = steps[-1]
+        return {
+            "format": "kbo_ladder",
+            "season": season,
+            "champion": final["winner_name"],
+            "runner_up": final["loser_name"],
+            "final_score": final["score"],
+            "steps": steps,
+        }
+
+    # MLB symmetric AL / NL tree bracket (WC -> DS -> LCS -> WS)
+    al_set = {x.lower() for x in MLB_AL_TEAMS}
+    nl_set = {x.lower() for x in MLB_NL_TEAMS}
+
+    def _team_sub(en_name: str) -> str:
+        low = (en_name or "").lower()
+        if low in al_set:
+            return "AL"
+        if low in nl_set:
+            return "NL"
+        return ""
+
+    # Identify World Series (latest series where teams are from opposite subleagues, or latest overall)
+    ws = None
+    for ser in reversed(all_series):
+        s1, s2 = _team_sub(ser["t1_en"]), _team_sub(ser["t2_en"])
+        if s1 and s2 and s1 != s2:
+            ws = ser
+            break
+    if not ws:
+        ws = all_series[-1]
+
+    used = {id(ws)}
+
+    def _find_prev_won_by(tid: int, before_start: str) -> Optional[Dict[str, Any]]:
+        cands = [
+            ser for ser in all_series
+            if id(ser) not in used and ser["winner_id"] == tid and ser["start"] <= before_start
+        ]
+        if not cands:
+            return None
+        chosen = cands[-1]
+        used.add(id(chosen))
+        return chosen
+
+    # Split WS teams into AL and NL
+    ws_s1 = _team_sub(ws["t1_en"])
+    if ws_s1 == "NL":
+        al_ws_tid, nl_ws_tid = ws["t2"], ws["t1"]
+    else:
+        al_ws_tid, nl_ws_tid = ws["t1"], ws["t2"]
+
+    def _build_side(champ_tid: int) -> Dict[str, Any]:
+        lcs = _find_prev_won_by(champ_tid, ws["start"])
+        ds_list: List[Optional[Dict[str, Any]]] = []
+        wc_list: List[Optional[Dict[str, Any]]] = []
+        if lcs:
+            for tid in (lcs["t1"], lcs["t2"]):
+                ds = _find_prev_won_by(tid, lcs["start"])
+                ds_list.append(ds)
+                if ds:
+                    wc = _find_prev_won_by(ds["t1"], ds["start"]) or _find_prev_won_by(ds["t2"], ds["start"])
+                    wc_list.append(wc)
+                else:
+                    wc_list.append(None)
+        return {"lcs": lcs, "ds": ds_list, "wc": wc_list}
+
+    al_side = _build_side(al_ws_tid)
+    nl_side = _build_side(nl_ws_tid)
+
+    return {
+        "format": "mlb_tree",
+        "season": season,
+        "champion": ws["winner_name"],
+        "runner_up": ws["loser_name"],
+        "final_score": ws["score"],
+        "ws": ws,
+        "al": al_side,
+        "nl": nl_side,
+    }
+
+
+@app.get("/api/almanac")
+def api_almanac(
+    league_id: Optional[int] = None,
+):
+    """Returns Category-based Multi-Season Almanac archive: champions, major awards, all-star, batting/pitching titles, position awards, and highlights across all seasons."""
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+
+        s_sql = "SELECT DISTINCT season FROM games WHERE save_id = ?"
+        s_params: List[Any] = [sid]
+        if league_id:
+            s_sql += " AND league_id = ?"; s_params.append(league_id)
+        s_sql += " ORDER BY season DESC"
+        seasons = [r[0] for r in conn.execute(s_sql, s_params) if r[0]]
+        if not seasons:
+            return {"seasons": [], "league_abbr": "", "categories": {}}
+
+        league_abbr = ""
+        if league_id:
+            lr = conn.execute(
+                "SELECT abbr, name FROM leagues WHERE save_id = ? AND league_id = ?", (sid, league_id)
+            ).fetchone()
+            if lr:
+                league_abbr = lr["abbr"] or lr["name"] or ""
+
+        known_teams = {
+            r["name"].lower(): r["name"]
+            for r in conn.execute("SELECT name FROM teams WHERE save_id = ?", (sid,))
+            if r["name"]
+        }
+        player_name_to_id = {
+            r["name"].lower(): r["player_id"]
+            for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (sid,))
+            if r["name"]
+        }
+
+        champions_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+        major_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+        pos_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+        allstar_by_yr: Dict[int, Dict[str, Any]] = {yr: {"games": [], "rosters": []} for yr in seasons}
+        titles_bat_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+        titles_pit_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+        highlights_by_yr: Dict[int, List[Dict[str, Any]]] = {yr: [] for yr in seasons}
+
+        # 1. Champions, Major Awards, Position Awards, All-Star — STRICTLY filtered to tracked league_id (NO NULL leak!)
+        ev_sql = """
+            SELECT e.*, p.name AS player_name, p.position AS player_pos, p.is_retired,
+                   t.name AS team_name, l.abbr AS league_abbr
+            FROM league_events e
+            LEFT JOIN players p ON p.save_id = e.save_id AND p.player_id = e.primary_player_id
+            LEFT JOIN teams t ON t.save_id = e.save_id AND t.team_id = e.primary_team_id
+            LEFT JOIN leagues l ON l.save_id = e.save_id AND l.league_id = e.league_id
+            WHERE e.save_id = ? AND e.event_type IN ('championship', 'award')
+        """
+        ev_params: List[Any] = [sid]
+        if league_id:
+            ev_sql += " AND e.league_id = ?"; ev_params.append(league_id)
+        else:
+            ev_sql += " AND e.league_id IN (SELECT league_id FROM leagues WHERE save_id = ? AND tracked = 1)"
+            ev_params.append(sid)
+        ev_sql += " ORDER BY COALESCE(e.event_date, '') DESC, e.message_id DESC"
+
+        seen_ch = set()
+        seen_aw = set()
+        seen_as_game = set()
+        seen_as_roster = set()
+
+        for r in conn.execute(ev_sql, ev_params):
+            ev = dict(r)
+            yr = ev.get("season")
+            if yr not in champions_by_yr:
+                continue
+
+            if ev["event_type"] == "championship":
+                parsed = parse_championship_event(ev, known_teams, loc_p, loc_t)
+                if parsed:
+                    dk = (yr, parsed["label"], parsed["team_name"])
+                    if dk not in seen_ch:
+                        seen_ch.add(dk)
+                        champions_by_yr[yr].append(parsed)
+            elif ev["event_type"] == "award":
+                # Check All-Star events first
+                as_item = parse_all_star_event(ev, player_name_to_id, loc_p, loc_t)
+                if as_item:
+                    if as_item["kind"] == "game":
+                        gk = (yr, as_item["winner"], as_item["score"], as_item["mvp_name"])
+                        if gk not in seen_as_game:
+                            seen_as_game.add(gk)
+                            allstar_by_yr[yr]["games"].append(as_item)
+                    elif as_item["kind"] == "roster":
+                        rk = (yr, as_item["subleague"])
+                        if rk not in seen_as_roster:
+                            seen_as_roster.add(rk)
+                            allstar_by_yr[yr]["rosters"].append(as_item)
+                    continue
+
+                t_low = (ev.get("title") or "").lower()
+                if "player of the week" in t_low or "of the month" in t_low:
+                    continue
+                for a in parse_award_events(ev, player_name_to_id, loc_p, loc_t):
+                    lbl = a["label"]
+                    if "이주의 선수" in lbl or "이달의" in lbl or "올스타전" in lbl:
+                        continue
+                    dk = (yr, lbl, a["player_name"])
+                    if dk in seen_aw:
+                        continue
+                    seen_aw.add(dk)
+                    if "글러브" in lbl or "스틱" in lbl:
+                        pos_by_yr[yr].append(a)
+                    elif any(k in lbl for k in ("MVP", "사이영", "신인왕", "최고 구원", "최고 투수", "명예의 전당")):
+                        ctx_txt = a.get("context") or ""
+                        ev_month = int((a.get("date") or "0000-00")[5:7]) if len(a.get("date") or "") >= 7 and (a.get("date") or "")[5:7].isdigit() else 0
+                        # Season-end major awards always occur in Oct/Nov/Dec (or HOF) and carry voting results
+                        if "명예의 전당" in lbl or (ev_month >= 10 and any(v in ctx_txt for v in ("1위표", "만장일치", "포인트"))):
+                            major_by_yr[yr].append(a)
+
+        # Sort champions inside each season: WS/KS first, then LCS, then DS/PO
+        def _champ_rank(lbl: str) -> int:
+            if "월드시리즈" in lbl or "한국시리즈" in lbl:
+                return 0
+            if "챔피언십" in lbl:
+                return 1
+            if "디비전" in lbl:
+                return 2
+            return 3
+        for yr in seasons:
+            champions_by_yr[yr].sort(key=lambda c: (_champ_rank(c["label"]), c["team_name"]))
+
+        # Sort major awards cleanly: MVP -> Cy Young / Top Pitcher -> ROY -> Reliever -> HOF
+        def _aw_rank(lbl: str) -> int:
+            if "MVP" in lbl:
+                return 0
+            if "사이영" in lbl or "최고 투수" in lbl:
+                return 1
+            if "신인왕" in lbl:
+                return 2
+            if "구원" in lbl:
+                return 3
+            return 4
+        for yr in seasons:
+            major_by_yr[yr].sort(key=lambda a: (_aw_rank(a["label"]), a["label"]))
+
+        # 2. Season League Titles, Triple Crowns, and HR-SB Clubs across all seasons
+        t_sql = """
+            SELECT m.*, r.label, r.stat_type, r.stat_key, r.tier,
+                   p.name AS player_name, t.name AS team_name
+            FROM milestones_achieved m
+            JOIN milestone_rules r ON r.id = m.rule_id
+            LEFT JOIN players p ON p.save_id = m.save_id AND p.player_id = m.player_id
+            LEFT JOIN teams t ON t.save_id = m.save_id AND t.team_id = m.team_id
+            WHERE m.save_id = ?
+              AND (r.stat_key LIKE 'title_%' OR r.stat_key LIKE 'triple_crown_%' OR r.stat_key = 'club_hr_sb')
+        """
+        t_params: List[Any] = [sid]
+        if league_id:
+            t_sql += " AND m.league_id = ?"; t_params.append(league_id)
+        t_sql += " ORDER BY m.season DESC, r.stat_type ASC, r.id ASC"
+
+        for r in conn.execute(t_sql, t_params):
+            d = dict(r)
+            yr = d["season"]
+            if yr not in titles_bat_by_yr:
+                continue
+            ctx = d.get("play_context") or ""
+            lbl = d["label"]
+            m_sub = re.match(r"^\[(AL|NL|KBO)\]\s*(.*)$", ctx)
+            sub = ""
+            if m_sub:
+                sub = m_sub.group(1)
+                ctx = m_sub.group(2)
+                lbl = f"{sub} {lbl}"
+            entry = {
+                "season": yr,
+                "date": d.get("achieved_date") or "",
+                "player_id": d["player_id"],
+                "player_name": loc_p(d["player_name"]),
+                "team_name": loc_t(d["team_name"]),
+                "label": lbl,
+                "base_label": d["label"],
+                "subleague": sub,
+                "tier": d["tier"],
+                "context": ctx,
+            }
+            if d["stat_key"] == "club_hr_sb" or d["stat_key"].startswith("triple_crown_"):
+                highlights_by_yr[yr].append(entry)
+                if d["stat_key"] == "triple_crown_batting":
+                    titles_bat_by_yr[yr].append(entry)
+                elif d["stat_key"] == "triple_crown_pitching":
+                    titles_pit_by_yr[yr].append(entry)
+            elif d["stat_type"] == "batting":
+                titles_bat_by_yr[yr].append(entry)
+            else:
+                titles_pit_by_yr[yr].append(entry)
+
+        # 3. Legendary & Epic Highlights (Milestones + Special Feats) across all seasons
+        hl_sql = """
+            SELECT m.season, m.achieved_date AS dt, r.tier, r.scope, r.label, m.player_id,
+                   p.name AS player_name, t.name AS team_name, m.play_context AS ctx, m.game_id
+            FROM milestones_achieved m
+            JOIN milestone_rules r ON r.id = m.rule_id
+            LEFT JOIN players p ON p.save_id = m.save_id AND p.player_id = m.player_id
+            LEFT JOIN teams t ON t.save_id = m.save_id AND t.team_id = m.team_id
+            WHERE m.save_id = ? AND r.tier IN ('legendary', 'epic')
+              AND r.stat_key NOT LIKE 'title_%' AND r.stat_key NOT LIKE 'triple_crown_%' AND r.stat_key != 'club_hr_sb'
+              AND r.visible = 1
+        """
+        hl_params: List[Any] = [sid]
+        if league_id:
+            hl_sql += " AND m.league_id = ?"; hl_params.append(league_id)
+        hl_sql += " ORDER BY m.season DESC, CASE r.tier WHEN 'legendary' THEN 0 ELSE 1 END, m.achieved_date DESC"
+        for r in conn.execute(hl_sql, hl_params):
+            d = dict(r)
+            yr = d["season"]
+            if yr not in highlights_by_yr or len(highlights_by_yr[yr]) >= 20:
+                continue
+            highlights_by_yr[yr].append({
+                "season": yr,
+                "date": d["dt"],
+                "tier": d["tier"],
+                "scope": d["scope"],
+                "label": d["label"],
+                "player_id": d["player_id"],
+                "player_name": loc_p(d["player_name"]) if d["player_id"] else loc_t(d["team_name"]),
+                "team_name": loc_t(d["team_name"]),
+                "context": d["ctx"] or "",
+                "game_id": d["game_id"],
+            })
+
+        ft_sql = """
+            SELECT f.season, f.game_date AS dt, f.tier, f.feat_label AS label, f.player_id,
+                   COALESCE(p.name, f.player_name) AS player_name, t.name AS team_name, f.summary AS ctx, f.game_id
+            FROM special_feats f
+            LEFT JOIN milestone_rules r ON r.id = f.rule_id
+            LEFT JOIN players p ON p.save_id = f.save_id AND p.player_id = f.player_id
+            LEFT JOIN teams t ON t.save_id = f.save_id AND t.team_id = f.team_id
+            WHERE f.save_id = ? AND f.tier IN ('legendary', 'epic') AND COALESCE(r.visible, 1) = 1
+        """
+        ft_params: List[Any] = [sid]
+        if league_id:
+            ft_sql += " AND f.league_id = ?"; ft_params.append(league_id)
+        ft_sql += " ORDER BY f.season DESC, CASE f.tier WHEN 'legendary' THEN 0 ELSE 1 END, f.game_date DESC"
+        for r in conn.execute(ft_sql, ft_params):
+            d = dict(r)
+            yr = d["season"]
+            if yr not in highlights_by_yr or len(highlights_by_yr[yr]) >= 30:
+                continue
+            highlights_by_yr[yr].append({
+                "season": yr,
+                "date": d["dt"],
+                "tier": d["tier"],
+                "scope": "game",
+                "label": d["label"],
+                "player_id": d["player_id"] or None,
+                "player_name": loc_p(d["player_name"]) if d["player_id"] else loc_t(d["team_name"]),
+                "team_name": loc_t(d["team_name"]),
+                "context": d["ctx"] or "",
+                "game_id": d["game_id"],
+            })
+
+        for yr in seasons:
+            highlights_by_yr[yr].sort(key=lambda x: (0 if x.get("tier") == "legendary" else 1, x.get("date") or ""))
+
+        is_kbo = "KBO" in league_abbr.upper()
+        brackets_by_yr = {
+            str(yr): _build_postseason_bracket(conn, sid, league_id, yr, is_kbo, loc_t)
+            for yr in seasons
+        }
+
+    return {
+        "seasons": seasons,
+        "league_abbr": league_abbr,
+        "categories": {
+            "champions": {str(yr): champions_by_yr[yr] for yr in seasons},
+            "brackets": brackets_by_yr,
+            "major_awards": {str(yr): major_by_yr[yr] for yr in seasons},
+            "all_star": {str(yr): allstar_by_yr[yr] for yr in seasons},
+            "titles_batting": {str(yr): titles_bat_by_yr[yr] for yr in seasons},
+            "titles_pitching": {str(yr): titles_pit_by_yr[yr] for yr in seasons},
+            "pos_awards": {str(yr): pos_by_yr[yr] for yr in seasons},
+            "highlights": {str(yr): highlights_by_yr[yr] for yr in seasons},
+        },
+    }
+
+
+@app.get("/api/events/{message_id}")
+def api_event_detail(message_id: int):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        r = conn.execute(
+            """SELECT e.*, t.name AS team_name, p.name AS player_name, l.abbr AS league_abbr
+               FROM league_events e
+               LEFT JOIN teams t ON t.save_id = e.save_id AND t.team_id = e.primary_team_id
+               LEFT JOIN players p ON p.save_id = e.save_id AND p.player_id = e.primary_player_id
+               LEFT JOIN leagues l ON l.save_id = e.save_id AND l.league_id = e.league_id
+               WHERE e.save_id = ? AND e.message_id = ?""",
+            (sid, message_id),
+        ).fetchone()
+        if not r:
+            raise HTTPException(status_code=404, detail="소식을 찾을 수 없습니다.")
+        d = dict(r)
+        d["team_name"] = loc_t(d["team_name"])
+        d["player_name"] = loc_p(d["player_name"])
+    return {"event": d}
+
+
+# ---------- Players DB ----------
+@app.get("/api/players")
+def api_players(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+    q: Optional[str] = None,
+    retired_only: bool = False,
+    limit: int = Query(150, le=300),
+):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        sql = """
+            SELECT p.*, t.name AS team_name, l.abbr AS league_abbr,
+                   COALESCE((SELECT SUM(gb.h) FROM game_batting gb JOIN games g ON g.save_id=gb.save_id AND g.game_id=gb.game_id AND g.is_postseason=0 WHERE gb.save_id=p.save_id AND gb.player_id=p.player_id AND gb.league_id=p.league_id), 0)
+                     + COALESCE((SELECT SUM(h) FROM career_baseline_batting cb WHERE cb.save_id=p.save_id AND cb.player_id=p.player_id AND cb.league_id=p.league_id), 0) AS career_h,
+                   COALESCE((SELECT SUM(gb.hr) FROM game_batting gb JOIN games g ON g.save_id=gb.save_id AND g.game_id=gb.game_id AND g.is_postseason=0 WHERE gb.save_id=p.save_id AND gb.player_id=p.player_id AND gb.league_id=p.league_id), 0)
+                     + COALESCE((SELECT SUM(hr) FROM career_baseline_batting cb WHERE cb.save_id=p.save_id AND cb.player_id=p.player_id AND cb.league_id=p.league_id), 0) AS career_hr,
+                   COALESCE((SELECT SUM(gp.w) FROM game_pitching gp JOIN games g ON g.save_id=gp.save_id AND g.game_id=gp.game_id AND g.is_postseason=0 WHERE gp.save_id=p.save_id AND gp.player_id=p.player_id AND gp.league_id=p.league_id), 0)
+                     + COALESCE((SELECT SUM(w) FROM career_baseline_pitching cp WHERE cp.save_id=p.save_id AND cp.player_id=p.player_id AND cp.league_id=p.league_id), 0) AS career_w,
+                   COALESCE((SELECT SUM(gp.k) FROM game_pitching gp JOIN games g ON g.save_id=gp.save_id AND g.game_id=gp.game_id AND g.is_postseason=0 WHERE gp.save_id=p.save_id AND gp.player_id=p.player_id AND gp.league_id=p.league_id), 0)
+                     + COALESCE((SELECT SUM(k) FROM career_baseline_pitching cp WHERE cp.save_id=p.save_id AND cp.player_id=p.player_id AND cp.league_id=p.league_id), 0) AS career_k,
+                   (SELECT COUNT(*) FROM milestones_achieved m WHERE m.save_id=p.save_id AND m.player_id=p.player_id AND m.league_id=p.league_id) AS milestones_cnt,
+                   (SELECT COUNT(*) FROM special_feats f WHERE f.save_id=p.save_id AND f.player_id=p.player_id AND f.league_id=p.league_id) AS feats_cnt
+            FROM players p
+            LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
+            LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
+            WHERE p.save_id = ?
+        """
+        params: List[Any] = [sid]
+        if league_id:
+            sql += " AND p.league_id = ?"; params.append(league_id)
+        if team_id:
+            sql += " AND p.current_team_id = ?"; params.append(team_id)
+        if retired_only:
+            sql += " AND p.is_retired = 1"
+        sql += " ORDER BY (milestones_cnt + feats_cnt) DESC, (career_h + career_k) DESC"
+
+        q_low = (q or "").strip().lower()
+        rows = []
+        for r in conn.execute(sql, params):
+            d = dict(r)
+            d["english_name"] = d["name"]
+            d["name"] = loc_p(d["name"])
+            d["team_name"] = loc_t(d["team_name"])
+            if q_low:
+                if (
+                    q_low not in d["name"].lower()
+                    and q_low not in d["english_name"].lower()
+                    and q_low not in (d["team_name"] or "").lower()
+                ):
+                    continue
+            rows.append(d)
+            if len(rows) >= limit:
+                break
+    return {"players": rows}
+
+
+@app.get("/api/players/{player_id}")
+def api_player_detail(player_id: int, league_id: Optional[int] = None):
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        player = conn.execute(
+            """SELECT p.*, t.name AS team_name, l.name AS league_name, l.abbr AS league_abbr
+               FROM players p
+               LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
+               LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
+               WHERE p.save_id = ? AND p.player_id = ?""",
+            (sid, player_id),
+        ).fetchone()
+        if not player:
+            raise HTTPException(status_code=404, detail="선수를 찾을 수 없습니다.")
+
+        p_dict = dict(player)
+        p_dict["english_name"] = p_dict["name"]
+        p_dict["name"] = loc_p(p_dict["name"])
+        p_dict["team_name"] = loc_t(p_dict["team_name"])
+        target_lid = league_id or player["league_id"]
+
+        bat_seasons = [
+            {**dict(r), "source": "tracked"}
+            for r in conn.execute(
+                """SELECT gb.season, COUNT(*) AS g, SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h,
+                          SUM(gb.doubles) AS doubles, SUM(gb.triples) AS triples, SUM(gb.hr) AS hr,
+                          SUM(gb.rbi) AS rbi, SUM(gb.bb) AS bb, SUM(gb.k) AS k, SUM(gb.sb) AS sb
+                   FROM game_batting gb
+                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                   WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
+                   GROUP BY gb.season ORDER BY gb.season DESC""",
+                (sid, player_id, target_lid),
+            )
+        ]
+        tracked_bat_yrs = {s["season"] for s in bat_seasons}
+        hist_bat_seasons = [
+            {**dict(r), "source": "history"}
+            for r in conn.execute(
+                """SELECT season, g, ab, r, h, doubles, triples, hr, rbi, bb, k, sb
+                   FROM historical_seasons_batting
+                   WHERE save_id = ? AND player_id = ? AND league_id = ?
+                   ORDER BY season DESC""",
+                (sid, player_id, target_lid),
+            )
+            if r["season"] not in tracked_bat_yrs
+        ]
+        bat_seasons = sorted(bat_seasons + hist_bat_seasons, key=lambda x: x["season"], reverse=True)
+
+        pit_seasons = [
+            {**dict(r), "source": "tracked"}
+            for r in conn.execute(
+                """SELECT gp.season, COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
+                          SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.er) AS er,
+                          SUM(gp.bb) AS bb, SUM(gp.k) AS k, SUM(gp.hr) AS hr
+                   FROM game_pitching gp
+                   JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                   WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
+                   GROUP BY gp.season ORDER BY gp.season DESC""",
+                (sid, player_id, target_lid),
+            )
+        ]
+        tracked_pit_yrs = {s["season"] for s in pit_seasons}
+        hist_pit_seasons = [
+            {**dict(r), "source": "history"}
+            for r in conn.execute(
+                """SELECT season, g, gs, w, l, sv, outs, h, er, bb, k, hr
+                   FROM historical_seasons_pitching
+                   WHERE save_id = ? AND player_id = ? AND league_id = ?
+                   ORDER BY season DESC""",
+                (sid, player_id, target_lid),
+            )
+            if r["season"] not in tracked_pit_yrs
+        ]
+        pit_seasons = sorted(pit_seasons + hist_pit_seasons, key=lambda x: x["season"], reverse=True)
+        bat_baseline = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM career_baseline_batting WHERE save_id = ? AND player_id = ? AND league_id = ?",
+                (sid, player_id, target_lid),
+            )
+        ]
+        pit_baseline = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT * FROM career_baseline_pitching WHERE save_id = ? AND player_id = ? AND league_id = ?",
+                (sid, player_id, target_lid),
+            )
+        ]
+        milestones = []
+        for r in conn.execute(
+            """SELECT m.*, r.label, r.scope, r.stat_type, r.tier, t.name AS team_name, opp.name AS opponent_name
+               FROM milestones_achieved m
+               JOIN milestone_rules r ON r.id = m.rule_id
+               LEFT JOIN teams t ON t.save_id = m.save_id AND t.team_id = m.team_id
+               LEFT JOIN teams opp ON opp.save_id = m.save_id AND opp.team_id = m.opponent_team_id
+               WHERE m.save_id = ? AND m.player_id = ? AND m.league_id = ?
+               ORDER BY m.achieved_date DESC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            d["team_name"] = loc_t(d["team_name"])
+            d["opponent_name"] = loc_t(d["opponent_name"])
+            opp_p = loc_p(d.get("opponent_player_name"))
+            if d.get("play_context") and "{opp}" in d["play_context"]:
+                d["play_context"] = d["play_context"].replace("{opp}", opp_p or d.get("opponent_player_name") or "")
+            milestones.append(d)
+
+        feats = []
+        for r in conn.execute(
+            """SELECT f.*, t.name AS team_name, opp.name AS opponent_name
+               FROM special_feats f
+               LEFT JOIN teams t ON t.save_id = f.save_id AND t.team_id = f.team_id
+               LEFT JOIN teams opp ON opp.save_id = f.save_id AND opp.team_id = f.opponent_team_id
+               WHERE f.save_id = ? AND f.player_id = ? AND f.league_id = ?
+               ORDER BY f.game_date DESC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            d["team_name"] = loc_t(d["team_name"])
+            d["opponent_name"] = loc_t(d["opponent_name"])
+            feats.append(d)
+
+        events = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT * FROM league_events
+                   WHERE save_id = ? AND (primary_player_id = ? OR player_ids_json LIKE ?)
+                   ORDER BY message_id DESC LIMIT 60""",
+                (sid, player_id, f"%{player_id}%"),
+            )
+        ]
+
+        ps_bat_seasons = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT gb.season, COUNT(*) AS g, SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h,
+                          SUM(gb.doubles) AS doubles, SUM(gb.triples) AS triples, SUM(gb.hr) AS hr,
+                          SUM(gb.rbi) AS rbi, SUM(gb.bb) AS bb, SUM(gb.k) AS k, SUM(gb.sb) AS sb
+                   FROM game_batting gb
+                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 1
+                   WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
+                   GROUP BY gb.season ORDER BY gb.season DESC""",
+                (sid, player_id, target_lid),
+            )
+        ]
+
+        ps_pit_seasons = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT gp.season, COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
+                          SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.er) AS er,
+                          SUM(gp.bb) AS bb, SUM(gp.k) AS k, SUM(gp.hr) AS hr
+                   FROM game_pitching gp
+                   JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 1
+                   WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
+                   GROUP BY gp.season ORDER BY gp.season DESC""",
+                (sid, player_id, target_lid),
+            )
+        ]
+
+    return {
+        "player": p_dict,
+        "batting_seasons": bat_seasons,
+        "pitching_seasons": pit_seasons,
+        "ps_batting_seasons": ps_bat_seasons,
+        "ps_pitching_seasons": ps_pit_seasons,
+        "batting_baseline": bat_baseline,
+        "pitching_baseline": pit_baseline,
+        "milestones": milestones,
+        "feats": feats,
+        "events": events,
+    }
+
+
+app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+
+
+@app.get("/")
+def serve_index():
+    return FileResponse(str(WEB_DIR / "index.html"))

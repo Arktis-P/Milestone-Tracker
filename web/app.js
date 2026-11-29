@@ -1,0 +1,2420 @@
+const state = {
+  leagueId: "",
+  leagueInitialized: false,
+  focusTeamId: "",
+  scopeMode: "league", // "team" | "league"
+  activeTab: "dashboard",
+  msScope: "",    // "" | career | season | game | history
+  msSeason: "",   // "" | "2027" | "2026" ...
+  msSubject: "",  // "" | batting | pitching | team
+  msTier: "",     // "" | legendary | epic | rare | common
+  ruleScope: "",  // "" | career | season | game
+  locType: "",    // "" | team | player
+  locSource: "auto", // "" | auto | curated | manual
+  eventType: "",
+  useKorean: true,
+  status: null,
+  teams: [],
+  eventsCache: [],
+  rulesCache: [],
+  unifiedCache: [],
+  focusedCell: null, // { td, recordId, field }
+  selectedPlayerId: null,
+  selectedEventId: null,
+  lastSyncSignature: "",
+  expandedRuleGroups: new Set(),
+};
+
+const SCOPE_LABELS = {
+  career: "통산",
+  season: "시즌",
+  streak: "연속",
+  ps_career: "PS 통산",
+  ps_season: "단일 PS",
+  ps_streak: "PS 연속",
+  postseason: "포스트시즌",
+  game: "경기",
+  history: "이력",
+};
+
+const STAT_KEY_KO = {
+  g: "경기수", h: "안타", hr: "홈런", rbi: "타점", r: "득점", sb: "도루", bb: "볼넷",
+  avg: "타율", obp: "출루율", ops: "OPS", gs: "선발등판", ip: "이닝", w: "승리",
+  hld: "홀드", sv: "세이브", k: "탈삼진", era: "ERA", fip: "FIP",
+  first_start_w: "데뷔 선발승", first_relief_w: "데뷔 구원승",
+  club_hr_sb: "호타준족 클럽 (HR-SB)", triple_crown_batting: "타자 트리플 크라운", triple_crown_pitching: "투수 트리플 크라운",
+  title_avg: "타격왕", title_hr: "홈런왕", title_rbi: "타점왕", title_h: "안타왕", title_obp: "출루왕", title_sb: "도루왕", title_ops: "OPS 1위",
+  title_era: "ERA 1위", title_fip: "FIP 1위", title_w: "다승왕", title_sv: "구원왕", title_hld: "홀드왕", title_k: "탈삼진왕", title_ip: "최다이닝", title_wpct: "승률왕",
+  cycle: "사이클링 히트", cg: "완투", sho: "완봉", maddux: "매덕스", no_hitter: "노히트노런", perfect_game: "퍼펙트게임",
+  team_no_hitter: "팀 노히트노런", team_perfect_game: "팀 퍼펙트게임",
+  all_starters_hit: "선발 전원 안타", all_starters_run: "선발 전원 득점", all_starters_rbi: "선발 전원 타점",
+  grand_slam: "만루 홈런", walkoff_hr: "끝내기 홈런", walkoff_hit: "끝내기 안타", walkoff_other: "끝내기 결승점",
+  immaculate_inning: "무결점 이닝 (9구 3K)", b2b_hr: "연속 타자 홈런 (백투백)",
+  streak_h: "연속 경기 안타", streak_hr: "연속 경기 홈런", streak_rbi: "연속 경기 타점",
+  streak_ob: "연속 경기 출루", streak_sb: "연속 경기 도루", streak_g: "연속 경기 출장",
+  consec_ab_h: "연타석 안타", consec_ab_hr: "연타석 홈런",
+  streak_w: "연승", streak_sv: "연속 세이브", streak_hld: "연속 홀드",
+  streak_qs: "연속 경기 QS", streak_qs_plus: "연속 경기 QS+",
+};
+
+const SUBJECT_LABELS = {
+  batting: "타자",
+  pitching: "투수",
+  team: "팀",
+};
+
+const TIER_LABELS = {
+  legendary: "LEGENDARY",
+  epic: "EPIC",
+  rare: "RARE",
+  common: "COMMON",
+};
+
+const EVENT_LABELS = {
+  trade: "트레이드",
+  signing: "FA / 계약",
+  award: "수상",
+  championship: "우승 / PS",
+  injury: "부상",
+  retirement: "은퇴",
+  milestone: "마일스톤",
+};
+
+const EVENT_TAGS = {
+  trade: "tag-accent",
+  signing: "tag-green",
+  award: "tag-gold",
+  championship: "tag-gold",
+  injury: "tag-red",
+  retirement: "tag-neutral",
+  milestone: "tag-accent",
+};
+
+/* ---------- Custom Dropdown Enhancer (Eliminates Windows Chromium native <select> popup bug) ---------- */
+function closeAllCustomSelects(except = null) {
+  document.querySelectorAll(".cselect.open").forEach((el) => {
+    if (el !== except) el.classList.remove("open");
+  });
+}
+
+function syncCustomSelect(sel) {
+  if (!sel || !sel._cselect) return;
+  const { btn, menu } = sel._cselect;
+  const selectedOpt = sel.options[sel.selectedIndex];
+  btn.textContent = selectedOpt ? selectedOpt.textContent : "";
+  btn.title = sel.title || btn.textContent;
+  menu.innerHTML = "";
+  for (const opt of sel.options) {
+    const item = document.createElement("div");
+    item.className = "cselect-item" + (opt.value === sel.value ? " selected" : "");
+    item.textContent = opt.textContent;
+    item.dataset.value = opt.value;
+    item.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const changed = sel.value !== opt.value;
+      sel.value = opt.value;
+      syncCustomSelect(sel);
+      sel._cselect.wrap.classList.remove("open");
+      if (changed) sel.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    menu.appendChild(item);
+  }
+}
+
+function enhanceSelect(sel) {
+  if (!sel || sel._cselect) return;
+  const wrap = document.createElement("div");
+  wrap.className = "cselect";
+  sel.parentNode.insertBefore(wrap, sel);
+  sel.classList.add("cselect-native");
+  wrap.appendChild(sel);
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "cselect-btn";
+  const menu = document.createElement("div");
+  menu.className = "cselect-menu";
+
+  btn.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const isOpen = wrap.classList.contains("open");
+    closeAllCustomSelects(wrap);
+    if (!isOpen) {
+      syncCustomSelect(sel);
+      wrap.classList.add("open");
+      const activeItem = menu.querySelector(".cselect-item.selected");
+      if (activeItem) activeItem.scrollIntoView({ block: "nearest" });
+    } else {
+      wrap.classList.remove("open");
+    }
+  });
+
+  wrap.appendChild(btn);
+  wrap.appendChild(menu);
+  sel._cselect = { wrap, btn, menu };
+  syncCustomSelect(sel);
+}
+
+document.addEventListener("click", () => closeAllCustomSelects());
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeAllCustomSelects();
+});
+
+/* ---------- Theme (Persisted in both localStorage & SQLite) ---------- */
+function applyTheme(theme, persistBackend = false) {
+  const t = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", t);
+  try { localStorage.setItem("ootp_tracker_theme", t); } catch (e) {}
+  const sun = document.getElementById("themeIconSun");
+  const moon = document.getElementById("themeIconMoon");
+  const lbl = document.getElementById("themeLabel");
+  if (t === "dark") {
+    sun.style.display = "inline";
+    moon.style.display = "none";
+    lbl.textContent = "라이트";
+  } else {
+    sun.style.display = "none";
+    moon.style.display = "inline";
+    lbl.textContent = "다크";
+  }
+  if (persistBackend) {
+    api("/api/settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ key: "theme", value: t }),
+    }).catch(() => {});
+  }
+}
+
+async function initSettingsAndTheme() {
+  const localTheme = localStorage.getItem("ootp_tracker_theme");
+  if (localTheme) applyTheme(localTheme, false);
+  try {
+    const res = await api("/api/settings");
+    const s = res.settings || {};
+    if (s.theme && s.theme !== localTheme) {
+      applyTheme(s.theme, false);
+    } else if (!localTheme) {
+      applyTheme(s.theme || "light", false);
+    }
+    state.useKorean = (s.use_korean_names ?? "1") === "1";
+    const chk = document.getElementById("useKoreanNamesCheck");
+    if (chk) chk.checked = state.useKorean;
+    document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
+  } catch (e) {
+    applyTheme(localTheme || "light", false);
+  }
+}
+
+/* ---------- Utilities ---------- */
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+function tierBadge(tier) {
+  const t = tier || "common";
+  return `<span class="tier-badge tier-${esc(t)}">${TIER_LABELS[t] || t.toUpperCase()}</span>`;
+}
+
+function showToast(msg, ms = 3200) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(el._timer);
+  el._timer = setTimeout(() => el.classList.add("hidden"), ms);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: res.statusText }));
+    throw new Error(err.detail || "API 오류");
+  }
+  return res.json();
+}
+
+function qParams(obj) {
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(obj)) {
+    if (v !== "" && v !== null && v !== undefined) p.set(k, v);
+  }
+  const s = p.toString();
+  return s ? "?" + s : "";
+}
+
+function activeScopeParams(extra = {}) {
+  const teamId = state.scopeMode === "team" && state.focusTeamId ? state.focusTeamId : "";
+  return qParams({ league_id: state.leagueId, team_id: teamId, ...extra });
+}
+
+function formatSyncClock(isoStr, withSeconds = true) {
+  if (!isoStr) return "-";
+  const m = String(isoStr).match(/T(\d{2}:\d{2})(?::(\d{2}))?/);
+  if (!m) return String(isoStr).slice(-8);
+  return withSeconds && m[2] ? `${m[1]}:${m[2]}` : m[1];
+}
+
+function historyLabelTagClass(label) {
+  const s = String(label || "");
+  if (s.includes("우승") || s.includes("수상") || s.includes("MVP") || s.includes("사이영") || s.includes("신인왕") || s.includes("골드") || s.includes("실버") || s.includes("이달") || s.includes("이주")) return "tag-gold";
+  if (s.includes("트레이드")) return "tag-accent";
+  if (s.includes("계약") || s.includes("FA") || s.includes("웨이버") || s.includes("구매")) return "tag-green";
+  if (s.includes("부상")) return "tag-red";
+  return "tag-neutral";
+}
+
+function formatIP(outs) {
+  const n = Number(outs || 0);
+  return `${Math.floor(n / 3)}.${n % 3}`;
+}
+
+function updateScopeUI() {
+  const hasTeam = Boolean(state.focusTeamId);
+  const btnTeam = document.getElementById("scopeMyTeamBtn");
+  const btnLeague = document.getElementById("scopeLeagueBtn");
+  btnTeam.disabled = !hasTeam;
+  if (!hasTeam && state.scopeMode === "team") state.scopeMode = "league";
+  btnTeam.classList.toggle("active", state.scopeMode === "team");
+  btnLeague.classList.toggle("active", state.scopeMode === "league");
+
+  const metaScope = document.getElementById("metaScope");
+  if (state.scopeMode === "team" && hasTeam) {
+    const t = state.teams.find((x) => String(x.team_id) === String(state.focusTeamId));
+    metaScope.textContent = t ? t.name : "내 팀";
+  } else {
+    const lf = document.getElementById("leagueFilter");
+    const opt = lf.options[lf.selectedIndex];
+    metaScope.textContent = opt ? opt.textContent.replace(/\s*\(\d+G\)/, "") : "전체";
+  }
+}
+
+/* ---------- Saves & Status ---------- */
+async function initSaves() {
+  const data = await api("/api/saves/discover");
+  const sel = document.getElementById("saveSelect");
+  sel.innerHTML = "";
+
+  const allPaths = new Map();
+  for (const s of data.registered) allPaths.set(s.path, s.name);
+  for (const s of data.discovered) if (!allPaths.has(s.path)) allPaths.set(s.path, s.name);
+
+  if (allPaths.size === 0) {
+    sel.innerHTML = `<option value="">세이브 없음</option>`;
+    syncCustomSelect(sel);
+    return;
+  }
+
+  for (const [path, name] of allPaths.entries()) {
+    const opt = document.createElement("option");
+    opt.value = path;
+    opt.textContent = name;
+    sel.appendChild(opt);
+  }
+
+  const st = await api("/api/status");
+  if (st.active_save) {
+    sel.value = st.active_save.path;
+  } else {
+    const firstPath = sel.options[0].value;
+    if (firstPath) {
+      await api("/api/saves/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path: firstPath }),
+      });
+    }
+  }
+  syncCustomSelect(sel);
+}
+
+async function loadTeamOptions() {
+  const td = await api("/api/teams" + qParams({ league_id: state.leagueId }));
+  state.teams = td.teams || [];
+  const sel = document.getElementById("myTeamSelect");
+  sel.innerHTML = `<option value="">내 팀 미지정</option>`;
+  for (const t of state.teams) {
+    const up = (t.english_name || t.name || "").toUpperCase();
+    if (up.includes("ALL-STARS") || up.includes("FUTURE STARS")) continue;
+    const opt = document.createElement("option");
+    opt.value = t.team_id;
+    opt.textContent = t.is_expansion ? `${t.name} [신생]` : t.name;
+    sel.appendChild(opt);
+  }
+  if (state.focusTeamId && [...sel.options].some((o) => o.value === String(state.focusTeamId))) {
+    sel.value = String(state.focusTeamId);
+  } else {
+    sel.value = "";
+  }
+  syncCustomSelect(sel);
+  updateScopeUI();
+}
+
+async function refreshStatus() {
+  const initialSt = await api("/api/status");
+  const trackedLeagues = (initialSt.leagues || []).filter((x) => x.tracked);
+
+  const lf = document.getElementById("leagueFilter");
+  const prev = lf.value;
+  lf.innerHTML = `<option value="">전체 리그</option>`;
+  for (const l of trackedLeagues) {
+    const opt = document.createElement("option");
+    opt.value = l.league_id;
+    opt.textContent = `${l.abbr || l.name} (${l.game_count}G)`;
+    lf.appendChild(opt);
+  }
+
+  if (!state.leagueInitialized) {
+    state.leagueInitialized = true;
+    const mlb = trackedLeagues.find((l) => (l.abbr || "").toUpperCase() === "MLB" || l.name.toUpperCase().includes("MAJOR LEAGUE"));
+    if (mlb) {
+      state.leagueId = String(mlb.league_id);
+      lf.value = state.leagueId;
+    }
+    if (initialSt.active_save && initialSt.active_save.focus_team_id) {
+      state.focusTeamId = String(initialSt.active_save.focus_team_id);
+      state.scopeMode = "team";
+    }
+  } else if ([...lf.options].some((o) => o.value === prev)) {
+    lf.value = prev;
+    state.leagueId = lf.value;
+  }
+  syncCustomSelect(lf);
+
+  await loadTeamOptions();
+
+  const st = await api("/api/status" + activeScopeParams());
+  state.status = st;
+  const c = st.counts || {};
+
+  const badge = document.getElementById("watchBadge");
+  const badgeText = document.getElementById("watchBadgeText");
+  const lastSyncedIso = c.last_synced_at || (st.active_save ? st.active_save.last_synced_at : "");
+  const syncHHMM = formatSyncClock(lastSyncedIso, false);
+  const syncHHMMSS = formatSyncClock(lastSyncedIso, true);
+  if (st.watching) {
+    badge.className = "watch-pill on";
+    badgeText.textContent = lastSyncedIso ? `감시 중 · ${syncHHMM}` : "감시 중";
+    badge.title = lastSyncedIso ? `자동 감시 활성 · 마지막 동기화: ${lastSyncedIso.replace("T", " ")}` : "자동 감시 활성";
+  } else {
+    badge.className = "watch-pill";
+    badgeText.textContent = "대기";
+    badge.title = "자동 감시 대기";
+  }
+
+  document.getElementById("navCntMilestones").textContent = (c.unified_milestones ?? 0).toLocaleString();
+  const unlocActive = c.unlocalized_active ?? 0;
+  const navUnloc = document.getElementById("navCntUnloc");
+  if (navUnloc) {
+    navUnloc.textContent = unlocActive.toLocaleString();
+    navUnloc.style.display = unlocActive > 0 ? "inline-flex" : "none";
+  }
+  const subBadge = document.getElementById("locUnlocSubBadge");
+  if (subBadge) {
+    subBadge.textContent = unlocActive.toLocaleString();
+    subBadge.classList.toggle("hidden", unlocActive <= 0);
+  }
+  document.getElementById("navCntPlayers").textContent = (c.players ?? 0).toLocaleString();
+  document.getElementById("navCntEvents").textContent = (c.events ?? 0).toLocaleString();
+
+  document.getElementById("metaSaveName").textContent = st.active_save ? st.active_save.name : "-";
+  const actEl = document.getElementById("metaLatestActivity");
+  if (actEl) {
+    const actDate = c.global_latest_activity_date || c.latest_activity_date || "-";
+    actEl.textContent = actDate;
+    actEl.title = `최근 경기: ${c.latest_game_date || "-"} / 최근 소식: ${c.latest_event_date || "-"}`;
+  }
+  document.getElementById("metaLatestDate").textContent = c.latest_game_date || "-";
+  const syncEl = document.getElementById("metaLastSynced");
+  if (syncEl) {
+    syncEl.textContent = syncHHMMSS;
+    syncEl.title = lastSyncedIso ? lastSyncedIso.replace("T", " ") : "";
+  }
+  document.getElementById("metaBaseline").textContent = c.has_baseline ? "적용됨" : "박스스코어만";
+  document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
+  state.lastSyncSignature = `${lastSyncedIso || ""}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
+  updateScopeUI();
+}
+
+async function setFocusTeam(teamId) {
+  const tid = teamId ? Number(teamId) : null;
+  await api("/api/saves/focus-team", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ team_id: tid }),
+  });
+  state.focusTeamId = tid ? String(tid) : "";
+  state.scopeMode = tid ? "team" : "league";
+  updateScopeUI();
+  await refreshStatus();
+  await loadCurrentTab();
+  if (tid) {
+    const t = state.teams.find((x) => String(x.team_id) === String(tid));
+    showToast(`내 팀: ${t ? t.name : tid}`);
+  } else {
+    showToast("리그 전체 보기로 전환했습니다.");
+  }
+}
+
+/* ---------- 1. Dashboard ---------- */
+async function loadDashboard() {
+  const st = state.status;
+  if (!st || !st.active_save) return;
+  const c = st.counts;
+
+  const evSub = c.latest_event_date ? `최근 ${c.latest_event_date}` : "수상 · 이적 · 부상";
+  document.getElementById("kpiGrid").innerHTML = `
+    <div class="kpi-cell"><span class="kpi-label">추적 경기</span><div class="kpi-right"><div class="kpi-val">${(c.games || 0).toLocaleString()}</div><div class="kpi-sub">최근 ${esc(c.latest_game_date || "-")}</div></div></div>
+    <div class="kpi-cell"><span class="kpi-label">통산·시즌 기록</span><div class="kpi-right"><div class="kpi-val">${(c.milestones || 0).toLocaleString()}</div><div class="kpi-sub">마일스톤 달성</div></div></div>
+    <div class="kpi-cell"><span class="kpi-label">경기 진기록</span><div class="kpi-right"><div class="kpi-val">${(c.feats || 0).toLocaleString()}</div><div class="kpi-sub">개인 · 팀</div></div></div>
+    <div class="kpi-cell"><span class="kpi-label">리그 연대기</span><div class="kpi-right"><div class="kpi-val">${(c.events || 0).toLocaleString()}</div><div class="kpi-sub">${esc(evSub)}</div></div></div>
+    <div class="kpi-cell"><span class="kpi-label">등록 선수</span><div class="kpi-right"><div class="kpi-val">${(c.players || 0).toLocaleString()}</div><div class="kpi-sub">은퇴 ${c.retired_players || 0} · 신생팀 ${c.expansion_teams || 0}</div></div></div>
+  `;
+
+  // Season-End Export Reminder Banner
+  const banner = document.getElementById("seasonEndBanner");
+  const unv = (c.unverified_completed_seasons || []).filter((u) => {
+    return localStorage.getItem(`dismiss_export_${u.league_id}_${u.season}`) !== "1";
+  });
+  if (banner) {
+    if (unv.length > 0) {
+      const top = unv[0];
+      banner.innerHTML = `
+        <div class="banner-text">
+          <b>${esc(top.league_abbr)} ${top.season} 정규시즌 종료 감지 (${esc(top.end_date)})</b> —
+          OOTP에서 새 스탯 파일을 Export한 뒤 아래 버튼을 눌러 시즌 기록과 통산 기준선을 확인·갱신하세요.
+        </div>
+        <div class="banner-actions">
+          <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
+          <button id="btnBannerVerifyExport" class="btn btn-primary" onclick="runExportVerify()">새 스탯 파일 확인 · 갱신</button>
+          <button class="btn btn-secondary" onclick="dismissExportBanner(${top.league_id}, ${top.season})">닫기</button>
+        </div>`;
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  const [uni, hist, hl] = await Promise.all([
+    api("/api/milestones/unified" + activeScopeParams({ limit: 40 })),
+    api("/api/milestones/unified" + activeScopeParams({ scope: "history", limit: 60 })),
+    api("/api/dashboard/highlights" + activeScopeParams()),
+  ]);
+
+  const raceEl = document.getElementById("dashUnifiedRace");
+  const raceList = hl.race_cards || [];
+  if (raceEl) {
+    raceEl.innerHTML = raceList.length
+      ? raceList.map((x) => {
+          const tagCls = x.scope === "career" ? "tag-gold" : "tag-accent";
+          return `
+        <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
+          <div class="race-top">
+            <div class="race-who">
+              <span class="race-player">${esc(x.player_name)}</span>
+              <span class="race-team">${esc(x.team_name)}</span>
+            </div>
+            <span class="race-rem">-${x.remaining.toLocaleString()}</span>
+          </div>
+          <div class="race-tag-row">
+            <span class="tag ${tagCls}">${esc(x.label)}</span>
+            <span class="mono muted">${Math.round(x.progress_pct)}%</span>
+          </div>
+          <div class="prog-wrap" style="margin:6px 0 5px;"><div class="prog-fill ${x.progress_pct >= 95 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
+          <div class="race-foot">
+            <span class="mono">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</span>
+            <span class="race-eta">${esc(x.pace_text || "")}</span>
+          </div>
+        </div>`;
+        }).join("")
+      : `<div class="empty-state" style="grid-column:1/-1;padding:18px;">임박한 마일스톤이 없습니다.</div>`;
+  }
+
+  const streakEl = document.getElementById("dashActiveStreaks");
+  const streakList = hl.active_streaks || [];
+  if (streakEl) {
+    streakEl.innerHTML = streakList.length
+      ? streakList.map((x) => {
+          const tagCls = x.subject === "pitching" ? "tag-accent" : "tag-green";
+          return `
+        <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
+          <div class="race-top">
+            <div class="race-who">
+              <span class="race-player">${esc(x.player_name)}</span>
+              <span class="race-team">${esc(x.team_name)}</span>
+            </div>
+            <span class="race-rem">${x.remaining > 0 ? `-${x.remaining}` : "HOT"}</span>
+          </div>
+          <div class="race-tag-row">
+            <span class="tag ${tagCls}">${esc(x.label)}</span>
+            <span class="mono muted">${Math.round(x.progress_pct)}%</span>
+          </div>
+          <div class="prog-wrap" style="margin:6px 0 5px;"><div class="prog-fill ${x.progress_pct >= 85 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
+          <div class="race-foot">
+            <span class="mono">${esc(x.target_label)}</span>
+            <span class="race-eta">${esc(x.last_date || "")}</span>
+          </div>
+        </div>`;
+        }).join("")
+      : `<div class="empty-state" style="grid-column:1/-1;padding:14px;">현재 진행 중인 주요 연속 기록이 없습니다.</div>`;
+  }
+
+  const recentRecs = (uni.items || []).filter((it) => it.scope !== "history").slice(0, 15);
+  document.getElementById("dashMilestonesBody").innerHTML = recentRecs.length
+    ? recentRecs.map((it) => {
+        const whoHtml = it.player_id
+          ? `<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>`
+          : `<b>${esc(it.player_name)}</b>`;
+        const detailTxt = `${it.opponent_name ? `${it.opponent_name} · ` : ""}${it.context || ""}`;
+        const detailHtml = it.game_id
+          ? `<span class="player-link" onclick="openBoxScore(${it.game_id})" title="클릭하여 박스스코어 보기">${esc(detailTxt)}</span>`
+          : esc(detailTxt);
+        const scopeCls = it.scope === "game" ? "tag-green" : "tag-neutral";
+        return `
+      <tr class="row-tier-${esc(it.tier)}">
+        <td class="mono muted">${esc(it.date)}</td>
+        <td>${tierBadge(it.tier)}</td>
+        <td><span class="tag ${scopeCls}">${esc(SCOPE_LABELS[it.scope] || it.scope)}</span></td>
+        <td>${whoHtml}</td>
+        <td><b>${esc(it.label)}</b></td>
+        <td class="ellipsis muted" title="${esc(detailTxt)}">${detailHtml}</td>
+      </tr>`;
+      }).join("")
+    : `<tr><td colspan="6" class="empty-state">달성 마일스톤이 없습니다.</td></tr>`;
+
+  // Deduplicate same message_id trades/awards in dashboard summary & exclude routine injuries
+  const seenMsg = new Set();
+  const recentHist = [];
+  for (const h of hist.items || []) {
+    if ((h.label || "").startsWith("부상")) continue;
+    const dedupKey = h.message_id ? `m_${h.message_id}_${h.player_name}` : h.record_id;
+    if (seenMsg.has(dedupKey)) continue;
+    seenMsg.add(dedupKey);
+    recentHist.push(h);
+    if (recentHist.length >= 15) break;
+  }
+
+  document.getElementById("dashEventsBody").innerHTML = recentHist.length
+    ? recentHist.map((h) => {
+        const whoHtml = h.player_id
+          ? `<span class="player-link" onclick="openPlayer(${h.player_id})">${esc(h.player_name)}</span>`
+          : `<b>${esc(h.player_name || h.team_name || "-")}</b>`;
+        const ctxText = h.context || h.label || "";
+        const ctxHtml = h.message_id
+          ? `<span class="player-link" onclick="jumpToEvent(${h.message_id})" title="클릭하여 원문 소식 보기">${esc(ctxText)}</span>`
+          : esc(ctxText);
+        return `
+      <tr class="row-tier-${esc(h.tier || "common")}">
+        <td class="mono muted">${esc(h.date || "-")}</td>
+        <td><span class="tag ${historyLabelTagClass(h.label)}">${esc(h.label || "이력")}</span></td>
+        <td class="ellipsis" title="${esc(h.player_name || "")}">${whoHtml}</td>
+        <td class="ellipsis muted" title="${esc(ctxText)}">${ctxHtml}</td>
+      </tr>`;
+      }).join("")
+    : `<tr><td colspan="4" class="empty-state">최근 주요 구단·리그 이력이 없습니다.</td></tr>`;
+}
+
+/* ---------- 2. Unified Milestones Page ---------- */
+async function loadMilestones() {
+  const q = document.getElementById("msSearch").value.trim();
+
+  const [uni, cd, pre] = await Promise.all([
+    api("/api/milestones/unified" + activeScopeParams({
+      season: state.msSeason,
+      scope: state.msScope,
+      subject: state.msSubject,
+      tier: state.msTier,
+      q,
+      limit: 300,
+    })),
+    api("/api/countdowns" + activeScopeParams({ limit: 120 })),
+    api("/api/preseason-preview" + activeScopeParams({ limit: 100 })),
+  ]);
+
+  // Populate scalable Season Filter dropdown (supports 100+ seasons cleanly)
+  const sSel = document.getElementById("msSeasonFilter");
+  if (sSel && Array.isArray(uni.seasons)) {
+    const curVal = state.msSeason;
+    const desiredOpts = ["", ...uni.seasons.map(String)];
+    const existingOpts = [...sSel.options].map((o) => o.value);
+    if (desiredOpts.join(",") !== existingOpts.join(",")) {
+      sSel.innerHTML = `<option value="">전체 시즌</option>` + uni.seasons.map((yr) => `<option value="${yr}">${yr} 시즌</option>`).join("");
+      sSel.value = desiredOpts.includes(curVal) ? curVal : "";
+      state.msSeason = sSel.value;
+      syncCustomSelect(sSel);
+    }
+  }
+
+  state.unifiedCache = uni.items || [];
+  document.getElementById("msRowCount").textContent = `${state.unifiedCache.length} / ${uni.total} records · ${cd.countdowns.length} countdown`;
+
+  document.getElementById("msUnifiedBody").innerHTML = state.unifiedCache.length
+    ? state.unifiedCache.map((it) => {
+        const whoHtml = it.player_id
+          ? `<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>${it.is_retired ? ' <span class="tag tag-neutral">은퇴</span>' : ""}`
+          : `<b>${esc(it.player_name)}</b>`;
+        const ctxHtml = it.message_id
+          ? `<span class="player-link" onclick="jumpToEvent(${it.message_id})">${esc(it.context)}</span>`
+          : it.game_id
+            ? `<span class="player-link" onclick="openBoxScore(${it.game_id})" title="클릭하여 경기 박스스코어 보기">${esc(it.context || "경기 기록 보기")}</span>`
+            : esc(it.context || "");
+        const rid = esc(it.record_id);
+        return `
+          <tr class="row-tier-${esc(it.tier)}" data-rid="${rid}">
+            <td class="mono muted editable" data-field="date" data-val="${esc(it.date)}">${esc(it.date)}</td>
+            <td class="editable" data-field="tier" data-val="${esc(it.tier)}">${tierBadge(it.tier)}</td>
+            <td><span class="tag tag-neutral">${esc(SCOPE_LABELS[it.scope] || it.scope)}</span></td>
+            <td class="muted">${esc(SUBJECT_LABELS[it.subject] || it.subject)}</td>
+            <td>${whoHtml}</td>
+            <td class="muted">${esc(it.team_name || "")}</td>
+            <td class="editable" data-field="label" data-val="${esc(it.label)}"><b>${esc(it.label)}</b></td>
+            <td class="muted">${esc(it.opponent_name || "")}</td>
+            <td class="ellipsis-lg editable" data-field="context" data-val="${esc(it.context || "")}" title="${esc(it.context || "")}">${ctxHtml}</td>
+            <td><button class="btn btn-xs btn-secondary" onclick="openMsEditModal('${rid}')">수정</button></td>
+          </tr>`;
+      }).join("")
+    : `<tr><td colspan="10" class="empty-state">조건에 맞는 마일스톤 기록이 없습니다.</td></tr>`;
+
+  document.getElementById("msCountdownBody").innerHTML = cd.countdowns.length
+    ? cd.countdowns.map((x) => `
+      <tr class="row-tier-${esc(x.tier)}">
+        <td>${tierBadge(x.tier)}</td>
+        <td><span class="tag tag-neutral">${esc(x.league_abbr)}</span></td>
+        <td><span class="player-link" onclick="openPlayer(${x.player_id})">${esc(x.player_name)}</span></td>
+        <td>${esc(x.team_name)}</td>
+        <td><b>${esc(x.label)}</b></td>
+        <td class="num">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</td>
+        <td class="num"><b>-${x.remaining.toLocaleString()}</b></td>
+        <td>
+          <div class="prog-inline">
+            <div class="prog-wrap"><div class="prog-fill ${x.progress_pct >= 95 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
+            <span class="mono muted" style="width:36px;text-align:right;">${x.progress_pct}%</span>
+          </div>
+        </td>
+        <td class="mono muted">${esc(x.pace_text || "-")}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="9" class="empty-state">임박한 마일스톤 카운트다운이 없습니다.</td></tr>`;
+
+  document.getElementById("msPreseasonBody").innerHTML = pre.previews.length
+    ? pre.previews.map((p) => `
+      <tr class="row-tier-${esc(p.tier)}">
+        <td>${tierBadge(p.tier)}</td>
+        <td><span class="tag tag-neutral">${esc(p.league_abbr)}</span></td>
+        <td><span class="player-link" onclick="openPlayer(${p.player_id})">${esc(p.player_name)}</span></td>
+        <td>${esc(p.team_name)}</td>
+        <td><b>${esc(p.label)}</b></td>
+        <td class="num">${p.current.toLocaleString()}</td>
+        <td class="num"><b>-${p.remaining.toLocaleString()}</b></td>
+        <td class="num">연 ${p.projected_annual_pace}</td>
+        <td class="num"><span class="tag ${p.likelihood_pct >= 75 ? "tag-green" : "tag-accent"}">${p.likelihood_pct}%</span></td>
+      </tr>`).join("")
+    : `<tr><td colspan="9" class="empty-state">프리시즌 예측 대상 선수가 없습니다.</td></tr>`;
+}
+
+/* ---------- 3. Players DB ---------- */
+async function loadPlayers() {
+  const q = document.getElementById("playerSearch").value.trim();
+  const retiredOnly = document.getElementById("retiredOnlyCheck").checked;
+  const data = await api("/api/players" + activeScopeParams({ q, retired_only: retiredOnly ? "true" : "", limit: 200 }));
+
+  document.getElementById("playersRowCount").textContent = `${data.players.length} rows`;
+
+  document.getElementById("playersBody").innerHTML = data.players.length
+    ? data.players.map((p) => `
+      <tr class="${state.selectedPlayerId === p.player_id ? "selected-row" : ""}" style="cursor:pointer;" onclick="openPlayer(${p.player_id})">
+        <td class="num muted">${p.player_id}</td>
+        <td>
+          <span class="player-link">${esc(p.name)}</span>
+          ${state.useKorean && p.english_name && p.english_name !== p.name ? `<span class="sub-en">${esc(p.english_name)}</span>` : ""}
+        </td>
+        <td class="muted">${esc(p.team_name || "")}</td>
+        <td>${p.is_retired ? '<span class="tag tag-neutral">은퇴</span>' : '<span class="tag tag-green">현역</span>'}</td>
+        <td class="num">${p.career_h.toLocaleString()} / ${p.career_hr.toLocaleString()}</td>
+        <td class="num">${p.career_w.toLocaleString()} / ${p.career_k.toLocaleString()}</td>
+        <td>
+          ${p.milestones_cnt ? `<span class="tag tag-gold">M${p.milestones_cnt}</span> ` : ""}
+          ${p.feats_cnt ? `<span class="tag tag-green">G${p.feats_cnt}</span>` : ""}
+        </td>
+      </tr>`).join("")
+    : `<tr><td colspan="7" class="empty-state">선수가 없습니다.</td></tr>`;
+}
+
+async function openPlayer(playerId) {
+  state.selectedPlayerId = playerId;
+  if (state.activeTab !== "players") {
+    switchTab("players", false);
+    loadPlayers();
+  } else {
+    document.querySelectorAll("#playersBody tr").forEach((tr) => tr.classList.remove("selected-row"));
+  }
+  const panel = document.getElementById("playerDetailPanel");
+  document.getElementById("playerDetailMeta").textContent = `ID #${playerId}`;
+  panel.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
+
+  try {
+    const d = await api(`/api/players/${playerId}` + qParams({ league_id: state.leagueId }));
+    const p = d.player;
+    const baseBat = d.batting_baseline[0];
+    const basePit = d.pitching_baseline[0];
+
+    let html = `
+      <div class="player-hero">
+        <div>
+          <h3>
+            ${esc(p.name)}
+            ${state.useKorean && p.english_name && p.english_name !== p.name ? `<span class="sub-en" style="font-size:12px;">${esc(p.english_name)}</span>` : ""}
+            ${p.is_retired ? '<span class="tag tag-neutral">은퇴</span>' : '<span class="tag tag-green">현역</span>'}
+          </h3>
+          <div class="muted">${esc(p.team_name || "무소속")} · ${esc(p.league_abbr || p.league_name || "")} · ${esc(p.position || "-")}</div>
+        </div>
+        <span class="mono muted">#${p.player_id}</span>
+      </div>
+    `;
+
+    if (d.batting_seasons.length || baseBat) {
+      const hasHistBat = d.batting_seasons.some((s) => s.source === "history");
+      html += `<div class="detail-section"><h4>타격 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">SB</th></tr></thead><tbody>`;
+      for (const s of d.batting_seasons) {
+        const cls = s.source === "history" ? ' class="hist-row"' : "";
+        html += `<tr${cls}><td class="mono">${s.source === "history" ? s.season : `<b>${s.season}</b>`}</td><td class="num">${s.g}</td><td class="num">${s.ab}</td><td class="num">${s.h}</td><td class="num">${s.doubles}</td><td class="num">${s.triples}</td><td class="num">${s.hr}</td><td class="num">${s.rbi}</td><td class="num">${s.r}</td><td class="num">${s.bb ?? 0}</td><td class="num">${s.sb}</td></tr>`;
+      }
+      if (!hasHistBat && baseBat) {
+        html += `<tr class="baseline-row"><td class="mono">~${baseBat.max_season}</td><td class="num">${baseBat.g}</td><td class="num">${baseBat.ab}</td><td class="num">${baseBat.h}</td><td class="num">${baseBat.doubles}</td><td class="num">${baseBat.triples}</td><td class="num">${baseBat.hr}</td><td class="num">${baseBat.rbi}</td><td class="num">${baseBat.r}</td><td class="num">${baseBat.bb ?? 0}</td><td class="num">${baseBat.sb}</td></tr>`;
+      }
+      if (d.batting_seasons.length > 1 || (!hasHistBat && baseBat && d.batting_seasons.length)) {
+        const rowsForSum = hasHistBat ? d.batting_seasons : [...d.batting_seasons, ...(baseBat ? [baseBat] : [])];
+        const sum = (k) => rowsForSum.reduce((a, r) => a + (r[k] || 0), 0);
+        html += `<tr class="total-row"><td class="mono"><b>통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("ab")}</td><td class="num">${sum("h")}</td><td class="num">${sum("doubles")}</td><td class="num">${sum("triples")}</td><td class="num">${sum("hr")}</td><td class="num">${sum("rbi")}</td><td class="num">${sum("r")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("sb")}</td></tr>`;
+      }
+      html += `</tbody></table></div></div>`;
+    }
+
+    if (d.pitching_seasons.length || basePit) {
+      const hasHistPit = d.pitching_seasons.some((s) => s.source === "history");
+      html += `<div class="detail-section"><h4>투구 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">K</th><th class="num">BB</th><th class="num">ER</th></tr></thead><tbody>`;
+      for (const s of d.pitching_seasons) {
+        const cls = s.source === "history" ? ' class="hist-row"' : "";
+        html += `<tr${cls}><td class="mono">${s.source === "history" ? s.season : `<b>${s.season}</b>`}</td><td class="num">${s.g}</td><td class="num">${s.gs}</td><td class="num">${s.w}</td><td class="num">${s.l}</td><td class="num">${s.sv}</td><td class="num">${formatIP(s.outs)}</td><td class="num">${s.k}</td><td class="num">${s.bb}</td><td class="num">${s.er}</td></tr>`;
+      }
+      if (!hasHistPit && basePit) {
+        html += `<tr class="baseline-row"><td class="mono">~${basePit.max_season}</td><td class="num">${basePit.g}</td><td class="num">${basePit.gs}</td><td class="num">${basePit.w}</td><td class="num">${basePit.l}</td><td class="num">${basePit.sv}</td><td class="num">${formatIP(basePit.outs)}</td><td class="num">${basePit.k}</td><td class="num">${basePit.bb}</td><td class="num">${basePit.er}</td></tr>`;
+      }
+      if (d.pitching_seasons.length > 1 || (!hasHistPit && basePit && d.pitching_seasons.length)) {
+        const rowsForSum = hasHistPit ? d.pitching_seasons : [...d.pitching_seasons, ...(basePit ? [basePit] : [])];
+        const sum = (k) => rowsForSum.reduce((a, r) => a + (r[k] || 0), 0);
+        html += `<tr class="total-row"><td class="mono"><b>통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("gs")}</td><td class="num">${sum("w")}</td><td class="num">${sum("l")}</td><td class="num">${sum("sv")}</td><td class="num">${formatIP(sum("outs"))}</td><td class="num">${sum("k")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("er")}</td></tr>`;
+      }
+      html += `</tbody></table></div></div>`;
+    }
+
+    if (d.ps_batting_seasons && d.ps_batting_seasons.length) {
+      const psBat = d.ps_batting_seasons;
+      html += `<div class="detail-section"><h4>포스트시즌 타격 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">SB</th></tr></thead><tbody>`;
+      for (const s of psBat) {
+        html += `<tr><td class="mono"><b>${s.season}</b></td><td class="num">${s.g}</td><td class="num">${s.ab}</td><td class="num">${s.h}</td><td class="num">${s.doubles}</td><td class="num">${s.triples}</td><td class="num">${s.hr}</td><td class="num">${s.rbi}</td><td class="num">${s.r}</td><td class="num">${s.bb ?? 0}</td><td class="num">${s.sb}</td></tr>`;
+      }
+      if (psBat.length > 1) {
+        const sum = (k) => psBat.reduce((a, r) => a + (r[k] || 0), 0);
+        html += `<tr class="total-row"><td class="mono"><b>PS 통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("ab")}</td><td class="num">${sum("h")}</td><td class="num">${sum("doubles")}</td><td class="num">${sum("triples")}</td><td class="num">${sum("hr")}</td><td class="num">${sum("rbi")}</td><td class="num">${sum("r")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("sb")}</td></tr>`;
+      }
+      html += `</tbody></table></div></div>`;
+    }
+
+    if (d.ps_pitching_seasons && d.ps_pitching_seasons.length) {
+      const psPit = d.ps_pitching_seasons;
+      html += `<div class="detail-section"><h4>포스트시즌 투구 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">K</th><th class="num">BB</th><th class="num">ER</th></tr></thead><tbody>`;
+      for (const s of psPit) {
+        html += `<tr><td class="mono"><b>${s.season}</b></td><td class="num">${s.g}</td><td class="num">${s.gs}</td><td class="num">${s.w}</td><td class="num">${s.l}</td><td class="num">${s.sv}</td><td class="num">${formatIP(s.outs)}</td><td class="num">${s.k}</td><td class="num">${s.bb}</td><td class="num">${s.er}</td></tr>`;
+      }
+      if (psPit.length > 1) {
+        const sum = (k) => psPit.reduce((a, r) => a + (r[k] || 0), 0);
+        html += `<tr class="total-row"><td class="mono"><b>PS 통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("gs")}</td><td class="num">${sum("w")}</td><td class="num">${sum("l")}</td><td class="num">${sum("sv")}</td><td class="num">${formatIP(sum("outs"))}</td><td class="num">${sum("k")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("er")}</td></tr>`;
+      }
+      html += `</tbody></table></div></div>`;
+    }
+
+    if (d.milestones.length) {
+      html += `<div class="detail-section"><h4>달성 마일스톤 (${d.milestones.length})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>날짜</th><th>등급</th><th>마일스톤</th><th>상대 / 상세</th></tr></thead><tbody>` +
+        d.milestones.map((m) => {
+          const detail = [m.opponent_name, m.play_context].filter(Boolean).join(" · ");
+          return `<tr><td class="mono muted">${esc(m.achieved_date)}</td><td>${tierBadge(m.tier)}</td><td><b>${esc(m.label)}</b></td><td class="muted" title="${esc(detail)}">${esc(detail)}</td></tr>`;
+        }).join("") +
+        `</tbody></table></div></div>`;
+    }
+
+    if (d.feats.length) {
+      html += `<div class="detail-section"><h4>경기 진기록 (${d.feats.length})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>날짜</th><th>등급</th><th>유형</th><th>요약</th></tr></thead><tbody>` +
+        d.feats.map((f) => `<tr><td class="mono muted">${esc(f.game_date)}</td><td>${tierBadge(f.tier)}</td><td><span class="tag tag-green">${esc(f.feat_label)}</span></td><td title="${esc(f.summary)}">${esc(f.summary)}</td></tr>`).join("") +
+        `</tbody></table></div></div>`;
+    }
+
+    if (d.events.length) {
+      html += `<div class="detail-section"><h4>커리어 이벤트 (${d.events.length})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>날짜</th><th>분류</th><th>내용</th></tr></thead><tbody>` +
+        d.events.map((e) => `<tr style="cursor:pointer;" onclick="jumpToEvent(${e.message_id})"><td class="mono muted">${esc(e.event_date || "")}</td><td><span class="tag ${EVENT_TAGS[e.event_type] || "tag-neutral"}">${esc(EVENT_LABELS[e.event_type] || e.event_type)}</span></td><td title="${esc(e.title)}">${esc(e.title)}</td></tr>`).join("") +
+        `</tbody></table></div></div>`;
+    }
+
+    panel.innerHTML = html;
+  } catch (err) {
+    panel.innerHTML = `<div class="empty-state">${esc(err.message)}</div>`;
+  }
+}
+
+/* ---------- 4. League Chronicle ---------- */
+async function loadEvents() {
+  const q = document.getElementById("eventSearch").value.trim();
+  const data = await api("/api/events" + activeScopeParams({ event_type: state.eventType, q, limit: 250 }));
+  state.eventsCache = data.events || [];
+
+  const chipsEl = document.getElementById("eventChips");
+  const total = data.type_counts.reduce((a, b) => a + b.cnt, 0);
+  chipsEl.innerHTML = `<button class="chip ${state.eventType === "" ? "active" : ""}" onclick="setEventType('')">전체 (${total})</button>` +
+    data.type_counts.map((tc) => `
+      <button class="chip ${state.eventType === tc.event_type ? "active" : ""}" onclick="setEventType('${tc.event_type}')">
+        ${esc(EVENT_LABELS[tc.event_type] || tc.event_type)} (${tc.cnt})
+      </button>`).join("");
+
+  document.getElementById("eventsRowCount").textContent = `${state.eventsCache.length} rows`;
+
+  document.getElementById("eventsBody").innerHTML = state.eventsCache.length
+    ? state.eventsCache.map((e) => `
+      <tr class="${state.selectedEventId === e.message_id ? "selected-row" : ""}" style="cursor:pointer;" onclick="openEvent(${e.message_id})">
+        <td class="num muted">${e.message_id}</td>
+        <td><span class="tag ${EVENT_TAGS[e.event_type] || "tag-neutral"}">${esc(EVENT_LABELS[e.event_type] || e.event_type)}</span></td>
+        <td class="mono muted">${esc(e.league_abbr || "-")}</td>
+        <td class="wrap">${esc(e.title)}</td>
+      </tr>`).join("")
+    : `<tr><td colspan="4" class="empty-state">조건에 맞는 리그 소식이 없습니다.</td></tr>`;
+
+  if (state.selectedEventId) openEvent(state.selectedEventId, false);
+  else if (state.eventsCache.length) openEvent(state.eventsCache[0].message_id, false);
+}
+
+async function openEvent(msgId, rerenderSelection = true) {
+  state.selectedEventId = msgId;
+  let ev = state.eventsCache.find((x) => x.message_id === msgId);
+  if (rerenderSelection) {
+    document.querySelectorAll("#eventsBody tr").forEach((tr) => {
+      const firstCell = tr.querySelector("td");
+      tr.classList.toggle("selected-row", firstCell && Number(firstCell.textContent) === msgId);
+    });
+  }
+  const panel = document.getElementById("eventDetailPanel");
+  const meta = document.getElementById("eventDetailMeta");
+  if (!ev && msgId) {
+    try {
+      const res = await api(`/api/events/${msgId}`);
+      ev = res.event;
+    } catch (_) {
+      ev = null;
+    }
+  }
+  if (!ev) {
+    meta.textContent = "선택 대기";
+    panel.innerHTML = `<div class="empty-state">좌측 로그에서 항목을 선택하세요.</div>`;
+    return;
+  }
+  meta.textContent = `MSG #${ev.message_id}${ev.event_date ? ` · ${ev.event_date}` : ""}`;
+  panel.innerHTML = `
+    <div style="display:flex;align-items:center;gap:6px;">
+      <span class="tag ${EVENT_TAGS[ev.event_type] || "tag-neutral"}">${esc(EVENT_LABELS[ev.event_type] || ev.event_type)}</span>
+      <span class="mono muted">${esc(ev.league_abbr || "")}</span>
+      ${ev.event_date ? `<span class="mono muted">· ${esc(ev.event_date)}</span>` : ""}
+      ${ev.team_name ? `<span class="muted">· ${esc(ev.team_name)}</span>` : ""}
+    </div>
+    <div class="event-detail-title">${esc(ev.title)}</div>
+    <div class="event-detail-body">${esc(ev.body)}</div>
+  `;
+}
+
+async function jumpToEvent(msgId) {
+  state.selectedEventId = msgId;
+  switchTab("events", true);
+}
+
+function setEventType(et) {
+  state.eventType = et;
+  state.selectedEventId = null;
+  loadEvents();
+}
+
+/* ---------- 5. Settings (Rules, Localization, Saves/Teams/Leagues) ---------- */
+async function loadSettings() {
+  await Promise.all([loadRulesTable(), loadLocalizationTable(), loadTeamsAndLeagues(), loadSavesDirSettings()]);
+}
+
+async function loadSavesDirSettings() {
+  const inp = document.getElementById("savesDirInput");
+  const st = document.getElementById("savesDirStatus");
+  if (!inp) return;
+  try {
+    const data = await api("/api/settings/saves-dir");
+    inp.value = data.path || "";
+    const cnt = (data.discovered || []).length;
+    st.textContent = `${data.is_default ? "기본 위치" : "사용자 지정"} · 감지된 세이브 ${cnt}개`;
+  } catch (e) {
+    if (st) st.textContent = "경로 확인 실패";
+  }
+}
+
+function toggleRuleGroup(gkey) {
+  if (state.expandedRuleGroups.has(gkey)) state.expandedRuleGroups.delete(gkey);
+  else state.expandedRuleGroups.add(gkey);
+  renderGroupedRules();
+}
+
+function expandAllRuleGroups(open) {
+  state.expandedRuleGroups.clear();
+  if (open) {
+    for (const r of state.rulesCache) {
+      state.expandedRuleGroups.add(`${r.scope}|${r.stat_type}|${r.stat_key}`);
+    }
+  }
+  renderGroupedRules();
+}
+
+async function toggleGroupVisibility(ruleIds, visible) {
+  await api("/api/milestones/rules/bulk-visibility", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ rule_ids: ruleIds, visible }),
+  });
+  for (const r of state.rulesCache) {
+    if (ruleIds.includes(r.id)) r.visible = visible ? 1 : 0;
+  }
+  renderGroupedRules();
+  showToast(visible ? "해당 항목을 화면에 표시합니다." : "해당 항목을 화면에서 숨겼습니다. (DB 기록은 유지)");
+}
+
+function renderGroupedRules() {
+  const wrap = document.getElementById("msRulesGrouped");
+  if (!wrap) return;
+  const q = (document.getElementById("ruleSearch")?.value || "").trim().toLowerCase();
+  const filtered = state.rulesCache.filter((r) => {
+    if (state.ruleScope) {
+      if (state.ruleScope === "postseason") {
+        if (!["ps_career", "ps_season", "ps_streak"].includes(r.scope)) return false;
+      } else if (r.scope !== state.ruleScope) {
+        return false;
+      }
+    }
+    if (q) {
+      const skKo = (STAT_KEY_KO[r.stat_key] || r.stat_key).toLowerCase();
+      const hay = `${r.label} ${r.stat_key} ${skKo} ${SCOPE_LABELS[r.scope] || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const visibleCnt = filtered.filter((r) => r.visible !== 0).length;
+  document.getElementById("rulesRowCount").textContent = `${filtered.length} rules (표시 ${visibleCnt})`;
+
+  // Group by scope | stat_type | stat_key
+  const groups = new Map();
+  for (const r of filtered) {
+    const gk = `${r.scope}|${r.stat_type}|${r.stat_key}`;
+    if (!groups.has(gk)) groups.set(gk, []);
+    groups.get(gk).push(r);
+  }
+
+  if (groups.size === 0) {
+    wrap.innerHTML = `<div class="empty-state">조건에 맞는 마일스톤 항목이 없습니다.</div>`;
+    return;
+  }
+
+  const cardsHtml = [];
+  for (const [gk, list] of groups.entries()) {
+    const first = list[0];
+    const isOpen = state.expandedRuleGroups.has(gk);
+    const visCount = list.filter((x) => x.visible !== 0).length;
+    const allVis = visCount === list.length;
+    const idsJson = JSON.stringify(list.map((x) => x.id));
+    const skKo = STAT_KEY_KO[first.stat_key] || first.stat_key.toUpperCase();
+    const safeGk = gk.replace(/'/g, "\\'");
+
+    const pills = list.map((x) => {
+      const lbl = x.threshold === 1 && list.length === 1 ? x.label : x.threshold.toLocaleString();
+      return `<span class="rule-pill-mini ${x.visible === 0 ? "is-hidden" : ""}" title="${esc(x.label)} (${x.tier})">${esc(lbl)}</span>`;
+    }).join("");
+
+    const rowsHtml = isOpen
+      ? `<table class="data-table">
+          <thead>
+            <tr>
+              <th style="width:52px;text-align:center;" title="화면 표시 여부 (숨겨도 DB에는 기록 유지)">표시</th>
+              <th style="width:52px;text-align:center;" title="DB 계산 활성화">계산</th>
+              <th class="num" style="width:82px;">기준값</th>
+              <th>라벨</th>
+              <th style="width:110px;">등급</th>
+              <th style="width:110px;">카운트다운</th>
+              <th style="width:70px;">관리</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${list.map((r) => `
+              <tr>
+                <td style="text-align:center;">
+                  <input type="checkbox" ${r.visible !== 0 ? "checked" : ""} onchange="updateRuleField(${r.id}, {visible: this.checked})" />
+                </td>
+                <td style="text-align:center;">
+                  <input type="checkbox" ${r.enabled ? "checked" : ""} onchange="updateRuleField(${r.id}, {enabled: this.checked})" />
+                </td>
+                <td class="num"><b>${r.threshold.toLocaleString()}</b></td>
+                <td>${esc(r.label)}</td>
+                <td>
+                  <select class="ctrl-select" style="height:22px;font-size:11px;" onchange="updateRuleField(${r.id}, {tier: this.value})">
+                    <option value="common" ${r.tier === "common" ? "selected" : ""}>Common</option>
+                    <option value="rare" ${r.tier === "rare" ? "selected" : ""}>Rare</option>
+                    <option value="epic" ${r.tier === "epic" ? "selected" : ""}>Epic</option>
+                    <option value="legendary" ${r.tier === "legendary" ? "selected" : ""}>Legendary</option>
+                  </select>
+                </td>
+                <td>
+                  ${(r.scope === "career" || r.scope === "season")
+                    ? `<input type="number" class="inline-input" style="width:76px;text-align:right;font-family:var(--mono);" value="${r.countdown_start ?? ""}" placeholder="자동"
+                         onchange="updateRuleField(${r.id}, this.value === '' ? {clear_countdown_start: true} : {countdown_start: Number(this.value)})" />`
+                    : `<span class="muted">-</span>`
+                  }
+                </td>
+                <td><button class="btn btn-danger" onclick="deleteRule(${r.id})">삭제</button></td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>`
+      : "";
+
+    cardsHtml.push(`
+      <div class="rule-group-card">
+        <div class="rule-group-head" onclick="toggleRuleGroup('${safeGk}')">
+          <div class="rule-group-left">
+            <input type="checkbox" ${allVis ? "checked" : ""} onclick="event.stopPropagation(); toggleGroupVisibility(${idsJson}, this.checked)" title="이 항목 전체 화면 표시/숨김" />
+            <span class="tag tag-neutral">${esc(SCOPE_LABELS[first.scope] || first.scope)}</span>
+            <span class="muted" style="font-size:11px;">${esc(SUBJECT_LABELS[first.stat_type] || first.stat_type)}</span>
+            <span class="rule-group-title">${esc(skKo)}</span>
+            <div class="rule-group-pills">${pills}</div>
+          </div>
+          <div class="rule-group-right">
+            <span class="mono muted" style="font-size:11px;">표시 ${visCount}/${list.length}</span>
+            <span class="muted" style="font-size:11px;">${isOpen ? "▲ 접기" : "▼ 편집"}</span>
+          </div>
+        </div>
+        <div class="rule-group-body ${isOpen ? "" : "collapsed"}">${rowsHtml}</div>
+      </div>
+    `);
+  }
+  wrap.innerHTML = cardsHtml.join("");
+}
+
+async function loadRulesTable() {
+  const data = await api("/api/milestones/rules");
+  state.rulesCache = data.rules || [];
+  renderGroupedRules();
+}
+
+async function updateRuleField(ruleId, payload) {
+  const isVisOnly = Object.keys(payload).length === 1 && "visible" in payload;
+  await api(`/api/milestones/rules/${ruleId}`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (isVisOnly) {
+    const r = state.rulesCache.find((x) => x.id === ruleId);
+    if (r) r.visible = payload.visible ? 1 : 0;
+    renderGroupedRules();
+    showToast(payload.visible ? "화면에 표시합니다." : "화면에서 숨겼습니다. (DB 기록 유지)");
+  } else {
+    showToast("규칙을 저장하고 기록을 재계산했습니다.");
+    await refreshStatus();
+    loadRulesTable();
+  }
+}
+
+async function deleteRule(id) {
+  await api(`/api/milestones/rules/${id}`, { method: "DELETE" });
+  showToast("규칙을 삭제했습니다.");
+  await refreshStatus();
+  loadRulesTable();
+}
+
+async function loadLocalizationTable() {
+  const q = document.getElementById("locSearch").value.trim();
+  const activeOnly = document.getElementById("locActiveOnlyCheck").checked;
+  const data = await api("/api/localization" + qParams({
+    entity_type: state.locType,
+    source: state.locSource,
+    active_only: activeOnly ? "true" : "",
+    q,
+    limit: 300,
+  }));
+
+  const items = data.items || [];
+  const cnts = data.counts || {};
+  const srcCnts = data.source_counts || {};
+  const activeUnloc = data.active_unlocalized_count ?? 0;
+  document.getElementById("locRowCount").textContent = `${items.length} shown (미등록 ${activeUnloc} · 전체 팀 ${cnts.team || 0} · 선수 ${cnts.player || 0})`;
+
+  const chipCnt = document.getElementById("locChipAutoCnt");
+  if (chipCnt) {
+    const showCnt = activeOnly ? activeUnloc : (srcCnts.auto || 0);
+    chipCnt.textContent = showCnt > 0 ? `(${showCnt})` : "";
+  }
+  const subBadge = document.getElementById("locUnlocSubBadge");
+  if (subBadge) {
+    subBadge.textContent = activeUnloc.toLocaleString();
+    subBadge.classList.toggle("hidden", activeUnloc <= 0);
+  }
+  const navUnloc = document.getElementById("navCntUnloc");
+  if (navUnloc) {
+    navUnloc.textContent = activeUnloc.toLocaleString();
+    navUnloc.style.display = activeUnloc > 0 ? "inline-flex" : "none";
+  }
+
+  const originLabel = { kr: "한국어", jp: "일본어", western: "영문", team: "팀명", manual: "수동", unregistered: "미등록" };
+  document.getElementById("locTableBody").innerHTML = items.length
+    ? items.map((it, idx) => {
+      const ctxParts = [];
+      if (it.league_abbr) ctxParts.push(it.league_abbr);
+      if (it.team_name) ctxParts.push(it.team_name);
+      if (it.position) ctxParts.push(it.position);
+      const ctxText = ctxParts.length
+        ? `${ctxParts.join(" · ")}${it.player_id ? ` (#${it.player_id})` : ""}`
+        : (it.in_active_save ? "현재 세이브" : "타 세이브/과거");
+      const statusBadge = it.is_manual
+        ? '<span class="tag tag-accent">수동 확정</span>'
+        : (it.source === "curated"
+          ? '<span class="tag tag-green">사전 등록</span>'
+          : '<span class="tag tag-gold">미등록</span>');
+      const safeType = esc(it.entity_type);
+      const safeEn = esc(it.english_name).replace(/'/g, "\\'");
+      return `
+      <tr>
+        <td><span class="tag ${it.entity_type === "team" ? "tag-accent" : "tag-neutral"}">${it.entity_type === "team" ? "팀" : "선수"}</span></td>
+        <td class="mono">${esc(it.english_name)}</td>
+        <td class="muted" style="font-size:11.5px;">${esc(ctxText)}</td>
+        <td class="muted">${esc(originLabel[it.origin] || it.origin)}</td>
+        <td>
+          <input id="locInput_${idx}" class="inline-input" style="width:230px;" value="${esc(it.korean_name || "")}"
+            placeholder="미등록 (영문 원명 유지)"
+            onkeydown="if(event.key==='Enter'){event.preventDefault();saveLocRow(${idx}, '${safeType}', '${safeEn}');}" />
+        </td>
+        <td>${statusBadge}</td>
+        <td>
+          <button class="btn btn-xs btn-secondary" onclick="saveLocRow(${idx}, '${safeType}', '${safeEn}')">저장</button>
+        </td>
+      </tr>`;
+    }).join("")
+    : `<tr><td colspan="7" class="empty-state">조건에 맞는 매칭 항목이 없습니다.</td></tr>`;
+}
+
+async function saveLocRow(idx, entityType, englishName) {
+  const inp = document.getElementById(`locInput_${idx}`);
+  const koreanName = inp ? inp.value.trim() : "";
+  if (!koreanName) return;
+  await api("/api/localization", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ entity_type: entityType, english_name: englishName, korean_name: koreanName }),
+  });
+  showToast(`표기 확정: ${englishName} → ${koreanName}`);
+  await loadTeamOptions();
+  loadLocalizationTable();
+}
+
+async function loadTeamsAndLeagues() {
+  const st = state.status;
+  if (!st) return;
+
+  document.getElementById("leaguesManageBody").innerHTML = st.leagues.map((l) => `
+    <tr>
+      <td class="num muted">${l.league_id}</td>
+      <td><b>${esc(l.name)}</b></td>
+      <td class="mono">${esc(l.abbr || "-")}</td>
+      <td class="num">${l.team_count}</td>
+      <td class="num">${l.game_count.toLocaleString()}</td>
+      <td>
+        <button class="btn btn-xs ${l.tracked ? "btn-primary" : "btn-secondary"}"
+          onclick="toggleLeague(${l.league_id}, ${!l.tracked})">
+          ${l.tracked ? "추적 중" : "제외"}
+        </button>
+      </td>
+    </tr>
+  `).join("");
+
+  const td = await api("/api/teams" + qParams({ league_id: state.leagueId }));
+  document.getElementById("teamsRowCount").textContent = `${td.teams.length} rows`;
+  document.getElementById("teamsBody").innerHTML = td.teams.map((t) => {
+    const isMine = String(t.team_id) === String(state.focusTeamId);
+    return `
+      <tr class="${isMine ? "selected-row" : ""}">
+        <td class="num muted">${t.team_id}</td>
+        <td><span class="tag tag-neutral">${esc(t.league_abbr || t.league_name || "")}</span></td>
+        <td>
+          <b>${esc(t.name)}</b>
+          ${state.useKorean && t.english_name && t.english_name !== t.name ? `<span class="sub-en">${esc(t.english_name)}</span>` : ""}
+        </td>
+        <td>${t.is_expansion ? '<span class="tag tag-accent">신생</span>' : '<span class="muted">기존</span>'}</td>
+        <td class="num">${t.games_played}</td>
+        <td class="num">${t.feats_count}</td>
+        <td>
+          <button class="btn btn-xs ${isMine ? "btn-primary" : "btn-secondary"}"
+            onclick="setFocusTeam(${isMine ? "null" : t.team_id})">
+            ${isMine ? "내 팀" : "선택"}
+          </button>
+        </td>
+      </tr>
+    `;
+  }).join("");
+}
+
+async function toggleLeague(leagueId, tracked) {
+  await api(`/api/leagues/${leagueId}/toggle`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ tracked }),
+  });
+  showToast(tracked ? "리그 추적을 켰습니다. 동기화를 실행하세요." : "리그 추적을 껐습니다.");
+  await refreshStatus();
+  loadTeamsAndLeagues();
+}
+
+/* ---------- Navigation & Event Bindings ---------- */
+function switchTab(tab, reload = true) {
+  state.activeTab = tab;
+  document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+  document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  if (reload) loadCurrentTab();
+}
+
+/* ---------- 3.5 Season Almanac (Category-based Multi-Season Archive) ---------- */
+async function loadAlmanac() {
+  const data = await api("/api/almanac" + qParams({ league_id: state.leagueId }));
+  state.almanacData = data;
+  if (!state.almanacCategory) state.almanacCategory = "major_awards";
+  renderAlmanacCategory(state.almanacCategory);
+}
+
+function selectAlmanacCategory(cat) {
+  state.almanacCategory = cat;
+  document.querySelectorAll("#almanacCategoryChips .chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.cat === cat);
+  });
+  renderAlmanacCategory(cat);
+}
+
+function renderAlmanacCategory(cat) {
+  const data = state.almanacData;
+  const metaEl = document.getElementById("almanacMeta");
+  const bodyEl = document.getElementById("almanacBody");
+  if (!data || !(data.seasons || []).length) {
+    if (metaEl) metaEl.textContent = "시즌 없음";
+    if (bodyEl) bodyEl.innerHTML = `<div class="empty-state">기록된 시즌 데이터가 없습니다.</div>`;
+    return;
+  }
+
+  const seasons = [...data.seasons].sort((a, b) => Number(b) - Number(a));
+  const cats = data.categories || {};
+  const leagueAbbr = (data.league_abbr || "").toUpperCase();
+  const isKbo = leagueAbbr.includes("KBO");
+  const isMlb = leagueAbbr.includes("MLB") || (!isKbo && !leagueAbbr);
+  const subleagues = isKbo ? ["KBO"] : (isMlb ? ["AL", "NL"] : ["AL", "NL", "KBO"]);
+  if (metaEl) metaEl.textContent = `${data.league_abbr ? data.league_abbr + " · " : ""}${seasons[seasons.length - 1]}~${seasons[0]} 시즌 (${seasons.length}개 시즌)`;
+
+  // Compact name-only clickable link with hover tooltip for full details
+  const nameLink = (pid, name, tip = "") => {
+    if (!name) return `<span class="muted">-</span>`;
+    const tAttr = tip ? ` title="${esc(tip)}"` : "";
+    return pid
+      ? `<span class="player-link"${tAttr} onclick="openPlayer(${pid})">${esc(name)}</span>`
+      : `<span${tAttr}>${esc(name)}</span>`;
+  };
+
+  const renderCellList = (items) => {
+    if (!items || !items.length) return `<span class="muted">-</span>`;
+    if (items.length === 1) {
+      const it = items[0];
+      return nameLink(it.player_id, it.player_name, `${it.team_name || ""}${it.context ? " · " + it.context : ""}`.trim());
+    }
+    return `<div class="almanac-cell-stack">${items.map((it) =>
+      nameLink(it.player_id, it.player_name, `${it.team_name || ""}${it.context ? " · " + it.context : ""}`.trim())
+    ).join("")}</div>`;
+  };
+
+  // Transposed matrix builder: rows = [{ key, label }], cols = seasons (newest first), getter(yr, rowKey) -> items[]
+  const buildMatrixSection = (title, rows, getter, cornerLabel = "구분") => {
+    const thead = `<tr><th class="label-col">${esc(cornerLabel)}</th>${seasons.map((yr) => `<th class="yr-head">${yr}</th>`).join("")}</tr>`;
+    const tbody = rows.map((r) => `
+      <tr>
+        <td class="label-col">${esc(r.label)}</td>
+        ${seasons.map((yr) => `<td>${renderCellList(getter(yr, r.key))}</td>`).join("")}
+      </tr>
+    `).join("");
+    return `
+      <div class="almanac-year-section">
+        <div class="almanac-year-head"><span>${esc(title)}</span><span class="muted" style="font-weight:500;">최신 시즌 우선 · 선수 이름 클릭 시 상세 이동</span></div>
+        <div class="almanac-matrix-wrap">
+          <table class="almanac-matrix">
+            <thead>${thead}</thead>
+            <tbody>${tbody}</tbody>
+          </table>
+        </div>
+      </div>`;
+  };
+
+  /* 1. 주요 개인상 (MVP · 사이영상/최고투수상 · 신인왕 · 최고구원투수상) */
+  if (cat === "major_awards") {
+    const byYr = cats.major_awards || {};
+    const html = subleagues.map((sub) => {
+      const cols = sub === "KBO"
+        ? [
+            { key: "MVP", label: "MVP" },
+            { key: "최고 투수", label: "최고 투수상" },
+            { key: "신인왕", label: "신인왕" },
+            { key: "최고 구원", label: "최고 구원투수상" },
+          ]
+        : [
+            { key: "MVP", label: "MVP" },
+            { key: "사이영", label: "사이영상" },
+            { key: "신인왕", label: "신인왕" },
+            { key: "최고 구원", label: "최고 구원투수상" },
+          ];
+      return buildMatrixSection(`${sub} 주요 개인상`, cols, (yr, key) => {
+        const list = byYr[String(yr)] || [];
+        return list.filter((a) => (a.label || "").startsWith(sub + " ") && (a.label || "").includes(key));
+      }, "수상 부문");
+    }).join("");
+    bodyEl.innerHTML = html;
+    return;
+  }
+
+  /* 2. 포지션별 수상 (플래티넘 스틱 / 그레이트 글러브) */
+  if (cat === "pos_awards") {
+    const byYr = cats.pos_awards || {};
+    const stickPositions = ["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"].map((p) => ({ key: p, label: p }));
+    const glovePositions = ["P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF"].map((p) => ({ key: p, label: p }));
+    const blocks = [];
+    for (const sub of subleagues) {
+      blocks.push(buildMatrixSection(`${sub} 플래티넘 스틱 (포지션별 타격상)`, stickPositions, (yr, pos) => {
+        const list = byYr[String(yr)] || [];
+        return list.filter((a) => (a.label || "").startsWith(sub + " 플래티넘 스틱") && (a.label || "").includes(`(${pos})`));
+      }, "포지션"));
+      blocks.push(buildMatrixSection(`${sub} 그레이트 글러브 (포지션별 수비상)`, glovePositions, (yr, pos) => {
+        const list = byYr[String(yr)] || [];
+        return list.filter((a) => (a.label || "").startsWith(sub + " 그레이트 글러브") && (a.label || "").includes(`(${pos})`));
+      }, "포지션"));
+    }
+    bodyEl.innerHTML = blocks.join("");
+    return;
+  }
+
+  /* 3. 타격 타이틀 */
+  if (cat === "titles_batting") {
+    const byYr = cats.titles_batting || {};
+    const cols = [
+      { key: "타격왕", label: "타격왕" },
+      { key: "홈런왕", label: "홈런왕" },
+      { key: "타점왕", label: "타점왕" },
+      { key: "안타왕", label: "안타왕" },
+      { key: "도루왕", label: "도루왕" },
+      { key: "출루왕", label: "출루왕" },
+      { key: "OPS 1위", label: "OPS 1위" },
+    ];
+    bodyEl.innerHTML = subleagues.map((sub) =>
+      buildMatrixSection(`${sub} 타격 타이틀`, cols, (yr, key) => {
+        const list = byYr[String(yr)] || [];
+        return list.filter((t) => (t.subleague || "") === sub && (t.base_label || "") === key);
+      }, "타이틀")
+    ).join("");
+    return;
+  }
+
+  /* 4. 투구 타이틀 */
+  if (cat === "titles_pitching") {
+    const byYr = cats.titles_pitching || {};
+    const cols = [
+      { key: "다승왕", label: "다승왕" },
+      { key: "ERA 1위", label: "ERA 1위" },
+      { key: "탈삼진왕", label: "탈삼진왕" },
+      { key: "구원왕", label: "세이브왕" },
+      { key: "홀드왕", label: "홀드왕" },
+      { key: "승률왕", label: "승률왕" },
+      { key: "최다이닝 1위", label: "최다이닝" },
+      { key: "FIP 1위", label: "FIP 1위" },
+    ];
+    bodyEl.innerHTML = subleagues.map((sub) =>
+      buildMatrixSection(`${sub} 투구 타이틀`, cols, (yr, key) => {
+        const list = byYr[String(yr)] || [];
+        return list.filter((t) => (t.subleague || "") === sub && (t.base_label || "") === key);
+      }, "타이틀")
+    ).join("");
+    return;
+  }
+
+  /* 5. 올스타 (경기 결과 요약 + 포지션별 선발 매트릭스) */
+  if (cat === "all_star") {
+    const byYr = cats.all_star || {};
+    const yrHeaders = seasons.map((yr) => `<th class="yr-head">${yr}</th>`).join("");
+    const asGameAt = (yr) => ((byYr[String(yr)] || {}).games || [])[0] || null;
+    const gameSummaryHtml = `
+      <div class="almanac-year-section">
+        <div class="almanac-year-head"><span>연도별 올스타전 결과 · MVP</span><span class="muted" style="font-weight:500;">최신 시즌 우선</span></div>
+        <div class="almanac-matrix-wrap">
+          <table class="almanac-matrix">
+            <thead><tr><th class="label-col">구분</th>${yrHeaders}</tr></thead>
+            <tbody>
+              <tr>
+                <td class="label-col">승리 리그</td>
+                ${seasons.map((yr) => { const g = asGameAt(yr); return g ? `<td><b>${esc(g.winner)}</b></td>` : `<td class="muted">-</td>`; }).join("")}
+              </tr>
+              <tr>
+                <td class="label-col">스코어</td>
+                ${seasons.map((yr) => { const g = asGameAt(yr); return g ? `<td class="mono">${esc(g.score || "-")}</td>` : `<td class="muted">-</td>`; }).join("")}
+              </tr>
+              <tr>
+                <td class="label-col">올스타전 MVP</td>
+                ${seasons.map((yr) => { const g = asGameAt(yr); return g ? `<td>${nameLink(g.mvp_player_id, g.mvp_name, g.mvp_team || "")}</td>` : `<td class="muted">-</td>`; }).join("")}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+
+    const asCols = ["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH", "SP", "RP"].map((p) => ({ key: p, label: p }));
+    const rosterTables = subleagues.map((sub) =>
+      buildMatrixSection(`${sub} 올스타 포지션별 선발 명단`, asCols, (yr, pos) => {
+        const rosters = (byYr[String(yr)] || {}).rosters || [];
+        const match = rosters.find((r) => (r.subleague || "").toUpperCase() === sub);
+        if (!match) return [];
+        return (match.starters || [])
+          .filter((st) => st.pos === pos)
+          .map((st) => ({
+            player_id: st.player_id,
+            player_name: st.player_name,
+            team_name: st.team_name,
+            context: st.votes ? `${st.votes}표` : "",
+          }));
+      }, "포지션")
+    ).join("");
+
+    bodyEl.innerHTML = gameSummaryHtml + rosterTables;
+    return;
+  }
+
+  /* 6. 우승 · 포스트시즌 (역대 우승 표 + 트리 형식 대진표) */
+  if (cat === "champions") {
+    const brackets = cats.brackets || {};
+    const renderMatchBox = (ser, isFinal = false) => {
+      if (!ser) return `<div class="bk-match"><div class="bk-team"><span class="muted">-</span></div></div>`;
+      const w1Win = ser.winner_id === ser.t1;
+      const w2Win = ser.winner_id === ser.t2;
+      return `
+        <div class="bk-match ${isFinal ? "bk-ws" : ""}">
+          <div class="bk-team ${w1Win ? "bk-win" : ""}">
+            <span>${esc(ser.t1_name)}</span>
+            <span class="bk-score">${ser.w1}</span>
+          </div>
+          <div class="bk-team ${w2Win ? "bk-win" : ""}">
+            <span>${esc(ser.t2_name)}</span>
+            <span class="bk-score">${ser.w2}</span>
+          </div>
+        </div>`;
+    };
+
+    // Transposed summary table across years (newest season first)
+    const yrHeaders = seasons.map((yr) => `<th class="yr-head">${yr}</th>`).join("");
+    const sumHtml = `
+      <div class="almanac-year-section">
+        <div class="almanac-year-head"><span>연도별 우승 기록</span><span class="muted" style="font-weight:500;">최신 시즌 우선</span></div>
+        <div class="almanac-matrix-wrap">
+          <table class="almanac-matrix">
+            <thead><tr><th class="label-col">구분</th>${yrHeaders}</tr></thead>
+            <tbody>
+              <tr>
+                <td class="label-col">${isKbo ? "한국시리즈 우승" : "월드시리즈 우승"}</td>
+                ${seasons.map((yr) => { const b = brackets[String(yr)]; return b ? `<td><b>🏆 ${esc(b.champion)}</b></td>` : `<td class="muted">진행 전</td>`; }).join("")}
+              </tr>
+              <tr>
+                <td class="label-col">준우승</td>
+                ${seasons.map((yr) => { const b = brackets[String(yr)]; return b ? `<td class="muted">${esc(b.runner_up)}</td>` : `<td class="muted">-</td>`; }).join("")}
+              </tr>
+              <tr>
+                <td class="label-col">시리즈 스코어</td>
+                ${seasons.map((yr) => { const b = brackets[String(yr)]; return b ? `<td class="mono">${esc(b.final_score)}</td>` : `<td class="muted">-</td>`; }).join("")}
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>`;
+
+    const bracketCards = seasons.map((yr) => {
+      const b = brackets[String(yr)];
+      if (!b) {
+        return `
+          <div class="almanac-year-section">
+            <div class="almanac-year-head"><span>${yr} 포스트시즌 대진표</span><span class="muted" style="font-weight:500;">진행 전</span></div>
+            <div class="almanac-year-body muted" style="font-size:11.5px;">아직 포스트시즌 경기 기록이 없습니다.</div>
+          </div>`;
+      }
+      if (b.format === "kbo_ladder") {
+        const steps = b.steps || [];
+        const ladderHtml = steps.map((st, idx) => `
+          <div class="bk-kbo-step">
+            <div class="bracket-col-title">${esc(st.round)}</div>
+            ${renderMatchBox(st, idx === steps.length - 1)}
+          </div>
+          ${idx < steps.length - 1 ? `<div class="bk-arrow">→</div>` : ""}
+        `).join("");
+        return `
+          <div class="almanac-year-section">
+            <div class="almanac-year-head"><span>${yr} KBO 포스트시즌 대진표</span><span>🏆 ${esc(b.champion)} 우승 (${esc(b.final_score)})</span></div>
+            <div class="bracket-kbo">${ladderHtml}</div>
+          </div>`;
+      }
+      // MLB AL / NL symmetric tree
+      const al = b.al || {};
+      const nl = b.nl || {};
+      return `
+        <div class="almanac-year-section">
+          <div class="almanac-year-head"><span>${yr} MLB 포스트시즌 대진표 (AL / NL)</span><span>🏆 ${esc(b.champion)} 우승 (${esc(b.final_score)})</span></div>
+          <div class="bracket-mlb">
+            <div class="bracket-col">
+              <div class="bracket-col-title">AL 와일드카드</div>
+              <div class="bk-slot">${renderMatchBox((al.wc || [])[0])}</div>
+              <div class="bk-slot">${renderMatchBox((al.wc || [])[1])}</div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">AL 디비전</div>
+              <div class="bk-slot">${renderMatchBox((al.ds || [])[0])}</div>
+              <div class="bk-slot">${renderMatchBox((al.ds || [])[1])}</div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">AL 챔피언십</div>
+              <div class="bk-slot">${renderMatchBox(al.lcs)}</div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">🏆 월드시리즈</div>
+              <div class="bk-slot">
+                ${renderMatchBox(b.ws, true)}
+                <div class="bk-champ-banner">🏆 ${esc(b.champion)}</div>
+              </div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">NL 챔피언십</div>
+              <div class="bk-slot">${renderMatchBox(nl.lcs)}</div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">NL 디비전</div>
+              <div class="bk-slot">${renderMatchBox((nl.ds || [])[0])}</div>
+              <div class="bk-slot">${renderMatchBox((nl.ds || [])[1])}</div>
+            </div>
+            <div class="bracket-col">
+              <div class="bracket-col-title">NL 와일드카드</div>
+              <div class="bk-slot">${renderMatchBox((nl.wc || [])[0])}</div>
+              <div class="bk-slot">${renderMatchBox((nl.wc || [])[1])}</div>
+            </div>
+          </div>
+        </div>`;
+    }).join("");
+
+    bodyEl.innerHTML = sumHtml + bracketCards;
+    return;
+  }
+
+  /* 7. 진기록 · 호타준족 클럽 */
+  const hlByYr = cats.highlights || {};
+  bodyEl.innerHTML = seasons.map((yr) => {
+    const items = hlByYr[String(yr)] || [];
+    const rowsHtml = items.length
+      ? `<table class="data-table">
+          <thead><tr><th style="width:88px;">날짜</th><th style="width:82px;">등급</th><th style="width:150px;">선수 / 팀</th><th style="width:170px;">기록</th><th>상세</th></tr></thead>
+          <tbody>
+            ${items.map((h) => `
+              <tr class="row-tier-${esc(h.tier || "epic")}">
+                <td class="mono muted">${esc(h.date || "-")}</td>
+                <td>${tierBadge(h.tier || "epic")}</td>
+                <td>${nameLink(h.player_id, h.player_name, h.team_name || "")} <span class="muted" style="font-size:11px;">(${esc(h.team_name || "-")})</span></td>
+                <td><b>${esc(h.label)}</b></td>
+                <td class="muted" style="font-size:11.5px;">${h.game_id ? `<span class="player-link" onclick="openBoxScore(${h.game_id})">${esc(h.context)}</span>` : esc(h.context)}</td>
+              </tr>`).join("")}
+          </tbody>
+        </table>`
+      : `<div class="almanac-year-body muted" style="font-size:11.5px;">해당 시즌 주요 진기록이 없습니다.</div>`;
+    return `
+      <div class="almanac-year-section">
+        <div class="almanac-year-head"><span>${yr} 시즌 진기록 · 호타준족 클럽</span><span class="muted" style="font-weight:500;">${items.length}건</span></div>
+        ${rowsHtml}
+      </div>`;
+  }).join("");
+}
+
+async function loadCurrentTab() {
+  if (state.activeTab === "dashboard") await loadDashboard();
+  else if (state.activeTab === "milestones") await loadMilestones();
+  else if (state.activeTab === "players") await loadPlayers();
+  else if (state.activeTab === "almanac") await loadAlmanac();
+  else if (state.activeTab === "events") await loadEvents();
+  else if (state.activeTab === "settings") await loadSettings();
+}
+
+document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+
+// Scoped subtabs (works independently for Milestones and Settings)
+document.querySelectorAll(".subtab-group").forEach((grp) => {
+  grp.querySelectorAll(".subtab-btn").forEach((b) => {
+    b.addEventListener("click", () => {
+      const parentSection = grp.closest(".tab-panel");
+      grp.querySelectorAll(".subtab-btn").forEach((x) => x.classList.toggle("active", x === b));
+      parentSection.querySelectorAll(".subtab-panel").forEach((p) => p.classList.toggle("active", p.id === `subtab-${b.dataset.subtab}`));
+      if (grp.dataset.group === "milestones") {
+        document.getElementById("msFilterBars").style.display = b.dataset.subtab === "ms-all" ? "flex" : "none";
+      }
+    });
+  });
+});
+
+// Almanac category chips
+document.querySelectorAll("#almanacCategoryChips .chip").forEach((c) => {
+  c.addEventListener("click", () => selectAlmanacCategory(c.dataset.cat));
+});
+
+// Unified Milestone filter chips
+document.querySelectorAll("#msScopeChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.msScope = c.dataset.scope;
+    document.querySelectorAll("#msScopeChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadMilestones();
+  });
+});
+document.querySelectorAll("#msSubjectChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.msSubject = c.dataset.subject;
+    document.querySelectorAll("#msSubjectChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadMilestones();
+  });
+});
+document.querySelectorAll("#msTierChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.msTier = c.dataset.tier;
+    document.querySelectorAll("#msTierChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadMilestones();
+  });
+});
+
+// Settings filter chips
+document.querySelectorAll("#ruleScopeChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.ruleScope = c.dataset.rscope;
+    document.querySelectorAll("#ruleScopeChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadRulesTable();
+  });
+});
+document.querySelectorAll("#locSourceChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.locSource = c.dataset.lsource;
+    document.querySelectorAll("#locSourceChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadLocalizationTable();
+  });
+});
+document.querySelectorAll("#locTypeChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.locType = c.dataset.ltype;
+    document.querySelectorAll("#locTypeChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+    loadLocalizationTable();
+  });
+});
+
+document.getElementById("btnDownloadUnlocCsv").addEventListener("click", () => {
+  const activeOnly = document.getElementById("locActiveOnlyCheck").checked;
+  const url = "/api/localization/unlocalized.csv" + qParams({
+    active_only: activeOnly ? "true" : "false",
+    entity_type: state.locType,
+  });
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "unlocalized_names.csv";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  showToast("unlocalized_names.csv 다운로드를 시작했습니다. (data/ 폴더에도 자동 저장됨)", 3800);
+});
+
+function closeBulkLocModal() {
+  document.getElementById("bulkLocModal").classList.add("hidden");
+}
+document.getElementById("btnOpenBulkLocModal").addEventListener("click", () => {
+  document.getElementById("bulkLocJsonInput").value = "";
+  document.getElementById("bulkLocFile").value = "";
+  syncCustomSelect(document.getElementById("bulkLocType"));
+  document.getElementById("bulkLocModal").classList.remove("hidden");
+  document.getElementById("bulkLocJsonInput").focus();
+});
+document.getElementById("bulkLocFile").addEventListener("change", (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    document.getElementById("bulkLocJsonInput").value = String(reader.result || "");
+    showToast(`파일 불러옴: ${f.name}`);
+  };
+  reader.readAsText(f, "utf-8");
+});
+document.getElementById("btnCloseBulkLoc").addEventListener("click", closeBulkLocModal);
+document.getElementById("btnCancelBulkLoc").addEventListener("click", closeBulkLocModal);
+document.getElementById("bulkLocModal").addEventListener("click", (e) => {
+  if (e.target.id === "bulkLocModal") closeBulkLocModal();
+});
+document.getElementById("bulkLocForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const raw = document.getElementById("bulkLocJsonInput").value.trim();
+  if (!raw) return;
+  const etype = document.getElementById("bulkLocType").value;
+  const saveCurated = document.getElementById("bulkLocSaveCurated").checked;
+  const payload = { entity_type: etype, save_to_curated: saveCurated };
+  if (raw.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("JSON 객체 형태여야 합니다.");
+      }
+      payload.mappings = parsed;
+    } catch (err) {
+      showToast("JSON 파싱 오류: " + err.message, 4000);
+      return;
+    }
+  } else {
+    payload.csv_text = raw;
+  }
+  const res = await api("/api/localization/bulk", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  closeBulkLocModal();
+  showToast(`일괄 등록 완료 — ${res.applied}건 반영 (남은 미등록 ${res.remaining_active}건)`, 4200);
+  await loadTeamOptions();
+  await loadLocalizationTable();
+});
+
+document.getElementById("btnThemeToggle").addEventListener("click", () => {
+  const cur = document.documentElement.getAttribute("data-theme") || "light";
+  applyTheme(cur === "dark" ? "light" : "dark", true);
+});
+
+document.getElementById("useKoreanNamesCheck").addEventListener("change", async (e) => {
+  state.useKorean = e.target.checked;
+  await api("/api/settings", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ key: "use_korean_names", value: state.useKorean ? "1" : "0" }),
+  });
+  document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
+  await loadTeamOptions();
+  await loadCurrentTab();
+  showToast(state.useKorean ? "한글 표기 모드로 전환했습니다." : "영문 원명 모드로 전환했습니다.");
+});
+
+document.getElementById("btnRebuildLoc").addEventListener("click", async () => {
+  const btn = document.getElementById("btnRebuildLoc");
+  btn.disabled = true;
+  try {
+    const r = await api("/api/localization/rebuild", { method: "POST" });
+    showToast(`한글 표기 갱신 — 신규 팀 ${r.added_teams} · 선수 ${r.added_players} · 업데이트 ${r.updated}`);
+    await loadTeamOptions();
+    await loadLocalizationTable();
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+document.getElementById("saveSelect").addEventListener("change", async (e) => {
+  if (!e.target.value) return;
+  await api("/api/saves/select", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ path: e.target.value }),
+  });
+  state.leagueInitialized = false;
+  state.focusTeamId = "";
+  await refreshStatus();
+  await loadCurrentTab();
+  showToast("세이브를 전환했습니다.");
+});
+
+document.getElementById("leagueFilter").addEventListener("change", async (e) => {
+  state.leagueId = e.target.value;
+  await refreshStatus();
+  await loadCurrentTab();
+});
+
+document.getElementById("myTeamSelect").addEventListener("change", async (e) => {
+  await setFocusTeam(e.target.value || null);
+});
+
+document.getElementById("scopeMyTeamBtn").addEventListener("click", async () => {
+  if (!state.focusTeamId) return;
+  state.scopeMode = "team";
+  updateScopeUI();
+  await refreshStatus();
+  await loadCurrentTab();
+});
+
+document.getElementById("scopeLeagueBtn").addEventListener("click", async () => {
+  state.scopeMode = "league";
+  updateScopeUI();
+  await refreshStatus();
+  await loadCurrentTab();
+});
+
+document.getElementById("btnSync").addEventListener("click", async () => {
+  const btn = document.getElementById("btnSync");
+  const lbl = document.getElementById("btnSyncLabel");
+  btn.disabled = true;
+  lbl.textContent = "동기화 중...";
+  try {
+    const r = await api("/api/sync", { method: "POST" });
+    const unlocMsg = r.new_unlocalized > 0 ? `, 미등록 신규 이름 +${r.new_unlocalized}명` : "";
+    showToast(`동기화 완료 — 새 경기 ${r.new_games}건, 진기록 +${r.new_feats}건, 소식 +${r.new_events}건${unlocMsg}`, 4200);
+    await refreshStatus();
+    await loadCurrentTab();
+  } catch (err) {
+    showToast("동기화 오류: " + err.message);
+  } finally {
+    btn.disabled = false;
+    lbl.textContent = "동기화";
+  }
+});
+
+document.getElementById("btnVerifyExport").addEventListener("click", async () => {
+  const btn = document.getElementById("btnVerifyExport");
+  const bannerBtn = document.getElementById("btnBannerVerifyExport");
+  btn.disabled = true;
+  btn.textContent = "확인 · 갱신 중...";
+  if (bannerBtn) {
+    bannerBtn.disabled = true;
+    bannerBtn.textContent = "확인 · 갱신 중...";
+  }
+  try {
+    const r = await api("/api/verify-exports", { method: "POST" });
+    if (r.status === "no_export_files") {
+      showToast(r.message, 5000);
+    } else {
+      const maxMap = r.max_seasons_by_league || {};
+      const curLid = state.leagueId ? String(state.leagueId) : "";
+      const maxYr = curLid && maxMap[curLid] ? maxMap[curLid] : Math.max(0, ...Object.values(maxMap).map(Number));
+      const yrNote = maxYr ? ` (Export 최신: ${maxYr}시즌)` : "";
+      await refreshStatus();
+      await loadCurrentTab();
+      const stillUnv = (state.status?.counts?.unverified_completed_seasons || []).find(
+        (u) => !curLid || String(u.league_id) === curLid
+      );
+      if (stillUnv) {
+        showToast(
+          `스탯 파일 확인 완료${yrNote} — 아직 ${stillUnv.season}시즌 기록이 파일에 없습니다. OOTP에서 다시 Export 해주세요.`,
+          6000
+        );
+      } else {
+        showToast(
+          `스탯 파일 갱신 완료${yrNote} — 타자 ${r.baseline_batters}명 · 투수 ${r.baseline_pitchers}명 반영`,
+          4500
+        );
+      }
+    }
+  } catch (err) {
+    showToast("검증 오류: " + err.message, 5000);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "스탯 파일 갱신";
+    const b2 = document.getElementById("btnBannerVerifyExport");
+    if (b2) {
+      b2.disabled = false;
+      b2.textContent = "새 스탯 파일 확인 · 갱신";
+    }
+  }
+});
+
+document.getElementById("ruleSearch")?.addEventListener("input", () => renderGroupedRules());
+
+document.getElementById("ruleGenForm")?.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const cdMargin = document.getElementById("genCdMargin").value.trim();
+  const payload = {
+    scope: document.getElementById("genScope").value,
+    stat_type: document.getElementById("genStatType").value,
+    stat_key: document.getElementById("genStatKey").value,
+    start_val: Number(document.getElementById("genStart").value),
+    step_val: Number(document.getElementById("genStep").value),
+    max_val: Number(document.getElementById("genMax").value),
+    countdown_margin: cdMargin !== "" ? Number(cdMargin) : null,
+    label_prefix: document.getElementById("genPrefix").value,
+    label_suffix: document.getElementById("genSuffix").value,
+  };
+  try {
+    const res = await api("/api/milestones/rules/generate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    showToast(`${res.created}개 단계 규칙을 생성하고 기록을 재계산했습니다.`);
+    state.expandedRuleGroups.add(`${payload.scope}|${payload.stat_type}|${payload.stat_key}`);
+    await refreshStatus();
+    await loadRulesTable();
+  } catch (err) {
+    showToast("규칙 생성 오류: " + err.message);
+  }
+});
+
+document.getElementById("btnBrowseSavesDir")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/settings/browse-folder", { method: "POST" });
+    if (res.path) {
+      document.getElementById("savesDirInput").value = res.path;
+      showToast("폴더를 선택했습니다. [경로 적용]을 눌러 저장하세요.");
+    }
+  } catch (err) {
+    showToast("폴더 선택 오류: " + err.message);
+  }
+});
+
+document.getElementById("btnApplySavesDir")?.addEventListener("click", async () => {
+  const p = document.getElementById("savesDirInput").value.trim();
+  if (!p) return;
+  try {
+    const res = await api("/api/settings/saves-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: p, reset_default: false }),
+    });
+    showToast(`세이브 폴더 적용 완료 — .lg 세이브 ${(res.discovered || []).length}개 감지`);
+    await loadSavesDirSettings();
+    await initSaves();
+  } catch (err) {
+    showToast("경로 적용 오류: " + err.message);
+  }
+});
+
+document.getElementById("btnResetSavesDir")?.addEventListener("click", async () => {
+  try {
+    const res = await api("/api/settings/saves-dir", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ reset_default: true }),
+    });
+    showToast(`기본 세이브 폴더로 복원 — .lg 세이브 ${(res.discovered || []).length}개 감지`);
+    await loadSavesDirSettings();
+    await initSaves();
+  } catch (err) {
+    showToast("복원 오류: " + err.message);
+  }
+});
+
+document.getElementById("ruleForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const cdVal = document.getElementById("ruleCountdownStart").value.trim();
+  const grpVal = document.getElementById("ruleGroupKey").value.trim();
+  const payload = {
+    stat_type: document.getElementById("ruleStatType").value,
+    scope: document.getElementById("ruleScope").value,
+    stat_key: document.getElementById("ruleStatKey").value,
+    threshold: Number(document.getElementById("ruleThreshold").value),
+    label: document.getElementById("ruleLabel").value.trim(),
+    tier: document.getElementById("ruleTier").value,
+    countdown_start: cdVal !== "" ? Number(cdVal) : null,
+    group_key: grpVal !== "" ? grpVal : null,
+  };
+  await api("/api/milestones/rules", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  document.getElementById("ruleThreshold").value = "";
+  document.getElementById("ruleCountdownStart").value = "";
+  document.getElementById("ruleLabel").value = "";
+  document.getElementById("ruleGroupKey").value = "";
+  showToast("새 규칙을 추가하고 기록을 재계산했습니다.");
+  await refreshStatus();
+  loadRulesTable();
+});
+
+document.getElementById("manualTeamForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = document.getElementById("manualTeamName").value.trim();
+  const leagueId = Number(state.leagueId || 203);
+  if (!name) return;
+  const res = await api("/api/teams/manual", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, league_id: leagueId, set_as_focus: true }),
+  });
+  document.getElementById("manualTeamName").value = "";
+  state.focusTeamId = String(res.team_id);
+  state.scopeMode = "team";
+  showToast(`신생팀 사전 등록 완료: ${res.name} (경기/뉴스 감지 시 실제 팀과 자동 병합)`);
+  await refreshStatus();
+  await loadTeamsAndLeagues();
+});
+
+/* ---------- Inline Cell Editing (Double-Click / F2 / Enter) & Manual Add/Edit Modal ---------- */
+function startInlineEdit(td) {
+  if (!td || td.querySelector(".cell-editor")) return;
+  const tr = td.closest("tr");
+  const rid = tr ? tr.dataset.rid : null;
+  const field = td.dataset.field;
+  if (!rid || !field) return;
+
+  const origVal = td.dataset.val ?? td.textContent.trim();
+  const origHtml = td.innerHTML;
+  let editor;
+  if (field === "tier") {
+    editor = document.createElement("select");
+    editor.className = "cell-editor";
+    for (const t of ["common", "rare", "epic", "legendary"]) {
+      const opt = document.createElement("option");
+      opt.value = t;
+      opt.textContent = t.toUpperCase();
+      if (t === origVal) opt.selected = true;
+      editor.appendChild(opt);
+    }
+  } else {
+    editor = document.createElement("input");
+    editor.type = "text";
+    editor.className = "cell-editor";
+    editor.value = origVal;
+  }
+
+  let done = false;
+  async function commit() {
+    if (done) return;
+    done = true;
+    const newVal = editor.value.trim();
+    if (newVal === origVal) {
+      td.innerHTML = origHtml;
+      return;
+    }
+    try {
+      await api("/api/milestones/override", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ record_id: rid, [field]: newVal }),
+      });
+      showToast("수정 사항을 저장했습니다.");
+      await loadMilestones();
+    } catch (err) {
+      td.innerHTML = origHtml;
+      showToast("저장 오류: " + err.message);
+    }
+  }
+
+  function cancel() {
+    if (done) return;
+    done = true;
+    td.innerHTML = origHtml;
+  }
+
+  editor.addEventListener("keydown", (e) => {
+    e.stopPropagation();
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commit();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      cancel();
+    }
+  });
+  if (field === "tier") {
+    editor.addEventListener("change", commit);
+  }
+  editor.addEventListener("blur", commit);
+
+  td.innerHTML = "";
+  td.appendChild(editor);
+  editor.focus();
+  if (editor.select) editor.select();
+}
+
+const msBodyEl = document.getElementById("msUnifiedBody");
+msBodyEl.addEventListener("click", (e) => {
+  const td = e.target.closest("td.editable");
+  if (!td || e.target.closest(".player-link") || e.target.closest(".cell-editor")) return;
+  msBodyEl.querySelectorAll("td.focused-cell").forEach((c) => c.classList.remove("focused-cell"));
+  td.classList.add("focused-cell");
+  state.focusedCell = td;
+});
+
+msBodyEl.addEventListener("dblclick", (e) => {
+  const td = e.target.closest("td.editable");
+  if (!td) return;
+  e.preventDefault();
+  startInlineEdit(td);
+});
+
+document.addEventListener("keydown", (e) => {
+  if (state.activeTab !== "milestones") return;
+  if (document.activeElement && ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
+  if (!document.getElementById("msModal").classList.contains("hidden")) return;
+  if ((e.key === "F2" || e.key === "Enter") && state.focusedCell && document.body.contains(state.focusedCell)) {
+    e.preventDefault();
+    startInlineEdit(state.focusedCell);
+  }
+});
+
+function closeMsModal() {
+  document.getElementById("msModal").classList.add("hidden");
+}
+
+function openMsAddModal() {
+  document.getElementById("msModalTitle").textContent = "마일스톤 수동 추가";
+  document.getElementById("msModalRecordId").value = "";
+  document.getElementById("msModalDate").value = (state.status?.counts?.latest_game_date) || new Date().toISOString().slice(0, 10);
+  document.getElementById("msModalTier").value = "rare";
+  document.getElementById("msModalScope").value = "career";
+  document.getElementById("msModalSubject").value = "batting";
+  document.getElementById("msModalPlayer").value = "";
+  document.getElementById("msModalTeam").value = "";
+  document.getElementById("msModalLabel").value = "";
+  document.getElementById("msModalOpp").value = "";
+  document.getElementById("msModalContext").value = "";
+  ["msModalScopeWrap", "msModalSubjectWrap", "msModalPlayerWrap", "msModalTeamWrap", "msModalOppWrap"].forEach((id) => {
+    document.getElementById(id).style.display = "flex";
+  });
+  document.getElementById("btnDeleteMsRecord").style.display = "none";
+  ["msModalTier", "msModalScope", "msModalSubject"].forEach((id) => syncCustomSelect(document.getElementById(id)));
+  document.getElementById("msModal").classList.remove("hidden");
+  document.getElementById("msModalPlayer").focus();
+}
+
+function openMsEditModal(recordId) {
+  const it = state.unifiedCache.find((x) => x.record_id === recordId);
+  if (!it) return;
+  document.getElementById("msModalTitle").textContent = `마일스톤 편집 (${it.player_name})`;
+  document.getElementById("msModalRecordId").value = recordId;
+  document.getElementById("msModalDate").value = it.date || "";
+  document.getElementById("msModalTier").value = it.tier || "common";
+  document.getElementById("msModalLabel").value = it.label || "";
+  document.getElementById("msModalContext").value = it.context || "";
+  ["msModalScopeWrap", "msModalSubjectWrap", "msModalPlayerWrap", "msModalTeamWrap", "msModalOppWrap"].forEach((id) => {
+    document.getElementById(id).style.display = "none";
+  });
+  document.getElementById("btnDeleteMsRecord").style.display = "inline-flex";
+  document.getElementById("btnDeleteMsRecord").textContent = recordId.startsWith("man_") ? "삭제" : "목록에서 숨김";
+  syncCustomSelect(document.getElementById("msModalTier"));
+  document.getElementById("msModal").classList.remove("hidden");
+  document.getElementById("msModalLabel").focus();
+}
+
+document.getElementById("btnAddManualMs").addEventListener("click", openMsAddModal);
+document.getElementById("btnCloseMsModal").addEventListener("click", closeMsModal);
+document.getElementById("btnCancelMsModal").addEventListener("click", closeMsModal);
+
+document.getElementById("msModalForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const rid = document.getElementById("msModalRecordId").value.trim();
+  if (rid) {
+    await api("/api/milestones/override", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        record_id: rid,
+        date: document.getElementById("msModalDate").value.trim(),
+        tier: document.getElementById("msModalTier").value,
+        label: document.getElementById("msModalLabel").value.trim(),
+        context: document.getElementById("msModalContext").value.trim(),
+      }),
+    });
+    showToast("항목을 수정했습니다.");
+  } else {
+    const pname = document.getElementById("msModalPlayer").value.trim();
+    if (!pname) { showToast("선수/팀명을 입력하세요."); return; }
+    await api("/api/milestones/manual", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        league_id: state.leagueId ? Number(state.leagueId) : null,
+        team_id: state.scopeMode === "team" && state.focusTeamId ? Number(state.focusTeamId) : null,
+        record_date: document.getElementById("msModalDate").value.trim(),
+        scope: document.getElementById("msModalScope").value,
+        subject: document.getElementById("msModalSubject").value,
+        tier: document.getElementById("msModalTier").value,
+        player_name: pname,
+        team_name: document.getElementById("msModalTeam").value.trim(),
+        label: document.getElementById("msModalLabel").value.trim(),
+        opponent_name: document.getElementById("msModalOpp").value.trim(),
+        context: document.getElementById("msModalContext").value.trim(),
+      }),
+    });
+    showToast("수동 마일스톤을 추가했습니다.");
+  }
+  closeMsModal();
+  await refreshStatus();
+  await loadMilestones();
+});
+
+document.getElementById("btnDeleteMsRecord").addEventListener("click", async () => {
+  const rid = document.getElementById("msModalRecordId").value.trim();
+  if (!rid) return;
+  await api(`/api/milestones/record/${encodeURIComponent(rid)}`, { method: "DELETE" });
+  closeMsModal();
+  showToast(rid.startsWith("man_") ? "수동 기록을 삭제했습니다." : "항목을 목록에서 숨겼습니다.");
+  await loadMilestones();
+});
+
+/* ---------- Box Score Summary Popup ---------- */
+async function openBoxScore(gameId) {
+  if (!gameId) return;
+  const modal = document.getElementById("boxScoreModal");
+  const titleEl = document.getElementById("boxModalTitle");
+  const bodyEl = document.getElementById("boxModalBody");
+  titleEl.textContent = "경기 박스스코어 불러오는 중...";
+  bodyEl.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
+  modal.classList.remove("hidden");
+
+  try {
+    const d = await api(`/api/games/${gameId}`);
+    const g = d.game;
+    const psTag = g.is_postseason ? `<span class="tag tag-gold" style="margin-left:6px;">포스트시즌</span>` : "";
+    titleEl.innerHTML = `${esc(g.game_date)} · ${esc(g.away_team)} ${g.away_score} - ${g.home_score} ${esc(g.home_team)}${psTag}`;
+
+    const z = (v) => (v ? `<b>${v}</b>` : `<span class="muted">0</span>`);
+    const batTable = (teamName, rows) => `
+      <div class="box-team-block">
+        <h4>${esc(teamName)} 타선</h4>
+        <div class="table-scroll bordered"><table class="data-table box-table">
+          <thead><tr><th>선수</th><th>POS</th><th class="num">AB</th><th class="num">R</th><th class="num">H</th><th class="num">HR</th><th class="num">RBI</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th></tr></thead>
+          <tbody>${rows.map((r) => `
+            <tr>
+              <td><span class="player-link" onclick="closeBoxModal();openPlayer(${r.player_id})">${esc(r.player_name)}</span></td>
+              <td class="muted">${esc(r.position || "")}</td>
+              <td class="num">${r.ab}</td><td class="num">${z(r.r)}</td><td class="num">${z(r.h)}</td>
+              <td class="num">${z(r.hr)}</td><td class="num">${z(r.rbi)}</td><td class="num">${z(r.bb)}</td>
+              <td class="num">${r.k}</td><td class="num">${z(r.sb)}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table></div>
+      </div>`;
+
+    const pitTable = (teamName, rows) => `
+      <div class="box-team-block">
+        <h4>${esc(teamName)} 투수진</h4>
+        <div class="table-scroll bordered"><table class="data-table box-table">
+          <thead><tr><th>선수</th><th>결과</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">BB</th><th class="num">K</th><th class="num">HR</th><th class="num">투구</th></tr></thead>
+          <tbody>${rows.map((r) => `
+            <tr>
+              <td><span class="player-link" onclick="closeBoxModal();openPlayer(${r.player_id})">${esc(r.player_name)}</span></td>
+              <td class="mono muted">${esc(r.decision || "-")}</td>
+              <td class="num">${formatIP(r.outs)}</td><td class="num">${r.h}</td><td class="num">${r.r}</td>
+              <td class="num">${r.er}</td><td class="num">${r.bb}</td><td class="num">${z(r.k)}</td>
+              <td class="num">${z(r.hr)}</td><td class="num muted">${r.pitches || "-"}</td>
+            </tr>`).join("")}
+          </tbody>
+        </table></div>
+      </div>`;
+
+    bodyEl.innerHTML = `
+      <div class="box-scoreboard">
+        <table class="data-table" style="width:auto;min-width:340px;">
+          <thead><tr><th>팀</th><th class="num">R</th><th class="num">H</th><th class="num">E</th></tr></thead>
+          <tbody>
+            <tr><td><b>${esc(g.away_team)}</b></td><td class="num"><b>${g.away_score}</b></td><td class="num">${g.away_hits}</td><td class="num">${g.away_errors}</td></tr>
+            <tr><td><b>${esc(g.home_team)}</b></td><td class="num"><b>${g.home_score}</b></td><td class="num">${g.home_hits}</td><td class="num">${g.home_errors}</td></tr>
+          </tbody>
+        </table>
+        <div class="box-meta">
+          <div><b>구장</b>: ${esc(g.ballpark || "-")} (${g.innings}이닝)</div>
+          ${g.potg_name ? `<div><b>수훈 선수</b>: ${esc(g.potg_name)}</div>` : ""}
+        </div>
+      </div>
+      <div class="box-grid">
+        ${batTable(g.away_team, d.away_batting)}
+        ${batTable(g.home_team, d.home_batting)}
+      </div>
+      <div class="box-grid">
+        ${pitTable(g.away_team, d.away_pitching)}
+        ${pitTable(g.home_team, d.home_pitching)}
+      </div>
+    `;
+  } catch (e) {
+    bodyEl.innerHTML = `<div class="empty-state">박스스코어를 불러오지 못했습니다: ${esc(e.message)}</div>`;
+  }
+}
+
+function closeBoxModal() {
+  document.getElementById("boxScoreModal").classList.add("hidden");
+}
+document.getElementById("btnCloseBoxModal").addEventListener("click", closeBoxModal);
+document.getElementById("boxScoreModal").addEventListener("click", (e) => {
+  if (e.target.id === "boxScoreModal") closeBoxModal();
+});
+
+function openExportGuide() {
+  document.getElementById("exportGuideModal").classList.remove("hidden");
+}
+function closeExportGuide() {
+  document.getElementById("exportGuideModal").classList.add("hidden");
+}
+function dismissExportBanner(lid, season) {
+  localStorage.setItem(`dismiss_export_${lid}_${season}`, "1");
+  document.getElementById("seasonEndBanner").classList.add("hidden");
+}
+function runExportVerify() {
+  closeExportGuide();
+  const btn = document.getElementById("btnVerifyExport");
+  if (btn) btn.click();
+}
+document.getElementById("btnCloseExportGuide").addEventListener("click", closeExportGuide);
+document.getElementById("btnRunExportFromGuide").addEventListener("click", runExportVerify);
+document.getElementById("exportGuideModal").addEventListener("click", (e) => {
+  if (e.target.id === "exportGuideModal") closeExportGuide();
+});
+
+document.getElementById("msSeasonFilter").addEventListener("change", (e) => {
+  state.msSeason = e.target.value;
+  loadMilestones();
+});
+
+let searchTimer;
+function debounce(fn) {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(fn, 240);
+}
+document.getElementById("msSearch").addEventListener("input", () => debounce(loadMilestones));
+document.getElementById("playerSearch").addEventListener("input", () => debounce(loadPlayers));
+document.getElementById("retiredOnlyCheck").addEventListener("change", loadPlayers);
+document.getElementById("eventSearch").addEventListener("input", () => debounce(loadEvents));
+document.getElementById("locSearch").addEventListener("input", () => debounce(loadLocalizationTable));
+document.getElementById("locActiveOnlyCheck").addEventListener("change", loadLocalizationTable);
+
+let _autoPollTimer = null;
+function startAutoRefreshLoop() {
+  if (_autoPollTimer) clearInterval(_autoPollTimer);
+  _autoPollTimer = setInterval(async () => {
+    try {
+      // Do not interrupt active modals or text editing
+      const modalOpen = document.querySelector(".modal-backdrop:not(.hidden)");
+      const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+      if (modalOpen || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+      const st = await api("/api/status" + activeScopeParams());
+      if (!st || !st.active_save) return;
+      const c = st.counts || {};
+      const lastSyncedIso = c.last_synced_at || st.active_save.last_synced_at || "";
+      const sig = `${lastSyncedIso}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
+      if (state.lastSyncSignature && sig !== state.lastSyncSignature) {
+        await refreshStatus();
+        await loadCurrentTab();
+        const actDate = c.global_latest_activity_date || c.latest_activity_date || "";
+        showToast(`자동 동기화 반영됨${actDate ? ` (인게임 최신: ${actDate})` : ""}`, 2600);
+      }
+    } catch (e) {
+      // silent retry next tick
+    }
+  }, 10000);
+}
+
+async function boot() {
+  document.querySelectorAll("select.ctrl-select").forEach(enhanceSelect);
+  await initSettingsAndTheme();
+  await initSaves();
+  await refreshStatus();
+  await loadDashboard();
+  startAutoRefreshLoop();
+}
+
+boot().catch((e) => showToast("초기화 오류: " + e.message));
