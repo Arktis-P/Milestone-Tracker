@@ -21,6 +21,7 @@ from .localization import (
     auto_localize_name_ex,
     build_unlocalized_csv,
     export_unlocalized_queue,
+    load_curated_raw_dict,
     load_localization_maps,
     merge_into_curated_json,
     reload_curated_cache,
@@ -202,7 +203,7 @@ class LocalizationUpdateReq(BaseModel):
     entity_type: str  # player | team
     english_name: str
     korean_name: str
-    save_to_curated: bool = False
+    save_to_curated: bool = True
 
 
 class LocalizationBulkReq(BaseModel):
@@ -345,21 +346,120 @@ def api_browse_folder():
         raise HTTPException(status_code=500, detail=f"폴더 선택 창을 열 수 없습니다: {e}")
 
 
+GUIDE_SCREENSHOT_KEYS = (
+    "guide_1_game_menu",
+    "guide_2_game_settings",
+    "guide_3_league_menu",
+    "guide_4_export_stats",
+)
+GUIDE_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".webp")
+
+
+@app.get("/api/guide/status")
+def api_guide_status():
+    """Returns available guide screenshots under web/assets/guide/ and active-save diagnostics."""
+    guide_dir = WEB_DIR / "assets" / "guide"
+    screenshots: Dict[str, Optional[str]] = {}
+    for key in GUIDE_SCREENSHOT_KEYS:
+        found_url: Optional[str] = None
+        if guide_dir.exists():
+            for ext in GUIDE_IMAGE_EXTS:
+                candidate = guide_dir / f"{key}{ext}"
+                if candidate.exists() and candidate.is_file():
+                    mtime = int(candidate.stat().st_mtime)
+                    found_url = f"/static/assets/guide/{candidate.name}?v={mtime}"
+                    break
+        screenshots[key] = found_url
+
+    active = get_active_save()
+    diag: Dict[str, Any] = {
+        "has_active_save": False,
+        "save_name": None,
+        "save_path": None,
+        "box_scores_ok": False,
+        "box_scores_count": 0,
+        "game_logs_ok": False,
+        "game_logs_count": 0,
+        "messages_ok": False,
+        "messages_count": 0,
+        "exports_ok": False,
+        "has_batting_export": False,
+        "has_pitching_export": False,
+        "has_roster_export": False,
+    }
+    if active and active.get("path"):
+        sp = Path(active["path"])
+        try:
+            sp_exists = sp.exists()
+        except OSError:
+            sp_exists = False
+        diag["has_active_save"] = sp_exists
+        diag["save_name"] = active.get("name")
+        diag["save_path"] = str(sp)
+        if sp_exists:
+            box_dir = sp / "news" / "html" / "box_scores"
+            log_dir = sp / "news" / "txt" / "leagues"
+            msg_dir = sp / "messages"
+            exp_dir = sp / "import_export"
+            try:
+                if box_dir.exists():
+                    cnt = sum(1 for p in box_dir.iterdir() if p.is_file() and p.suffix.lower() == ".html")
+                    diag["box_scores_count"] = cnt
+                    diag["box_scores_ok"] = cnt > 0
+            except OSError:
+                pass
+            try:
+                if log_dir.exists():
+                    cnt = sum(1 for p in log_dir.iterdir() if p.is_file() and p.name.lower().startswith("log_") and p.suffix.lower() == ".txt")
+                    diag["game_logs_count"] = cnt
+                    diag["game_logs_ok"] = cnt > 0
+            except OSError:
+                pass
+            try:
+                if msg_dir.exists():
+                    cnt = sum(1 for p in msg_dir.iterdir() if p.is_file() and p.suffix.lower() == ".txt")
+                    diag["messages_count"] = cnt
+                    diag["messages_ok"] = cnt > 0
+            except OSError:
+                pass
+            try:
+                if exp_dir.exists():
+                    has_bat = (exp_dir / "player_batting_stats.txt").exists()
+                    has_pit = (exp_dir / "player_pitching_stats.txt").exists()
+                    has_ros = any(exp_dir.glob("*_rosters.txt"))
+                    diag["has_batting_export"] = has_bat
+                    diag["has_pitching_export"] = has_pit
+                    diag["has_roster_export"] = has_ros
+                    diag["exports_ok"] = has_bat and has_pit
+            except OSError:
+                pass
+
+    return {
+        "guide_dir": str(guide_dir),
+        "screenshots": screenshots,
+        "diagnostics": diag,
+    }
+
+
 @app.get("/api/localization")
 def api_list_localization(
     entity_type: Optional[str] = None,
     origin: Optional[str] = None,
-    source: Optional[str] = None,  # auto | curated | manual
+    source: Optional[str] = None,  # "" (all) | auto | curated | manual | mapped
     active_only: bool = False,
     manual_only: bool = False,
     q: Optional[str] = None,
-    limit: int = Query(250, le=1000),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(100, ge=20, le=500),
+    limit: Optional[int] = Query(None, le=1000),
 ):
+    if limit is not None and page == 1:
+        page_size = min(max(limit, 20), 500)
     active = get_active_save()
     sid = active["id"] if active else None
     with get_conn() as conn:
         _, _, loc_t = _loc_helpers(conn)
-        # Build active-save context maps
+        # Build active-save context maps (both exact and lowercase for matching)
         p_ctx: Dict[str, Dict[str, Any]] = {}
         t_ctx: Dict[str, Dict[str, Any]] = {}
         if sid is not None:
@@ -372,8 +472,9 @@ def api_list_localization(
                 (sid,),
             ):
                 en = r["name"].strip()
-                if en not in p_ctx:
-                    p_ctx[en] = {
+                low = en.lower()
+                if low not in p_ctx:
+                    p_ctx[low] = {
                         "player_id": r["player_id"],
                         "league_abbr": r["league_abbr"] or "",
                         "team_name": loc_t(r["team_name"]) if r["team_name"] else "",
@@ -387,83 +488,139 @@ def api_list_localization(
                 (sid,),
             ):
                 en = r["name"].strip()
-                if en not in t_ctx:
-                    t_ctx[en] = {
+                low = en.lower()
+                if low not in t_ctx:
+                    t_ctx[low] = {
                         "team_id": r["team_id"],
                         "league_abbr": r["league_abbr"] or "",
                     }
 
-        sql = "SELECT * FROM localization_names WHERE entity_type IN ('player', 'team')"
-        params: List[Any] = []
-        if entity_type:
-            sql += " AND entity_type = ?"
-            params.append(entity_type)
-        if origin:
-            sql += " AND origin = ?"
-            params.append(origin)
-        if manual_only:
-            sql += " AND is_manual = 1"
-        elif source == "manual":
-            sql += " AND is_manual = 1"
-        elif source == "auto":
-            sql += " AND is_manual = 0 AND source = 'auto'"
-        elif source == "curated":
-            sql += " AND is_manual = 0 AND source = 'curated'"
-        if q:
-            sql += " AND (english_name LIKE ? OR korean_name LIKE ?)"
-            like = f"%{q}%"
-            params.extend([like, like])
-
-        if source == "auto":
-            sql += " ORDER BY COALESCE(first_seen_at, updated_at) DESC, entity_type DESC, english_name ASC"
-        else:
-            sql += " ORDER BY CASE WHEN is_manual = 1 THEN 0 WHEN source = 'auto' THEN 1 ELSE 2 END, entity_type DESC, english_name ASC"
-
-        rows = []
-        for r in conn.execute(sql, params):
+        # 1. Load all DB rows (player & team)
+        merged: Dict[tuple, Dict[str, Any]] = {}
+        for r in conn.execute(
+            "SELECT * FROM localization_names WHERE entity_type IN ('player', 'team')"
+        ):
             d = dict(r)
             et = d["entity_type"]
-            en = d["english_name"]
-            if et == "player":
-                ctx = p_ctx.get(en)
-                d["in_active_save"] = ctx is not None
-                if ctx:
-                    d.update(ctx)
-            elif et == "team":
-                ctx = t_ctx.get(en)
-                d["in_active_save"] = ctx is not None
-                if ctx:
-                    d.update(ctx)
-            else:
-                d["in_active_save"] = False
-            if active_only and not d["in_active_save"]:
+            en = (d["english_name"] or "").strip()
+            if not en:
                 continue
-            rows.append(d)
-            if len(rows) >= limit:
-                break
+            d["english_name"] = en
+            d["korean_name"] = (d.get("korean_name") or "").strip()
+            d["in_curated_only"] = False
+            merged[(et, en.lower())] = d
 
-        counts = {
-            r["entity_type"]: r["cnt"]
-            for r in conn.execute("SELECT entity_type, COUNT(*) AS cnt FROM localization_names GROUP BY entity_type")
-        }
-        src_counts = {"auto": 0, "curated": 0, "manual": 0}
+        # 2. Merge ALL entries from curated_localization.json + built-in curated dicts
+        curated_raw = load_curated_raw_dict()
+        for et in ("team", "player"):
+            for en, ko in curated_raw.get(et, {}).items():
+                key = (et, en.lower())
+                if key in merged:
+                    continue
+                if et == "team":
+                    orig = "team"
+                elif " " not in ko and 2 <= len(ko) <= 4:
+                    orig = "kr"
+                else:
+                    orig = "western"
+                merged[key] = {
+                    "entity_type": et,
+                    "english_name": en,
+                    "korean_name": ko,
+                    "origin": orig,
+                    "is_manual": 0,
+                    "source": "curated",
+                    "first_seen_at": "",
+                    "updated_at": "",
+                    "in_curated_only": True,
+                }
+
+        # 3. Enrich with active-save context & compute global summary counts
+        counts = {"player": 0, "team": 0}
+        src_counts = {"auto": 0, "curated": 0, "manual": 0, "mapped": 0, "all": 0}
         active_unloc = 0
-        for r in conn.execute(
-            "SELECT entity_type, english_name, is_manual, source FROM localization_names WHERE entity_type IN ('player', 'team')"
-        ):
-            if r["is_manual"]:
+        q_low = (q or "").strip().lower()
+        filtered: List[Dict[str, Any]] = []
+
+        for d in merged.values():
+            et = d["entity_type"]
+            en = d["english_name"]
+            low = en.lower()
+            ctx = p_ctx.get(low) if et == "player" else t_ctx.get(low)
+            d["in_active_save"] = ctx is not None
+            if ctx:
+                d.update(ctx)
+
+            counts[et] = counts.get(et, 0) + 1
+            src_counts["all"] += 1
+            if d["is_manual"]:
                 src_counts["manual"] += 1
-            elif r["source"] == "curated":
+                src_counts["mapped"] += 1
+            elif d["source"] == "curated":
                 src_counts["curated"] += 1
+                src_counts["mapped"] += 1
             else:
                 src_counts["auto"] += 1
-                if (r["entity_type"] == "player" and r["english_name"] in p_ctx) or (
-                    r["entity_type"] == "team" and r["english_name"] in t_ctx
-                ):
+                if d["in_active_save"]:
                     active_unloc += 1
 
+            # Apply filters
+            if entity_type and et != entity_type:
+                continue
+            if origin and d.get("origin") != origin:
+                continue
+            if manual_only or source == "manual":
+                if not d["is_manual"]:
+                    continue
+            elif source == "auto":
+                if d["is_manual"] or d["source"] != "auto":
+                    continue
+            elif source == "curated":
+                if d["is_manual"] or d["source"] != "curated":
+                    continue
+            elif source == "mapped":
+                if not d["is_manual"] and d["source"] != "curated":
+                    continue
+            if active_only and not d["in_active_save"]:
+                continue
+            if q_low:
+                ko_low = (d.get("korean_name") or "").lower()
+                if q_low not in low and q_low not in ko_low:
+                    continue
+            filtered.append(d)
+
+        # 4. Sort cleanly
+        if source == "auto":
+            filtered.sort(
+                key=lambda x: (
+                    0 if x["in_active_save"] else 1,
+                    "" if not (x.get("first_seen_at") or x.get("updated_at")) else "0",
+                    0 if x["entity_type"] == "team" else 1,
+                    x["english_name"].lower(),
+                )
+            )
+        else:
+            filtered.sort(
+                key=lambda x: (
+                    0 if x["in_active_save"] else 1,
+                    0 if x["is_manual"] else (1 if x["source"] == "auto" else 2),
+                    0 if x["entity_type"] == "team" else 1,
+                    x["english_name"].lower(),
+                )
+            )
+
+        total_matched = len(filtered)
+        total_pages = max(1, (total_matched + page_size - 1) // page_size)
+        safe_page = min(page, total_pages)
+        start = (safe_page - 1) * page_size
+        page_items = filtered[start : start + page_size]
+
     return {
-        "items": rows,
+        "items": page_items,
+        "total_matched": total_matched,
+        "page": safe_page,
+        "page_size": page_size,
+        "total_pages": total_pages,
         "counts": counts,
         "source_counts": src_counts,
         "active_unlocalized_count": active_unloc,

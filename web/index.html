@@ -55,6 +55,14 @@
           <span id="btnSyncLabel">동기화</span>
         </button>
         <button id="btnVerifyExport" class="btn btn-secondary" title="OOTP import_export 폴더의 최신 스탯 파일(.txt)을 불러와 통산 기준선과 시즌 기록을 검증·갱신합니다">스탯 파일 갱신</button>
+        <button id="btnOpenSetupGuide" class="btn btn-secondary" title="OOTP 게임 설정 안내">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/>
+            <line x1="12" y1="16" x2="12" y2="12"/>
+            <line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <span>안내</span>
+        </button>
         <div class="v-sep"></div>
         <button id="btnThemeToggle" class="btn btn-secondary btn-theme-fixed" title="라이트 / 다크 모드 전환">
           <svg id="themeIconSun" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none;">
@@ -446,6 +454,7 @@
                 <button class="subtab-btn active" data-subtab="set-rules">마일스톤 기준 · 표시</button>
                 <button class="subtab-btn" data-subtab="set-loc">한글 표기 (로컬라이제이션) <span id="locUnlocSubBadge" class="subtab-badge hidden">0</span></button>
                 <button class="subtab-btn" data-subtab="set-teams">세이브 · 리그 · 팀 관리</button>
+                <button class="subtab-btn" data-subtab="set-guide">안내 (게임 설정 가이드)</button>
               </div>
             </div>
             <div class="toolbar-right">
@@ -592,10 +601,11 @@
                 </label>
                 <div class="v-sep"></div>
                 <div class="chip-bar" id="locSourceChips">
-                  <button class="chip active" data-lsource="auto">미등록 신규 <span id="locChipAutoCnt" class="chip-cnt"></span></button>
-                  <button class="chip" data-lsource="">전체</button>
+                  <button class="chip active" data-lsource="">전체 <span id="locChipAllCnt" class="chip-cnt"></span></button>
+                  <button class="chip" data-lsource="mapped">매핑 완료 <span id="locChipMappedCnt" class="chip-cnt"></span></button>
+                  <button class="chip" data-lsource="auto">미등록 신규 <span id="locChipAutoCnt" class="chip-cnt"></span></button>
                   <button class="chip" data-lsource="curated">사전 등록</button>
-                  <button class="chip" data-lsource="manual">수동 확정</button>
+                  <button class="chip" data-lsource="manual">수동 확정 <span id="locChipManualCnt" class="chip-cnt"></span></button>
                 </div>
                 <div class="v-sep"></div>
                 <div class="chip-bar" id="locTypeChips">
@@ -604,9 +614,12 @@
                   <button class="chip" data-ltype="player">선수</button>
                 </div>
                 <label class="checkbox-label" title="현재 활성 세이브에 등장한 선수/팀만 표시">
-                  <input type="checkbox" id="locActiveOnlyCheck" checked /> 현재 세이브만
+                  <input type="checkbox" id="locActiveOnlyCheck" /> 현재 세이브만
                 </label>
-                <input id="locSearch" class="ctrl-input" placeholder="영문명 또는 한글명 검색" />
+                <label class="checkbox-label" title="표기를 수정·저장할 때 data/curated_localization.json 공식 사전 파일에도 함께 반영">
+                  <input type="checkbox" id="locSaveToCuratedCheck" checked /> 공식 사전 영구 반영
+                </label>
+                <input id="locSearch" class="ctrl-input" style="min-width:210px;" placeholder="영문명 또는 한글명 검색 (전체 사전)" />
               </div>
               <div class="toolbar-right" style="gap:6px;">
                 <button id="btnDownloadUnlocCsv" class="btn btn-secondary" title="미등록 신규 이름 목록을 CSV 파일로 다운로드">미등록 CSV 내보내기</button>
@@ -617,10 +630,10 @@
             </div>
 
             <div class="notice-inline" id="locNoticeBar">
-              사전에 없는 신규 이름은 기계 음차 없이 <b>영문 원명 그대로</b> 표시되며, 자동으로 <b>미등록 신규</b> 목록(<code>data/unlocalized_names.csv</code> · <code>.json</code>)에 수집됩니다. 표기를 입력 후 <b>Enter</b>로 확정하거나 CSV/JSON으로 일괄 반영할 수 있습니다.
+              공식 사전(<code>data/curated_localization.json</code>)과 현재 세이브의 <b>모든 영문-한글 표기</b>를 한눈에 조회·검색하고 바로 수정할 수 있습니다. 한글 표기를 수정 후 <b>Enter</b> 또는 <b>저장</b>을 누르면 즉시 반영됩니다.
             </div>
 
-            <div class="table-scroll bordered" style="max-height: calc(100vh - 255px);">
+            <div class="table-scroll bordered" style="max-height: calc(100vh - 295px);">
               <table class="data-table">
                 <thead>
                   <tr>
@@ -635,6 +648,14 @@
                 </thead>
                 <tbody id="locTableBody"></tbody>
               </table>
+            </div>
+            <div class="loc-pager-bar" id="locPagerBar">
+              <span id="locPagerInfo">0건</span>
+              <div class="loc-pager-controls">
+                <button type="button" id="btnLocPrev" class="btn btn-xs btn-secondary">이전</button>
+                <span id="locPageIndicator" class="mono" style="padding:0 6px;">1 / 1</span>
+                <button type="button" id="btnLocNext" class="btn btn-xs btn-secondary">다음</button>
+              </div>
             </div>
           </div>
 
@@ -705,6 +726,10 @@
                 </div>
               </div>
             </div>
+          </div>
+          <!-- Settings Subtab 4: Setup Guide -->
+          <div id="subtab-set-guide" class="subtab-panel">
+            <div id="settingsGuideBody" class="guide-container"></div>
           </div>
         </section>
       </main>
@@ -794,29 +819,6 @@
     </div>
   </div>
 
-  <!-- Export Guide Modal -->
-  <div id="exportGuideModal" class="modal-backdrop hidden">
-    <div class="modal-box" style="width:560px;">
-      <div class="modal-head">
-        <h3>비시즌 스탯 Export & 검증 방법</h3>
-        <button id="btnCloseExportGuide" class="btn btn-xs btn-secondary">닫기</button>
-      </div>
-      <div style="padding:14px 16px;font-size:12.5px;line-height:1.65;color:var(--text-secondary);">
-        <p style="margin:0 0 10px 0;">정규시즌 종료 후 OOTP에서 스탯을 한 번 내보내면, 지난 시즌 박스스코어 누적 기록과 공식 스탯을 대조 검증하고 신인 선수들의 풀네임을 최신화할 수 있습니다.</p>
-        <ol style="margin:0 0 12px 18px;padding:0;">
-          <li><b>OOTP 27</b> 상단 메뉴 → <b>Game → Game Settings → Database</b> 탭으로 이동</li>
-          <li><b>Database Tools</b>에서 <b>Export Stats (player_batting_stats.txt / player_pitching_stats.txt)</b> 및 필요 시 <b>Export Rosters</b> 실행</li>
-          <li>내보내기가 끝나면 이 앱 우측 상단의 <b>[Export 기준선]</b> 버튼을 클릭</li>
-          <li>자동으로 지난 시즌 누적 기록 일치 여부와 차이 내역이 검증됩니다.</li>
-        </ol>
-        <div class="notice-inline">이미 추적된 일별 박스스코어 기록은 덮어쓰지 않으므로 안심하고 실행하셔도 됩니다.</div>
-      </div>
-      <div class="modal-foot">
-        <button type="button" id="btnRunExportFromGuide" class="btn btn-primary" style="margin-left:auto;">지금 Export 검증 실행</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Bulk Localization CSV / JSON Import Modal -->
   <div id="bulkLocModal" class="modal-backdrop hidden">
     <div class="modal-box" style="width:650px;">
@@ -850,6 +852,43 @@
           <button type="submit" class="btn btn-primary">일괄 적용</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- OOTP Setup Guide Modal -->
+  <div id="setupGuideModal" class="modal-backdrop hidden">
+    <div class="modal-box modal-box-guide">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <h3>OOTP 27 게임 설정 · 사용 안내</h3>
+          <span class="tag tag-accent">트래커 연동 가이드</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button id="btnRefreshSetupGuide" class="btn btn-xs btn-secondary" title="현재 세이브 연결 상태와 스크린샷 다시 확인">상태 새로고침</button>
+          <button id="btnCloseSetupGuide" class="btn btn-xs btn-secondary">닫기</button>
+        </div>
+      </div>
+      <div id="setupGuideModalBody" class="guide-modal-body"></div>
+      <div class="modal-foot">
+        <span class="muted" style="font-size:11px;">언제든 상단 <b>[i] 안내</b> 버튼 또는 <b>설정 → 안내</b> 탭에서 다시 확인할 수 있습니다.</span>
+        <div style="margin-left:auto;display:flex;gap:6px;">
+          <button type="button" id="btnRunExportFromGuide" class="btn btn-secondary">스탯 파일 갱신 실행</button>
+          <button type="button" id="btnCloseSetupGuideFoot" class="btn btn-primary">확인</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Screenshot Lightbox Modal -->
+  <div id="guideLightboxModal" class="modal-backdrop hidden" style="z-index:1100;">
+    <div class="modal-box modal-box-lightbox">
+      <div class="modal-head">
+        <h3 id="guideLightboxCaption">스크린샷</h3>
+        <button id="btnCloseGuideLightbox" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <div class="lightbox-body">
+        <img id="guideLightboxImg" src="" alt="가이드 스크린샷" />
+      </div>
     </div>
   </div>
 

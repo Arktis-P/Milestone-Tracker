@@ -637,24 +637,35 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                     type_updates,
                 )
 
-    # Resolve any abbreviated box-score names (e.g. 'A. Kelly', 'D. Kim') via import_export/*_rosters.txt PID lookup
+    # Resolve any abbreviated ('A. Kelly') or surname-only ('Tatis Jr.', 'De La Cruz', 'Scott II', 'bin Umayr')
+    # box-score names via import_export/*_rosters.txt PID lookup
     with get_conn() as conn:
-        abbr_rows = conn.execute(
-            "SELECT player_id, name FROM players WHERE save_id = ? AND name GLOB '[A-Z]. *'",
-            (save_id,),
-        ).fetchall()
-        if abbr_rows:
-            roster_names = parse_roster_names(save_path / "import_export")
-            for ar in abbr_rows:
+        roster_names = parse_roster_names(save_path / "import_export")
+        if roster_names:
+            cand_rows = conn.execute(
+                "SELECT player_id, name FROM players WHERE save_id = ? AND name IS NOT NULL AND name != ''",
+                (save_id,),
+            ).fetchall()
+            _re_abbr = re.compile(r"^[A-Z]\.\s+")
+            _re_partial_suffix = re.compile(r"^[A-Za-z'’-]+\s+(?:Jr\.|Sr\.|II|III|IV)$")
+            _re_partial_prefix = re.compile(r"^(?:De|La|Del|Dos|Van|Von|bin)\s+", re.IGNORECASE)
+            for ar in cand_rows:
+                cur_nm = (ar["name"] or "").strip()
+                if not (
+                    _re_abbr.match(cur_nm)
+                    or _re_partial_suffix.match(cur_nm)
+                    or (_re_partial_prefix.match(cur_nm) and len(cur_nm.split()) <= 3)
+                ):
+                    continue
                 full = roster_names.get(ar["player_id"])
-                if full and not re.match(r"^[A-Z]\.\s+\S+", full):
+                if full and full != cur_nm and not _re_abbr.match(full):
                     conn.execute(
                         "UPDATE players SET name = ?, short_name = COALESCE(short_name, ?) WHERE save_id = ? AND player_id = ?",
-                        (full, ar["name"], save_id, ar["player_id"]),
+                        (full, cur_nm, save_id, ar["player_id"]),
                     )
                     conn.execute(
                         "UPDATE special_feats SET player_name = ? WHERE save_id = ? AND player_id = ? AND player_name = ?",
-                        (full, save_id, ar["player_id"], ar["name"]),
+                        (full, save_id, ar["player_id"], cur_nm),
                     )
 
     # Recompute milestones (career, season, and rule-based game feats) + sync localization

@@ -10,7 +10,9 @@ const state = {
   msTier: "",     // "" | legendary | epic | rare | common
   ruleScope: "",  // "" | career | season | game
   locType: "",    // "" | team | player
-  locSource: "auto", // "" | auto | curated | manual
+  locSource: "",  // "" | mapped | auto | curated | manual
+  locPage: 1,
+  locTotalPages: 1,
   eventType: "",
   useKorean: true,
   status: null,
@@ -937,9 +939,9 @@ function setEventType(et) {
   loadEvents();
 }
 
-/* ---------- 5. Settings (Rules, Localization, Saves/Teams/Leagues) ---------- */
+/* ---------- 5. Settings (Rules, Localization, Saves/Teams/Leagues, Guide) ---------- */
 async function loadSettings() {
-  await Promise.all([loadRulesTable(), loadLocalizationTable(), loadTeamsAndLeagues(), loadSavesDirSettings()]);
+  await Promise.all([loadRulesTable(), loadLocalizationTable(), loadTeamsAndLeagues(), loadSavesDirSettings(), loadSetupGuide("settingsGuideBody")]);
 }
 
 async function loadSavesDirSettings() {
@@ -1144,19 +1146,30 @@ async function loadLocalizationTable() {
     source: state.locSource,
     active_only: activeOnly ? "true" : "",
     q,
-    limit: 300,
+    page: state.locPage,
+    page_size: 100,
   }));
 
   const items = data.items || [];
   const cnts = data.counts || {};
   const srcCnts = data.source_counts || {};
   const activeUnloc = data.active_unlocalized_count ?? 0;
-  document.getElementById("locRowCount").textContent = `${items.length} shown (미등록 ${activeUnloc} · 전체 팀 ${cnts.team || 0} · 선수 ${cnts.player || 0})`;
+  const totalMatched = data.total_matched ?? items.length;
+  state.locPage = data.page || 1;
+  state.locTotalPages = data.total_pages || 1;
 
+  document.getElementById("locRowCount").textContent = `검색 ${totalMatched.toLocaleString()}건 · 전체 팀 ${(cnts.team || 0).toLocaleString()} · 선수 ${(cnts.player || 0).toLocaleString()}`;
+
+  const chipAll = document.getElementById("locChipAllCnt");
+  if (chipAll) chipAll.textContent = srcCnts.all ? `(${srcCnts.all.toLocaleString()})` : "";
+  const chipMapped = document.getElementById("locChipMappedCnt");
+  if (chipMapped) chipMapped.textContent = srcCnts.mapped ? `(${srcCnts.mapped.toLocaleString()})` : "";
+  const chipManual = document.getElementById("locChipManualCnt");
+  if (chipManual) chipManual.textContent = srcCnts.manual > 0 ? `(${srcCnts.manual.toLocaleString()})` : "";
   const chipCnt = document.getElementById("locChipAutoCnt");
   if (chipCnt) {
     const showCnt = activeOnly ? activeUnloc : (srcCnts.auto || 0);
-    chipCnt.textContent = showCnt > 0 ? `(${showCnt})` : "";
+    chipCnt.textContent = showCnt > 0 ? `(${showCnt.toLocaleString()})` : "";
   }
   const subBadge = document.getElementById("locUnlocSubBadge");
   if (subBadge) {
@@ -1169,7 +1182,22 @@ async function loadLocalizationTable() {
     navUnloc.style.display = activeUnloc > 0 ? "inline-flex" : "none";
   }
 
-  const originLabel = { kr: "한국어", jp: "일본어", western: "영문", team: "팀명", manual: "수동", unregistered: "미등록" };
+  const pagerInfo = document.getElementById("locPagerInfo");
+  const pageInd = document.getElementById("locPageIndicator");
+  const btnPrev = document.getElementById("btnLocPrev");
+  const btnNext = document.getElementById("btnLocNext");
+  if (pagerInfo) {
+    const startIdx = totalMatched === 0 ? 0 : (state.locPage - 1) * (data.page_size || 100) + 1;
+    const endIdx = Math.min(totalMatched, startIdx + items.length - 1);
+    pagerInfo.textContent = totalMatched > 0
+      ? `총 ${totalMatched.toLocaleString()}건 중 ${startIdx.toLocaleString()}–${endIdx.toLocaleString()} 표시`
+      : "표시할 항목이 없습니다.";
+  }
+  if (pageInd) pageInd.textContent = `${state.locPage} / ${state.locTotalPages}`;
+  if (btnPrev) btnPrev.disabled = state.locPage <= 1;
+  if (btnNext) btnNext.disabled = state.locPage >= state.locTotalPages;
+
+  const originLabel = { kr: "한국어", jp: "일본어", western: "영문", team: "팀명", manual: "수동", game_kr: "게임 한글", unregistered: "미등록" };
   document.getElementById("locTableBody").innerHTML = items.length
     ? items.map((it, idx) => {
       const ctxParts = [];
@@ -1178,7 +1206,7 @@ async function loadLocalizationTable() {
       if (it.position) ctxParts.push(it.position);
       const ctxText = ctxParts.length
         ? `${ctxParts.join(" · ")}${it.player_id ? ` (#${it.player_id})` : ""}`
-        : (it.in_active_save ? "현재 세이브" : "타 세이브/과거");
+        : (it.in_active_save ? "현재 세이브" : (it.in_curated_only ? "공식 사전 (미출전)" : "타 세이브/과거"));
       const statusBadge = it.is_manual
         ? '<span class="tag tag-accent">수동 확정</span>'
         : (it.source === "curated"
@@ -1210,12 +1238,19 @@ async function saveLocRow(idx, entityType, englishName) {
   const inp = document.getElementById(`locInput_${idx}`);
   const koreanName = inp ? inp.value.trim() : "";
   if (!koreanName) return;
+  const saveCuratedEl = document.getElementById("locSaveToCuratedCheck");
+  const saveToCurated = saveCuratedEl ? saveCuratedEl.checked : true;
   await api("/api/localization", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ entity_type: entityType, english_name: englishName, korean_name: koreanName }),
+    body: JSON.stringify({
+      entity_type: entityType,
+      english_name: englishName,
+      korean_name: koreanName,
+      save_to_curated: saveToCurated,
+    }),
   });
-  showToast(`표기 확정: ${englishName} → ${koreanName}`);
+  showToast(`표기 확정: ${englishName} → ${koreanName}${saveToCurated ? " (공식 사전 반영)" : ""}`);
   await loadTeamOptions();
   loadLocalizationTable();
 }
@@ -1710,6 +1745,7 @@ document.querySelectorAll("#ruleScopeChips .chip").forEach((c) => {
 document.querySelectorAll("#locSourceChips .chip").forEach((c) => {
   c.addEventListener("click", () => {
     state.locSource = c.dataset.lsource;
+    state.locPage = 1;
     document.querySelectorAll("#locSourceChips .chip").forEach((x) => x.classList.toggle("active", x === c));
     loadLocalizationTable();
   });
@@ -1717,9 +1753,22 @@ document.querySelectorAll("#locSourceChips .chip").forEach((c) => {
 document.querySelectorAll("#locTypeChips .chip").forEach((c) => {
   c.addEventListener("click", () => {
     state.locType = c.dataset.ltype;
+    state.locPage = 1;
     document.querySelectorAll("#locTypeChips .chip").forEach((x) => x.classList.toggle("active", x === c));
     loadLocalizationTable();
   });
+});
+document.getElementById("btnLocPrev").addEventListener("click", () => {
+  if (state.locPage > 1) {
+    state.locPage -= 1;
+    loadLocalizationTable();
+  }
+});
+document.getElementById("btnLocNext").addEventListener("click", () => {
+  if (state.locPage < state.locTotalPages) {
+    state.locPage += 1;
+    loadLocalizationTable();
+  }
 });
 
 document.getElementById("btnDownloadUnlocCsv").addEventListener("click", () => {
@@ -2344,24 +2393,174 @@ document.getElementById("boxScoreModal").addEventListener("click", (e) => {
 });
 
 function openExportGuide() {
-  document.getElementById("exportGuideModal").classList.remove("hidden");
-}
-function closeExportGuide() {
-  document.getElementById("exportGuideModal").classList.add("hidden");
+  openSetupGuide("export");
 }
 function dismissExportBanner(lid, season) {
   localStorage.setItem(`dismiss_export_${lid}_${season}`, "1");
   document.getElementById("seasonEndBanner").classList.add("hidden");
 }
 function runExportVerify() {
-  closeExportGuide();
+  closeSetupGuide();
   const btn = document.getElementById("btnVerifyExport");
   if (btn) btn.click();
 }
-document.getElementById("btnCloseExportGuide").addEventListener("click", closeExportGuide);
 document.getElementById("btnRunExportFromGuide").addEventListener("click", runExportVerify);
-document.getElementById("exportGuideModal").addEventListener("click", (e) => {
-  if (e.target.id === "exportGuideModal") closeExportGuide();
+
+/* ---------- OOTP Setup Guide (2-Column Text + Annotated Screenshots) ---------- */
+function _renderGuideShot(url, caption, fallbackFile) {
+  const safeCap = esc(caption).replace(/'/g, "\\'");
+  if (url) {
+    return `
+      <div class="guide-shot-box">
+        <img src="${esc(url)}" alt="${esc(caption)}" class="guide-shot-img"
+          onclick="openGuideLightbox('${esc(url)}', '${safeCap}')" />
+        <div class="guide-shot-caption">${esc(caption)} · 클릭 확대</div>
+      </div>
+    `;
+  }
+  return `
+    <div class="guide-shot-box empty">
+      <div class="guide-shot-caption">${esc(caption)}</div>
+      <code>web/assets/guide/${esc(fallbackFile)}</code>
+    </div>
+  `;
+}
+
+function _renderGuideStepRow(num, titleHtml, descHtml) {
+  return `
+    <div class="guide-step-row">
+      <span class="guide-num-badge">${num}</span>
+      <div class="guide-step-row-text">
+        <div class="guide-step-row-title">${titleHtml}</div>
+        <div class="guide-step-row-desc">${descHtml}</div>
+      </div>
+    </div>
+  `;
+}
+
+function buildSetupGuideHtml(data) {
+  const shots = (data && data.screenshots) || {};
+  const diag = (data && data.diagnostics) || {};
+
+  let diagHtml = "";
+  if (diag.has_active_save) {
+    const pill = (label, ok, detail) =>
+      `<span class="tag ${ok ? "tag-green" : "tag-gold"}" title="${esc(detail)}">${esc(label)} ${ok ? "✓" : "!"}</span>`;
+    diagHtml = `
+      <div class="guide-diag-strip">
+        <div><b>현재 세이브</b> <span class="mono muted">${esc(diag.save_name || "")}</span></div>
+        <div class="guide-diag-pills">
+          ${pill("Box Scores", !!diag.box_scores_ok, `${diag.box_scores_count || 0}개`)}
+          ${pill("Game Logs", !!diag.game_logs_ok, `${diag.game_logs_count || 0}개`)}
+          ${pill("Messages", !!diag.messages_ok, `${diag.messages_count || 0}개`)}
+          ${pill("스탯 Export", !!diag.exports_ok, diag.exports_ok ? "감지됨" : "미감지")}
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    ${diagHtml}
+    <div class="guide-card">
+      <div class="guide-card-head">
+        <span>1. 트래커 사용을 위한 게임 세팅 (GAME → Game Settings)</span>
+        <span class="tag tag-accent">필수 설정</span>
+      </div>
+      <div class="guide-card-body">
+        <div class="guide-two-col">
+          <div class="guide-steps-col">
+            ${_renderGuideStepRow(1, "GAME → Game Settings 이동", "상단 <b>GAME</b> 메뉴 맨 아래의 <code>Game Settings</code>를 열어 <b>AUTO-SAVE &amp; LOG SETTINGS</b>로 이동합니다.")}
+            ${_renderGuideStepRow(2, "Save Box Scores → <code>All Major Leagues</code>", "<b>필수.</b> 경기 결과·통산/시즌 마일스톤 및 진기록 집계의 핵심입니다.")}
+            ${_renderGuideStepRow(3, "Save Game Logs → <code>All Major Leagues</code>", "<b>권장.</b> 마일스톤 달성 순간의 이닝·상대 투수·타구 상황을 추출합니다.")}
+            ${_renderGuideStepRow(4, "Keep news / injury / transaction logs", "<code>From last 2 years</code> 이상 유지. 수상·트레이드·FA·부상·은퇴 연대기에 사용됩니다.")}
+          </div>
+          <div class="guide-shots-col">
+            ${_renderGuideShot(shots.guide_1_game_menu, "① GAME → Game Settings", "guide_1_game_menu.png")}
+            ${_renderGuideShot(shots.guide_2_game_settings, "②~④ AUTO-SAVE & LOG SETTINGS", "guide_2_game_settings.png")}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="guide-card" data-guide-section="export">
+      <div class="guide-card-head">
+        <span>2. 스탯 파일 내보내기 (과거 통산 기준선 · 비시즌 검증)</span>
+        <span class="tag tag-neutral">최초 1회 · 비시즌</span>
+      </div>
+      <div class="guide-card-body">
+        <div class="guide-two-col">
+          <div class="guide-steps-col">
+            ${_renderGuideStepRow(1, "리그 메뉴(MLB) → League Settings 이동", "상단 리그 드롭다운 맨 아래 <code>League Settings</code>의 <b>IMPORT / EXPORT FUNCTIONS</b>로 이동합니다.")}
+            ${_renderGuideStepRow(2, "EXPORT MLB ROSTERS <span class='muted'>(권장)</span>", "신인·이적 선수의 약칭(예: A. Judge)을 정확한 풀네임으로 매칭합니다.")}
+            ${_renderGuideStepRow(3, "EXPORT PLAYER STATS → [스탯 파일 갱신]", "과거 통산 스탯과 시즌 검증용 파일을 내보낸 뒤, 트래커 상단의 <b>[스탯 파일 갱신]</b> 버튼을 누르면 즉시 반영됩니다.")}
+          </div>
+          <div class="guide-shots-col">
+            ${_renderGuideShot(shots.guide_3_league_menu, "① 리그 메뉴 → League Settings", "guide_3_league_menu.png")}
+            ${_renderGuideShot(shots.guide_4_export_stats, "②~③ IMPORT / EXPORT FUNCTIONS", "guide_4_export_stats.png")}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function loadSetupGuide(targetId) {
+  const el = document.getElementById(targetId);
+  if (!el) return;
+  try {
+    const data = await api("/api/guide/status");
+    el.innerHTML = buildSetupGuideHtml(data);
+  } catch (e) {
+    el.innerHTML = `<div class="empty-state">안내 정보를 불러오지 못했습니다: ${esc(e.message)}</div>`;
+  }
+}
+
+async function openSetupGuide(focusSection = null) {
+  const modal = document.getElementById("setupGuideModal");
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  await loadSetupGuide("setupGuideModalBody");
+  if (focusSection) {
+    const target = modal.querySelector(`[data-guide-section="${focusSection}"]`);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+}
+
+function closeSetupGuide() {
+  const modal = document.getElementById("setupGuideModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function openGuideLightbox(src, caption) {
+  const modal = document.getElementById("guideLightboxModal");
+  const img = document.getElementById("guideLightboxImg");
+  const cap = document.getElementById("guideLightboxCaption");
+  if (!modal || !img) return;
+  img.src = src;
+  if (cap) cap.textContent = caption || "스크린샷";
+  modal.classList.remove("hidden");
+}
+
+function closeGuideLightbox() {
+  const modal = document.getElementById("guideLightboxModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+document.getElementById("btnOpenSetupGuide").addEventListener("click", openSetupGuide);
+document.getElementById("btnCloseSetupGuide").addEventListener("click", closeSetupGuide);
+document.getElementById("btnCloseSetupGuideFoot").addEventListener("click", closeSetupGuide);
+document.getElementById("btnRefreshSetupGuide").addEventListener("click", () => {
+  loadSetupGuide("setupGuideModalBody");
+  loadSetupGuide("settingsGuideBody");
+});
+document.getElementById("setupGuideModal").addEventListener("click", (e) => {
+  if (e.target.id === "setupGuideModal") closeSetupGuide();
+});
+document.getElementById("btnCloseGuideLightbox").addEventListener("click", closeGuideLightbox);
+document.getElementById("guideLightboxModal").addEventListener("click", (e) => {
+  if (e.target.id === "guideLightboxModal") closeGuideLightbox();
 });
 
 document.getElementById("msSeasonFilter").addEventListener("change", (e) => {
@@ -2378,8 +2577,8 @@ document.getElementById("msSearch").addEventListener("input", () => debounce(loa
 document.getElementById("playerSearch").addEventListener("input", () => debounce(loadPlayers));
 document.getElementById("retiredOnlyCheck").addEventListener("change", loadPlayers);
 document.getElementById("eventSearch").addEventListener("input", () => debounce(loadEvents));
-document.getElementById("locSearch").addEventListener("input", () => debounce(loadLocalizationTable));
-document.getElementById("locActiveOnlyCheck").addEventListener("change", loadLocalizationTable);
+document.getElementById("locSearch").addEventListener("input", () => debounce(() => { state.locPage = 1; loadLocalizationTable(); }));
+document.getElementById("locActiveOnlyCheck").addEventListener("change", () => { state.locPage = 1; loadLocalizationTable(); });
 
 let _autoPollTimer = null;
 function startAutoRefreshLoop() {

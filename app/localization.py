@@ -12,11 +12,18 @@ CURATED_JSON_PATH = APP_DATA_DIR / "curated_localization.json"
 UNLOCALIZED_JSON_PATH = APP_DATA_DIR / "unlocalized_names.json"
 UNLOCALIZED_CSV_PATH = APP_DATA_DIR / "unlocalized_names.csv"
 _CURATED_CACHE: Optional[Dict[str, Dict[str, str]]] = None
+_CURATED_RAW_CACHE: Optional[Dict[str, Dict[str, str]]] = None
+_RE_HANGUL = re.compile(r"[가-힣]")
+
+
+def contains_hangul(text: str) -> bool:
+    return bool(text and _RE_HANGUL.search(text))
 
 
 def reload_curated_cache() -> Dict[str, Dict[str, str]]:
-    global _CURATED_CACHE
+    global _CURATED_CACHE, _CURATED_RAW_CACHE
     _CURATED_CACHE = None
+    _CURATED_RAW_CACHE = None
     return _load_curated_json()
 
 
@@ -35,6 +42,54 @@ def _load_curated_json() -> Dict[str, Dict[str, str]]:
         except Exception:
             pass
     _CURATED_CACHE = result
+    return result
+
+
+def load_curated_raw_dict() -> Dict[str, Dict[str, str]]:
+    """
+    Returns original-case English -> Korean mapping dicts across curated_localization.json
+    and built-in curated dictionaries, keyed by entity_type ('league', 'team', 'ballpark', 'player').
+    """
+    global _CURATED_RAW_CACHE
+    if _CURATED_RAW_CACHE is not None:
+        return _CURATED_RAW_CACHE
+
+    result: Dict[str, Dict[str, str]] = {"league": {}, "team": {}, "ballpark": {}, "player": {}}
+    seen_lower: Dict[str, Dict[str, str]] = {"league": {}, "team": {}, "ballpark": {}, "player": {}}
+
+    def _put(etype: str, en: str, ko: str, overwrite: bool = False) -> None:
+        en_s = (en or "").strip()
+        ko_s = (ko or "").strip()
+        if not en_s or not ko_s:
+            return
+        low = en_s.lower()
+        existing_key = seen_lower[etype].get(low)
+        if existing_key is not None:
+            if overwrite:
+                result[etype][existing_key] = ko_s
+            return
+        seen_lower[etype][low] = en_s
+        result[etype][en_s] = ko_s
+
+    # 1. Load curated_localization.json first (preserves proper English casing)
+    if CURATED_JSON_PATH.exists():
+        try:
+            raw = json.loads(CURATED_JSON_PATH.read_text(encoding="utf-8"))
+            for key, etype in (("leagues", "league"), ("teams", "team"), ("ballparks", "ballpark"), ("players", "player")):
+                for en, ko in (raw.get(key) or {}).items():
+                    _put(etype, en, ko, overwrite=True)
+        except Exception:
+            pass
+
+    # 2. Fill in any built-in curated entries not already in JSON
+    for en, ko in CURATED_TEAMS.items():
+        _put("team", en, ko, overwrite=False)
+    for src_dict in (CURATED_KR_PLAYERS, CURATED_JP_PLAYERS, CURATED_WESTERN_PLAYERS):
+        for en, ko in src_dict.items():
+            title_en = " ".join(w.capitalize() if not w.endswith(".") else w.capitalize() for w in en.split())
+            _put("player", title_en, ko, overwrite=False)
+
+    _CURATED_RAW_CACHE = result
     return result
 
 # ---------- Curated Team Names (MLB + KBO + Expansion) ----------
@@ -529,6 +584,11 @@ def auto_localize_name_ex(entity_type: str, english_name: str) -> Tuple[str, str
     if not name:
         return "", "unregistered", "auto"
 
+    # If the game itself already supplies a Korean name (Korean-language OOTP save),
+    # treat the game's Korean spelling as default and never queue it as unlocalized.
+    if contains_hangul(name):
+        return name, "game_kr", "curated"
+
     low = name.lower()
     curated = _load_curated_json()
     ko_cur = _lookup_curated_key(curated.get(entity_type, {}), low)
@@ -728,13 +788,17 @@ def merge_into_curated_json(entity_type: str, mappings: Dict[str, str]) -> int:
         except Exception:
             pass
     sec = raw.setdefault(sec_key, {})
+    lower_to_key = {k.strip().lower(): k for k in sec.keys()}
     added = 0
     for en, ko in mappings.items():
         en_s = (en or "").strip()
         ko_s = (ko or "").strip()
         if en_s and ko_s:
-            if sec.get(en_s) != ko_s:
-                sec[en_s] = ko_s
+            existing_k = lower_to_key.get(en_s.lower())
+            target_k = existing_k if existing_k is not None else en_s
+            if sec.get(target_k) != ko_s:
+                sec[target_k] = ko_s
+                lower_to_key[en_s.lower()] = target_k
                 added += 1
     raw["updated_at"] = datetime.now().isoformat(timespec="seconds")
     APP_DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -798,18 +862,46 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
         if src == "auto":
             added_unlocalized += 1
 
-    for r in conn.execute("SELECT DISTINCT name FROM leagues WHERE name IS NOT NULL AND name != ''"):
-        _upsert("league", r["name"].strip())
+    active_leagues = {
+        r["name"].strip()
+        for r in conn.execute("SELECT DISTINCT name FROM leagues WHERE name IS NOT NULL AND name != ''")
+    }
+    active_teams = {
+        r["name"].strip()
+        for r in conn.execute("SELECT DISTINCT name FROM teams WHERE name IS NOT NULL AND name != ''")
+    }
+    active_players = {
+        r["name"].strip()
+        for r in conn.execute("SELECT DISTINCT name FROM players WHERE name IS NOT NULL AND name != ''")
+    }
 
-    for r in conn.execute("SELECT DISTINCT name FROM teams WHERE name IS NOT NULL AND name != ''"):
-        _upsert("team", r["name"].strip())
+    for nm in active_leagues:
+        _upsert("league", nm)
 
-    for r in conn.execute("SELECT DISTINCT name FROM players WHERE name IS NOT NULL AND name != ''"):
-        _upsert("player", r["name"].strip())
+    for nm in active_teams:
+        _upsert("team", nm)
 
-    # Also ensure any remaining existing non-manual rows (e.g. from older exports/saves) have accurate `source` & no mechanical fallback
+    for nm in active_players:
+        _upsert("player", nm)
+
+    # Prune stale unlocalized ('auto', non-manual) orphan rows that no longer exist in any save
+    # (e.g., old abbreviated 'A. Smith' or partial 'Acuna Jr.' names already resolved to full names)
+    active_by_type = {
+        "league": active_leagues,
+        "team": active_teams,
+        "player": active_players,
+    }
+    pruned_stale = 0
     for (et, en), (is_man, old_src, old_ko) in list(existing.items()):
         if is_man:
+            continue
+        if old_src == "auto" and et in active_by_type and en not in active_by_type[et]:
+            conn.execute(
+                "DELETE FROM localization_names WHERE entity_type = ? AND english_name = ? AND is_manual = 0 AND source = 'auto'",
+                (et, en),
+            )
+            existing.pop((et, en), None)
+            pruned_stale += 1
             continue
         ko, origin, src = auto_localize_name_ex(et, en)
         if src != old_src or ko != old_ko:
@@ -829,6 +921,7 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
         "added_players": added_players,
         "added_unlocalized": added_unlocalized,
         "promoted_curated": promoted_curated,
+        "pruned_stale": pruned_stale,
         "total_unlocalized": queue_info.get("total_unlocalized", 0),
         "active_save_unlocalized": queue_info.get("active_save_unlocalized", 0),
     }
