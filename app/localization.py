@@ -807,33 +807,73 @@ def merge_into_curated_json(entity_type: str, mappings: Dict[str, str]) -> int:
     return added
 
 
+def _has_hangul(s: str) -> bool:
+    return bool(s and re.search(r"[가-힣]", s))
+
+
+def _load_game_korean_player_names(conn) -> Dict[str, str]:
+    """
+    Build {english_name: game_korean_name} from players where the game itself
+    recorded a Korean name in `short_name` (from Korean box scores).
+    If multiple rows share the same English name, prefer the most recently synced
+    / non-Latin-mixed Korean spelling.
+    """
+    game_ko: Dict[str, str] = {}
+    for r in conn.execute(
+        """SELECT name, short_name FROM players
+           WHERE name IS NOT NULL AND name != ''
+             AND short_name IS NOT NULL AND short_name != ''"""
+    ):
+        en = (r["name"] or "").strip()
+        sn = (r["short_name"] or "").strip()
+        if not en or not sn or _has_hangul(en) or not _has_hangul(sn):
+            continue
+        prev = game_ko.get(en)
+        if not prev:
+            game_ko[en] = sn
+        elif re.search(r"[A-Za-z]", prev) and not re.search(r"[A-Za-z]", sn):
+            # Prefer pure Hangul over partially-translated Latin+Hangul
+            game_ko[en] = sn
+    return game_ko
+
+
 def sync_localization_from_db(conn) -> Dict[str, int]:
     """
     Collects all distinct team & player names across all saves into the global
     `localization_names` table, skipping rows already manually edited (`is_manual = 1`).
-    Tracks whether each entry came from the curated dictionary ('curated') or
-    automatic fallback ('auto'), and updates `data/unlocalized_names.json`.
+    Priority for Korean display names:
+      1. manual (`is_manual = 1`) — user edits in Settings
+      2. game (`source = 'game'`) — in-game Korean name observed in Korean box scores (`players.short_name`)
+      3. curated (`source = 'curated'`) — bundled curated dictionary
+      4. auto (`source = 'auto'`) — automatic fallback / unlocalized queue
+    Updates `data/unlocalized_names.json`.
     """
     now_iso = datetime.now().isoformat(timespec="seconds")
     existing = {
         (r["entity_type"], r["english_name"]): (r["is_manual"], r["source"], r["korean_name"])
         for r in conn.execute("SELECT entity_type, english_name, is_manual, source, korean_name FROM localization_names")
     }
+    game_ko_players = _load_game_korean_player_names(conn)
 
     added_leagues = 0
     added_teams = 0
     added_players = 0
     added_unlocalized = 0
     promoted_curated = 0
+    promoted_game = 0
+
+    def _resolve_auto(etype: str, en: str) -> Tuple[str, str, str]:
+        if etype == "player" and en in game_ko_players:
+            return game_ko_players[en], "game", "game"
+        return auto_localize_name_ex(etype, en)
 
     def _upsert(etype: str, en: str) -> None:
-        nonlocal added_leagues, added_teams, added_players, added_unlocalized, promoted_curated
+        nonlocal added_leagues, added_teams, added_players, added_unlocalized, promoted_curated, promoted_game
+        ko, origin, src = _resolve_auto(etype, en)
         if (etype, en) in existing:
             is_man, old_src, old_ko = existing[(etype, en)]
             if is_man:
                 return
-            # Check if curated dictionary now covers this name, or clear old mechanical fallback
-            ko, origin, src = auto_localize_name_ex(etype, en)
             if src != old_src or ko != old_ko:
                 conn.execute(
                     """UPDATE localization_names
@@ -841,11 +881,13 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
                        WHERE entity_type = ? AND english_name = ? AND is_manual = 0""",
                     (ko, origin, src, now_iso, etype, en),
                 )
-                if src == "curated" and old_src != "curated":
+                existing[(etype, en)] = (0, src, ko)
+                if src == "game" and old_src != "game":
+                    promoted_game += 1
+                elif src == "curated" and old_src != "curated":
                     promoted_curated += 1
             return
 
-        ko, origin, src = auto_localize_name_ex(etype, en)
         conn.execute(
             """INSERT OR IGNORE INTO localization_names
                (entity_type, english_name, korean_name, origin, is_manual, source, first_seen_at, updated_at)
@@ -861,6 +903,8 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
             added_players += 1
         if src == "auto":
             added_unlocalized += 1
+        elif src == "game":
+            promoted_game += 1
 
     active_leagues = {
         r["name"].strip()
@@ -903,7 +947,7 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
             existing.pop((et, en), None)
             pruned_stale += 1
             continue
-        ko, origin, src = auto_localize_name_ex(et, en)
+        ko, origin, src = _resolve_auto(et, en)
         if src != old_src or ko != old_ko:
             conn.execute(
                 """UPDATE localization_names
@@ -911,7 +955,9 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
                    WHERE entity_type = ? AND english_name = ? AND is_manual = 0""",
                 (ko, origin, src, now_iso, et, en),
             )
-            if src == "curated" and old_src != "curated":
+            if src == "game" and old_src != "game":
+                promoted_game += 1
+            elif src == "curated" and old_src != "curated":
                 promoted_curated += 1
 
     queue_info = export_unlocalized_queue(conn)
@@ -920,6 +966,7 @@ def sync_localization_from_db(conn) -> Dict[str, int]:
         "added_teams": added_teams,
         "added_players": added_players,
         "added_unlocalized": added_unlocalized,
+        "promoted_game": promoted_game,
         "promoted_curated": promoted_curated,
         "pruned_stale": pruned_stale,
         "total_unlocalized": queue_info.get("total_unlocalized", 0),

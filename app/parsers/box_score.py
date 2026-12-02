@@ -82,7 +82,7 @@ class ParsedBoxScore:
 RE_TITLE = re.compile(r"<title>([^<]+)</title>", re.IGNORECASE)
 RE_LEAGUE_ID = re.compile(r"league_(\d+)_home\.html")
 RE_LEAGUE_NAME = re.compile(r'<div class="reptitle">([^<]+)</div>')
-RE_GAME_ID = re.compile(r"GAME ID:\s*(\d+)")
+RE_GAME_ID = re.compile(r"(?:GAME ID|게임 ID):\s*(\d+)")
 RE_DATE_SLASH = re.compile(r"(\d{2})/(\d{2})/(\d{4})")
 RE_TEAM_LINK = re.compile(r'href="\.\./teams/team_(\d+)\.html"')
 RE_DATA_TABLE = re.compile(
@@ -99,11 +99,11 @@ RE_NOTES_AFTER_TABLE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 RE_POTG = re.compile(
-    r'<b>Player of the Game:\s*</b>\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>',
+    r'<b>(?:Player of the Game|이번 경기 최우수 선수):\s*</b>\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>',
     re.IGNORECASE,
 )
-RE_BALLPARK = re.compile(r"<b>Ballpark:\s*</b>\s*([^<\r\n]+)", re.IGNORECASE)
-RE_ATTENDANCE = re.compile(r"<b>Attendance:\s*</b>\s*([\d,]+)", re.IGNORECASE)
+RE_BALLPARK = re.compile(r"<b>(?:Ballpark|구장):\s*</b>\s*([^<\r\n]+)", re.IGNORECASE)
+RE_ATTENDANCE = re.compile(r"<b>(?:Attendance|관중):\s*</b>\s*([\d,]+)", re.IGNORECASE)
 RE_TAG = re.compile(r"<[^>]+>")
 
 
@@ -135,17 +135,19 @@ def _ip_to_outs(ip_str: str) -> int:
         return 0
 
 
-def _parse_stat_note_counts(notes_html: str, label: str) -> Dict[int, int]:
+def _parse_stat_note_counts(notes_html: str, labels: Tuple[str, ...]) -> Dict[int, int]:
     """
-    Parse OOTP batting note sections like:
-      <b>Doubles: </b><a href="../players/player_52301.html">R. Anthony</a> (1, ...) , ...
-      <b>Home Runs: </b><a href="../players/player_123.html">J. Soto</a> 2 (12, ...)
+    Parse OOTP batting note sections (English & Korean) like:
+      <b>Doubles: </b><a href="../players/player_52301.html">R. Anthony</a> (1, ...)
+      <b>2루타: </b><a href="../players/player_140665.html">켄리 헌터</a> (3, ...)
+      <b>Home Runs: </b> / <b>홈런: </b>
       <b>SB: </b><a href="../players/player_47036.html">M. Mayer</a> 2 (5)
     Returns {player_id: count_in_this_game}.
     """
     counts: Dict[int, int] = {}
+    alt = "|".join(re.escape(lbl) for lbl in labels)
     m = re.search(
-        rf"<b>{re.escape(label)}:\s*</b>(.*?)(?:<br>|$)",
+        rf"<b>(?:{alt}):\s*</b>(.*?)(?:<br>|$)",
         notes_html,
         re.DOTALL | re.IGNORECASE,
     )
@@ -200,12 +202,12 @@ def _parse_linescore(raw: str) -> Tuple[str, str, int, int, int, int, int, int, 
 
 
 def _parse_batting_table(table_html: str, notes_html: str) -> List[BatterLine]:
-    doubles_map = _parse_stat_note_counts(notes_html, "Doubles")
-    triples_map = _parse_stat_note_counts(notes_html, "Triples")
-    hr_map = _parse_stat_note_counts(notes_html, "Home Runs")
-    sb_map = _parse_stat_note_counts(notes_html, "SB")
-    hbp_map = _parse_stat_note_counts(notes_html, "HBP")
-    sf_map = _parse_stat_note_counts(notes_html, "SF")
+    doubles_map = _parse_stat_note_counts(notes_html, ("Doubles", "2루타"))
+    triples_map = _parse_stat_note_counts(notes_html, ("Triples", "3루타"))
+    hr_map = _parse_stat_note_counts(notes_html, ("Home Runs", "홈런"))
+    sb_map = _parse_stat_note_counts(notes_html, ("SB", "도루"))
+    hbp_map = _parse_stat_note_counts(notes_html, ("HBP", "몸에 맞는 공", "사구"))
+    sf_map = _parse_stat_note_counts(notes_html, ("SF", "Sac Fly", "희생 플라이", "희생플라이"))
 
     batters: List[BatterLine] = []
     starter_order = 0
@@ -283,19 +285,19 @@ def _parse_pitching_table(table_html: str) -> List[PitcherLine]:
 
         decision = ""
         w = l = sv = hld = 0
-        if re.search(r"\bW\b", after_link):
+        if re.search(r"\bW\b|승\s*\(", after_link):
             decision = "W"
             w = 1
-        elif re.search(r"\bL\b", after_link):
+        elif re.search(r"\bL\b|패\s*\(", after_link):
             decision = "L"
             l = 1
-        elif re.search(r"\b(?:SV|S)\b", after_link):
+        elif re.search(r"\b(?:SV|S)\b|세이브\s*\(", after_link):
             decision = "SV"
             sv = 1
-        elif re.search(r"\bH\b", after_link):
+        elif re.search(r"\bH\b|홀드\s*\(", after_link):
             decision = "H"
             hld = 1
-        elif re.search(r"\bBS\b", after_link):
+        elif re.search(r"\bBS\b|블론세이브", after_link):
             decision = "BS"
 
         pitchers.append(
@@ -346,7 +348,7 @@ def parse_box_score_file(path: Path) -> Optional[ParsedBoxScore]:
     m_title = RE_TITLE.search(raw)
     if m_title:
         title = html_lib.unescape(m_title.group(1)).strip()
-        m_abbr = re.match(r"^([A-Za-z0-9]+)\s+Box Score", title)
+        m_abbr = re.match(r"^([A-Za-z0-9]+)\s+(?:Box Score|박스 스코어)", title)
         if m_abbr:
             league_abbr = m_abbr.group(1)
         m_date = RE_DATE_SLASH.search(title)
@@ -416,8 +418,13 @@ def parse_box_score_file(path: Path) -> Optional[ParsedBoxScore]:
     month_str = game_date[5:7] if len(game_date) >= 7 else ""
     is_exhibition = (
         ("spring" in bp_low)
-        or ("all-stars" in teams_low)
-        or ("future stars" in teams_low)
+        or ("시범경기" in bp_low)
+        or ("all-star" in teams_low)
+        or ("future star" in teams_low)
+        or ("올스타" in teams_low)
+        or ("퓨처스" in teams_low)
+        or ("미래의 스타" in teams_low)
+        or ("미래의 별" in teams_low)
         or ((not has_wl) and month_str in ("02", "03"))
     )
 

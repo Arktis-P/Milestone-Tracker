@@ -1,14 +1,17 @@
 import json
 import re
+import shutil
 import sqlite3
+import struct
+import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from .config import DEFAULT_OOTP_SAVES_DIR
+from .config import APP_DATA_DIR, DEFAULT_OOTP_SAVES_DIR
 from .database import get_conn
-from .localization import sync_localization_from_db
+from .localization import CURATED_TEAMS, contains_hangul, sync_localization_from_db
 from .parsers.box_score import ParsedBoxScore, parse_box_score_file
 from .parsers.event_details import is_fluff_event
 from .parsers.exports import parse_batting_export, parse_pitching_export, parse_roster_names
@@ -33,8 +36,29 @@ CLASSIC_MLB_TEAMS = {
     "San Francisco Giants", "Seattle Mariners", "St. Louis Cardinals",
     "Tampa Bay Rays", "Texas Rangers", "Toronto Blue Jays", "Washington Nationals",
 }
+CLASSIC_MLB_TEAMS_KO = {
+    CURATED_TEAMS[en] for en in CLASSIC_MLB_TEAMS if en in CURATED_TEAMS
+} | {
+    "로스앤젤레스 에인절스", "로스앤젤레스 다저스", "탬파베이 레이즈",
+}
 
-DEFAULT_TRACKED_LEAGUE_KEYWORDS = ("MAJOR LEAGUE BASEBALL", "KBO")
+DEFAULT_TRACKED_LEAGUE_KEYWORDS = ("MAJOR LEAGUE BASEBALL", "메이저리그", "KBO")
+_RE_ABBR_EN = re.compile(r"^[A-Z]\.\s+")
+
+
+def _should_keep_existing_en_name(existing: Optional[str], incoming: str) -> bool:
+    """
+    When an English save transitions to Korean play, preserve existing full English names
+    in DB (so EN mode & curated EN->KO localization keep working cleanly), while allowing
+    Korean names for newly debuted players or abbreviated English names ('A. Smith').
+    """
+    if not existing or not incoming:
+        return False
+    ex = existing.strip()
+    inc = incoming.strip()
+    if contains_hangul(inc) and not contains_hangul(ex) and not _RE_ABBR_EN.match(ex):
+        return True
+    return False
 
 
 def get_saves_dir() -> Path:
@@ -88,7 +112,10 @@ def get_active_save() -> Optional[Dict[str, Any]]:
         return dict(row) if row else None
 
 
-EXCLUDED_MINOR_KEYWORDS = ("FUTURES", "MINOR", "ROOKIE", "SPRING", "FALL", "ARIZONA", "COMPLEX")
+EXCLUDED_MINOR_KEYWORDS = (
+    "FUTURES", "MINOR", "ROOKIE", "SPRING", "FALL", "ARIZONA", "COMPLEX",
+    "퓨처스", "마이너", "루키", "시범경기", "애리조나", "콤플렉스",
+)
 
 
 def _is_default_tracked_league(league_name: str) -> int:
@@ -99,10 +126,11 @@ def _is_default_tracked_league(league_name: str) -> int:
 
 
 def _detect_expansion_flag(league_name: str, team_name: str) -> int:
-    if "ALL-STARS" in team_name.upper() or "FUTURE STARS" in team_name.upper():
+    up_t = team_name.upper()
+    if "ALL-STARS" in up_t or "FUTURE STARS" in up_t or "올스타" in team_name or "퓨처스" in team_name:
         return 0
-    if "MAJOR LEAGUE BASEBALL" in league_name.upper():
-        return 0 if team_name in CLASSIC_MLB_TEAMS else 1
+    if "MAJOR LEAGUE BASEBALL" in league_name.upper() or "메이저리그" in league_name:
+        return 0 if (team_name in CLASSIC_MLB_TEAMS or team_name in CLASSIC_MLB_TEAMS_KO) else 1
     return 0
 
 
@@ -237,6 +265,381 @@ def _detect_special_feats_for_game(
     return feats
 
 
+def _parse_world_dat_header(world_dat_path: Path) -> Optional[Dict[str, Any]]:
+    """
+    Reads the current in-game date and real-world save timestamp from OOTP's world.dat header.
+    Verified layout (OOTP 27):
+      offset 0..4   : b'\\x00OOTP'
+      offset 25..34 : b'world.dat'
+      offset 75..86 : int32 LE (game_day, game_month, game_year)
+      offset 87..110: int32 LE (real_day, real_month, real_year, real_hour, real_min, real_sec)
+    """
+    if not world_dat_path.exists():
+        return None
+    try:
+        with world_dat_path.open("rb") as f:
+            raw = f.read(128)
+        if len(raw) < 112 or raw[:5] != b"\x00OOTP" or b"world.dat" not in raw[:64]:
+            return None
+        g_day, g_month, g_year = struct.unpack_from("<3i", raw, 75)
+        if not (1900 <= g_year <= 2200 and 1 <= g_month <= 12 and 1 <= g_day <= 31):
+            return None
+        game_dt = date(g_year, g_month, g_day).isoformat()
+
+        r_day, r_month, r_year, r_hour, r_min, r_sec = struct.unpack_from("<6i", raw, 87)
+        saved_at = None
+        if 2000 <= r_year <= 2200 and 1 <= r_month <= 12 and 1 <= r_day <= 31 and 0 <= r_hour <= 23 and 0 <= r_min <= 59 and 0 <= r_sec <= 59:
+            saved_at = f"{r_year:04d}-{r_month:02d}-{r_day:02d} {r_hour:02d}:{r_min:02d}:{r_sec:02d}"
+        return {
+            "world_date": game_dt,
+            "saved_at": saved_at,
+            "world_mtime": world_dat_path.stat().st_mtime,
+        }
+    except Exception:
+        return None
+
+
+def read_save_world_info(save_path: Path) -> Optional[Dict[str, Any]]:
+    """Returns parsed world.dat date/timestamp info plus auto-save info if available."""
+    info = _parse_world_dat_header(save_path / "world.dat")
+    if not info:
+        return None
+    flag_path = save_path / "flag_save_completed.dat"
+    save_mtime = info["world_mtime"]
+    if flag_path.exists():
+        try:
+            save_mtime = max(save_mtime, flag_path.stat().st_mtime)
+        except OSError:
+            pass
+    info["save_mtime"] = save_mtime
+
+    auto_info = _parse_world_dat_header(save_path / "auto-save" / "world.dat")
+    info["autosave_date"] = auto_info["world_date"] if auto_info else None
+    info["autosave_saved_at"] = auto_info["saved_at"] if auto_info else None
+    return info
+
+
+def _is_blocked_by_rollback_cutoff(
+    file_date: Optional[str],
+    file_mtime: float,
+    cutoff_date: Optional[str],
+    cutoff_inclusive: bool,
+    cutoff_mtime: Optional[float],
+) -> bool:
+    """
+    Returns True if a box score or message file is an orphan leftover from a pre-crash timeline
+    that falls within the rolled-back date range and has not been overwritten since the rollback.
+    """
+    if not cutoff_date or cutoff_mtime is None or not file_date:
+        return False
+    in_range = (file_date >= cutoff_date) if cutoff_inclusive else (file_date > cutoff_date)
+    return in_range and (file_mtime <= cutoff_mtime)
+
+
+def get_save_rollback_status(save_id: int) -> Dict[str, Any]:
+    """
+    Compares OOTP's saved world.dat date against the tracker DB to detect unsaved/post-crash
+    future records and preview exact rollback counts.
+    """
+    with get_conn() as conn:
+        save_row = conn.execute("SELECT * FROM saves WHERE id = ?", (save_id,)).fetchone()
+        if not save_row:
+            raise ValueError(f"Save {save_id} not found")
+        save_path = Path(save_row["path"])
+
+        db_max_game_date = conn.execute(
+            "SELECT MAX(game_date) FROM games WHERE save_id = ?", (save_id,)
+        ).fetchone()[0]
+        db_max_event_date = conn.execute(
+            "SELECT MAX(event_date) FROM league_events WHERE save_id = ?", (save_id,)
+        ).fetchone()[0]
+
+        world_info = read_save_world_info(save_path)
+        world_date = world_info["world_date"] if world_info else None
+        save_mtime = world_info["save_mtime"] if world_info else None
+
+        # Check whether games on world_date itself were played AFTER the save completed
+        # (OOTP auto-save runs on the morning of world_date before that day's games are simulated)
+        include_world_date_recommended = False
+        world_date_games_count = 0
+        if world_date and save_mtime is not None:
+            box_dir = save_path / "news" / "html" / "box_scores"
+            wd_rows = conn.execute(
+                "SELECT box_file, box_mtime FROM games WHERE save_id = ? AND game_date = ?",
+                (save_id, world_date),
+            ).fetchall()
+            world_date_games_count = len(wd_rows)
+            for r in wd_rows:
+                mt = r["box_mtime"]
+                if mt is None and r["box_file"]:
+                    p = box_dir / r["box_file"]
+                    if p.exists():
+                        try:
+                            mt = p.stat().st_mtime
+                        except OSError:
+                            mt = None
+                if mt is not None and mt > save_mtime + 0.05:
+                    include_world_date_recommended = True
+                    break
+
+        def _count_impact(target_dt: str, inclusive: bool) -> Dict[str, int]:
+            op = ">=" if inclusive else ">"
+            g_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM games WHERE save_id = ? AND game_date {op} ?",
+                (save_id, target_dt),
+            ).fetchone()[0]
+            f_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM special_feats WHERE save_id = ? AND game_date {op} ?",
+                (save_id, target_dt),
+            ).fetchone()[0]
+            m_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ? AND achieved_date {op} ?",
+                (save_id, target_dt),
+            ).fetchone()[0]
+            e_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM league_events WHERE save_id = ? AND event_date {op} ?",
+                (save_id, target_dt),
+            ).fetchone()[0]
+            t_season = int(target_dt[:4])
+            exp_cnt = conn.execute(
+                "SELECT COUNT(*) FROM export_season_batting WHERE save_id = ? AND season >= ?",
+                (save_id, t_season),
+            ).fetchone()[0] + conn.execute(
+                "SELECT COUNT(*) FROM export_season_pitching WHERE save_id = ? AND season >= ?",
+                (save_id, t_season),
+            ).fetchone()[0]
+            return {
+                "games": g_cnt,
+                "feats": f_cnt,
+                "milestones": m_cnt,
+                "events": e_cnt,
+                "export_season_rows": exp_cnt,
+            }
+
+        impact_after = _count_impact(world_date, False) if world_date else None
+        impact_inclusive = _count_impact(world_date, True) if world_date else None
+
+        needs_attention = False
+        if world_date and db_max_game_date:
+            if db_max_game_date > world_date:
+                needs_attention = True
+            elif db_max_game_date == world_date and include_world_date_recommended and world_date_games_count > 0:
+                needs_attention = True
+
+        return {
+            "save_id": save_id,
+            "save_name": save_row["name"],
+            "world_date": world_date,
+            "saved_at": world_info["saved_at"] if world_info else None,
+            "save_mtime": save_mtime,
+            "autosave_date": world_info["autosave_date"] if world_info else None,
+            "autosave_saved_at": world_info["autosave_saved_at"] if world_info else None,
+            "db_max_game_date": db_max_game_date,
+            "db_max_event_date": db_max_event_date,
+            "world_date_games_count": world_date_games_count,
+            "include_world_date_recommended": include_world_date_recommended,
+            "needs_attention": needs_attention,
+            "impact_after": impact_after,
+            "impact_inclusive": impact_inclusive,
+            "active_cutoff": {
+                "date": save_row["rollback_cutoff_date"],
+                "inclusive": bool(save_row["rollback_cutoff_inclusive"]),
+                "mtime": save_row["rollback_cutoff_mtime"],
+            }
+            if save_row["rollback_cutoff_date"]
+            else None,
+        }
+
+
+def rollback_save_to_date(
+    save_id: int,
+    target_date: str,
+    include_target_date: bool = False,
+    quarantine_files: bool = False,
+) -> Dict[str, Any]:
+    """
+    Rolls back tracker DB records after (or on and after) `target_date` to recover from an OOTP crash/reload.
+    Sets a rollback mtime cutoff on the save so leftover pre-crash orphan files in the OOTP folder
+    are automatically ignored by future syncs until newly overwritten by re-simulation.
+    Optionally moves those orphan files into a local quarantine backup directory.
+    """
+    # Validate ISO date format
+    try:
+        parsed_dt = date.fromisoformat(target_date.strip())
+        target_date = parsed_dt.isoformat()
+    except ValueError as exc:
+        raise ValueError(f"유효하지 않은 날짜 형식입니다 (YYYY-MM-DD 필요): {target_date}") from exc
+
+    op = ">=" if include_target_date else ">"
+    target_season = parsed_dt.year
+
+    with get_conn() as conn:
+        save_row = conn.execute("SELECT * FROM saves WHERE id = ?", (save_id,)).fetchone()
+        if not save_row:
+            raise ValueError(f"Save {save_id} not found")
+        save_path = Path(save_row["path"])
+        save_name = save_row["name"]
+
+        game_rows = conn.execute(
+            f"SELECT game_id, box_file FROM games WHERE save_id = ? AND game_date {op} ?",
+            (save_id, target_date),
+        ).fetchall()
+        del_gids = [r["game_id"] for r in game_rows]
+
+        deleted_games = len(del_gids)
+        deleted_batting = 0
+        deleted_pitching = 0
+        deleted_pbp = 0
+        deleted_feats = 0
+
+        if del_gids:
+            # Batch deletes in chunks of 500 to stay well within SQLite variable limits
+            for i in range(0, len(del_gids), 500):
+                chunk = del_gids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                params = [save_id] + chunk
+                deleted_batting += conn.execute(
+                    f"DELETE FROM game_batting WHERE save_id = ? AND game_id IN ({ph})", params
+                ).rowcount
+                deleted_pitching += conn.execute(
+                    f"DELETE FROM game_pitching WHERE save_id = ? AND game_id IN ({ph})", params
+                ).rowcount
+                deleted_pbp += conn.execute(
+                    f"DELETE FROM game_pbp_summary WHERE save_id = ? AND game_id IN ({ph})", params
+                ).rowcount
+                deleted_feats += conn.execute(
+                    f"DELETE FROM special_feats WHERE save_id = ? AND game_id IN ({ph})", params
+                ).rowcount
+                conn.execute(
+                    f"DELETE FROM games WHERE save_id = ? AND game_id IN ({ph})", params
+                )
+
+        # Also clean any stray rows by date
+        deleted_feats += conn.execute(
+            f"DELETE FROM special_feats WHERE save_id = ? AND game_date {op} ?",
+            (save_id, target_date),
+        ).rowcount
+        deleted_events = conn.execute(
+            f"DELETE FROM league_events WHERE save_id = ? AND event_date {op} ?",
+            (save_id, target_date),
+        ).rowcount
+
+        # Revert player retirements recorded after the rollback date
+        reverted_retirements = conn.execute(
+            f"UPDATE players SET is_retired = 0, retired_date = NULL "
+            f"WHERE save_id = ? AND is_retired = 1 AND retired_date {op} ?",
+            (save_id, target_date),
+        ).rowcount
+
+        # Clear mid-season export snapshots for target_season+ (preserve completed prior seasons & career baselines)
+        deleted_export_rows = conn.execute(
+            "DELETE FROM export_season_batting WHERE save_id = ? AND season >= ?",
+            (save_id, target_season),
+        ).rowcount
+        deleted_export_rows += conn.execute(
+            "DELETE FROM export_season_pitching WHERE save_id = ? AND season >= ?",
+            (save_id, target_season),
+        ).rowcount
+
+        # Compute safe cutoff mtime covering all currently-present orphan files
+        cutoff_mtime = time.time()
+        box_dir = save_path / "news" / "html" / "box_scores"
+        log_dir = save_path / "news" / "txt" / "leagues"
+        re_box_gid = re.compile(r"game_box_(\d+)\.html$", re.IGNORECASE)
+        re_title_date = re.compile(r"<title>[^<]*?(\d{2})/(\d{2})/(\d{4})[^<]*</title>", re.IGNORECASE)
+
+        quarantined_boxes = 0
+        quarantined_logs = 0
+        quarantine_dir_str: Optional[str] = None
+        if box_dir.exists():
+            q_root: Optional[Path] = None
+            if quarantine_files:
+                ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
+                safe_sname = re.sub(r"[^A-Za-z0-9._-]+", "_", save_name)
+                q_root = APP_DATA_DIR / "rollback_quarantine" / f"{safe_sname}_{target_date}_{ts_tag}"
+                quarantine_dir_str = str(q_root)
+
+            for entry in list(box_dir.iterdir()):
+                m = re_box_gid.match(entry.name)
+                if not m:
+                    continue
+                try:
+                    st_mtime = entry.stat().st_mtime
+                    head = entry.open("r", encoding="utf-8", errors="ignore").read(2800)
+                except OSError:
+                    continue
+                m_td = re_title_date.search(head)
+                if not m_td:
+                    continue
+                f_date = f"{m_td.group(3)}-{m_td.group(1)}-{m_td.group(2)}"
+                in_range = (f_date >= target_date) if include_target_date else (f_date > target_date)
+                if not in_range:
+                    continue
+                if st_mtime > cutoff_mtime:
+                    cutoff_mtime = st_mtime
+                if q_root is not None:
+                    try:
+                        (q_root / "box_scores").mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(entry), str(q_root / "box_scores" / entry.name))
+                        quarantined_boxes += 1
+                        raw_gid = m.group(1)
+                        log_file = log_dir / f"log_{raw_gid}.txt"
+                        if log_file.exists():
+                            (q_root / "logs").mkdir(parents=True, exist_ok=True)
+                            shutil.move(str(log_file), str(q_root / "logs" / log_file.name))
+                            quarantined_logs += 1
+                    except OSError:
+                        pass
+
+        conn.execute(
+            """UPDATE saves
+               SET rollback_cutoff_date = ?,
+                   rollback_cutoff_inclusive = ?,
+                   rollback_cutoff_mtime = ?,
+                   last_synced_at = ?
+               WHERE id = ?""",
+            (
+                target_date,
+                1 if include_target_date else 0,
+                cutoff_mtime,
+                datetime.now().isoformat(timespec="seconds"),
+                save_id,
+            ),
+        )
+
+    # Recompute all milestones & game feats cleanly from remaining games
+    milestones_total = recalculate_milestones(save_id)
+
+    return {
+        "save_id": save_id,
+        "target_date": target_date,
+        "include_target_date": include_target_date,
+        "deleted_games": deleted_games,
+        "deleted_batting": deleted_batting,
+        "deleted_pitching": deleted_pitching,
+        "deleted_pbp": deleted_pbp,
+        "deleted_feats": deleted_feats,
+        "deleted_events": deleted_events,
+        "reverted_retirements": reverted_retirements,
+        "deleted_export_rows": deleted_export_rows,
+        "quarantined_boxes": quarantined_boxes,
+        "quarantined_logs": quarantined_logs,
+        "quarantine_dir": quarantine_dir_str if (quarantined_boxes or quarantined_logs) else None,
+        "cutoff_mtime": cutoff_mtime,
+        "milestones_total": milestones_total,
+    }
+
+
+def clear_rollback_cutoff(save_id: int) -> Dict[str, Any]:
+    """Clears an active rollback mtime cutoff on a save."""
+    with get_conn() as conn:
+        conn.execute(
+            "UPDATE saves SET rollback_cutoff_date = NULL, rollback_cutoff_inclusive = 0, rollback_cutoff_mtime = NULL WHERE id = ?",
+            (save_id,),
+        )
+    return {"save_id": save_id, "cleared": True}
+
+
 def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]:
     """
     Incrementally syncs new box scores and messages from the OOTP .lg folder into SQLite,
@@ -271,10 +674,14 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             conn.execute(f"DELETE FROM special_feats WHERE save_id = ? AND game_id IN ({ph})", [save_id] + ex_gids)
             conn.execute(f"DELETE FROM games WHERE save_id = ? AND game_id IN ({ph})", [save_id] + ex_gids)
 
-        # Load existing (box_file, game_date) & game_id->season to handle OOTP game_id reuse across seasons
-        existing_box_dates = {
-            (r["box_file"], r["game_date"])
-            for r in conn.execute("SELECT box_file, game_date FROM games WHERE save_id = ?", (save_id,))
+        # Load rollback cutoff & existing (box_file, game_date) -> (game_id, box_mtime)
+        cutoff_date = save_row["rollback_cutoff_date"]
+        cutoff_inclusive = bool(save_row["rollback_cutoff_inclusive"])
+        cutoff_mtime = save_row["rollback_cutoff_mtime"]
+
+        existing_box_info: Dict[Tuple[str, str], Tuple[int, Optional[float]]] = {
+            (r["box_file"], r["game_date"]): (r["game_id"], r["box_mtime"])
+            for r in conn.execute("SELECT box_file, game_date, game_id, box_mtime FROM games WHERE save_id = ?", (save_id,))
         }
         existing_gid_season = {
             r["game_id"]: r["season"]
@@ -296,28 +703,40 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
 
     box_dir = save_path / "news" / "html" / "box_scores"
     new_games_count = 0
+    updated_games_count = 0
     new_feats_count = 0
     skipped_untracked = 0
+    skipped_cutoff_boxes = 0
 
     re_box_gid = re.compile(r"game_box_(\d+)\.html$", re.IGNORECASE)
     re_title_date = re.compile(r"<title>[^<]*?(\d{2})/(\d{2})/(\d{4})[^<]*</title>", re.IGNORECASE)
 
-    parsed_boxes: List[ParsedBoxScore] = []
+    parsed_boxes: List[Tuple[ParsedBoxScore, float, Optional[int]]] = []
     if box_dir.exists():
         for entry in box_dir.iterdir():
             m = re_box_gid.match(entry.name)
             if not m:
                 continue
-            # Quick header peek: check (box_file, game_date) & tracked league before full parse
             try:
+                entry_mtime = entry.stat().st_mtime
                 head = entry.open("r", encoding="utf-8", errors="ignore").read(2800)
             except OSError:
                 continue
             m_td = re_title_date.search(head)
+            replace_gid: Optional[int] = None
             if m_td:
                 f_date = f"{m_td.group(3)}-{m_td.group(1)}-{m_td.group(2)}"
-                if (entry.name, f_date) in existing_box_dates:
+                if _is_blocked_by_rollback_cutoff(f_date, entry_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
+                    skipped_cutoff_boxes += 1
                     continue
+                existing_info = existing_box_info.get((entry.name, f_date))
+                if existing_info is not None:
+                    ex_gid, ex_mtime = existing_info
+                    # Re-parse only if the box score file was overwritten after it was ingested (e.g. re-simulated after crash)
+                    if ex_mtime is not None and entry_mtime > ex_mtime + 1.5:
+                        replace_gid = ex_gid
+                    else:
+                        continue
             if not include_all_leagues:
                 m_lid = re.search(r"league_(\d+)_home\.html", head)
                 m_lname = re.search(r'<div class="reptitle">([^<]+)</div>', head)
@@ -338,27 +757,56 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             box = parse_box_score_file(entry)
             if not box or box.is_exhibition:
                 continue
-            # Handle OOTP game_id reuse across different seasons
-            if box.game_id in existing_gid_season and existing_gid_season[box.game_id] != box.season:
+            if _is_blocked_by_rollback_cutoff(box.game_date, entry_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
+                skipped_cutoff_boxes += 1
+                continue
+            if replace_gid is not None:
+                box.game_id = replace_gid
+            elif box.game_id in existing_gid_season and existing_gid_season[box.game_id] != box.season:
+                # Handle OOTP game_id reuse across different seasons
                 box.game_id = box.season * 100000 + box.game_id
-            parsed_boxes.append(box)
+            parsed_boxes.append((box, entry_mtime, replace_gid))
 
     # Sort chronologically by game_date, game_id
-    parsed_boxes.sort(key=lambda b: (b.game_date, b.game_id))
+    parsed_boxes.sort(key=lambda item: (item[0].game_date, item[0].game_id))
 
     if parsed_boxes:
         with get_conn() as conn:
-            for box in parsed_boxes:
+            existing_league_names = {
+                r["league_id"]: r["name"]
+                for r in conn.execute("SELECT league_id, name FROM leagues WHERE save_id = ?", (save_id,))
+            }
+            existing_team_names = {
+                r["team_id"]: r["name"]
+                for r in conn.execute("SELECT team_id, name FROM teams WHERE save_id = ?", (save_id,))
+            }
+            existing_player_names = {
+                r["player_id"]: r["name"]
+                for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
+            }
+            for box, entry_mtime, replace_gid in parsed_boxes:
+                if replace_gid is not None:
+                    conn.execute("DELETE FROM game_batting WHERE save_id = ? AND game_id = ?", (save_id, replace_gid))
+                    conn.execute("DELETE FROM game_pitching WHERE save_id = ? AND game_id = ?", (save_id, replace_gid))
+                    conn.execute("DELETE FROM game_pbp_summary WHERE save_id = ? AND game_id = ?", (save_id, replace_gid))
+                    conn.execute("DELETE FROM special_feats WHERE save_id = ? AND game_id = ?", (save_id, replace_gid))
+
                 tracked_flag = tracked_leagues_map.get(
                     box.league_id, _is_default_tracked_league(box.league_name)
                 )
+                l_name_to_store = (
+                    existing_league_names[box.league_id]
+                    if _should_keep_existing_en_name(existing_league_names.get(box.league_id), box.league_name)
+                    else box.league_name
+                )
+                existing_league_names[box.league_id] = l_name_to_store
                 conn.execute(
                     """INSERT INTO leagues (save_id, league_id, name, abbr, tracked)
                        VALUES (?, ?, ?, ?, ?)
                        ON CONFLICT(save_id, league_id) DO UPDATE SET
                          name = excluded.name,
                          abbr = COALESCE(excluded.abbr, leagues.abbr)""",
-                    (save_id, box.league_id, box.league_name, box.league_abbr, tracked_flag),
+                    (save_id, box.league_id, l_name_to_store, box.league_abbr, tracked_flag),
                 )
 
                 for tid, tname in (
@@ -366,10 +814,16 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                     (box.home_team_id, box.home_team_name),
                 ):
                     is_exp = _detect_expansion_flag(box.league_name, tname)
+                    t_name_to_store = (
+                        existing_team_names[tid]
+                        if _should_keep_existing_en_name(existing_team_names.get(tid), tname)
+                        else tname
+                    )
+                    existing_team_names[tid] = t_name_to_store
                     # Auto-match & merge any manually pre-registered expansion team (negative team_id)
                     manual_row = conn.execute(
                         "SELECT team_id FROM teams WHERE save_id = ? AND team_id < 0 AND LOWER(name) = LOWER(?)",
-                        (save_id, tname),
+                        (save_id, t_name_to_store),
                     ).fetchone()
                     if manual_row:
                         old_tid = manual_row["team_id"]
@@ -387,25 +841,28 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                            ON CONFLICT(save_id, team_id) DO UPDATE SET
                              name = excluded.name,
                              league_id = excluded.league_id""",
-                        (save_id, tid, box.league_id, tname, box.game_date, is_exp),
+                        (save_id, tid, box.league_id, t_name_to_store, box.game_date, is_exp),
                     )
 
                 conn.execute(
-                    """INSERT OR IGNORE INTO games (
+                    """INSERT OR REPLACE INTO games (
                          save_id, game_id, league_id, game_date, season,
                          away_team_id, home_team_id, away_score, home_score,
                          away_hits, home_hits, away_errors, home_errors,
-                         innings, ballpark, attendance, potg_player_id, potg_name, box_file
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         innings, ballpark, attendance, potg_player_id, potg_name, box_file, box_mtime
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         save_id, box.game_id, box.league_id, box.game_date, box.season,
                         box.away_team_id, box.home_team_id, box.away_score, box.home_score,
                         box.away_hits, box.home_hits, box.away_errors, box.home_errors,
                         box.innings, box.ballpark, box.attendance, box.potg_player_id,
-                        box.potg_name, box.box_file,
+                        box.potg_name, box.box_file, entry_mtime,
                     ),
                 )
-                new_games_count += 1
+                if replace_gid is not None:
+                    updated_games_count += 1
+                else:
+                    new_games_count += 1
 
                 # Upsert players & insert batting rows
                 for tid, batters in ((box.away_team_id, box.away_batting), (box.home_team_id, box.home_batting)):
@@ -462,10 +919,12 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
 
                 # POTG full name upgrade! (POTG in GAME NOTES has full "First Last" name!)
                 if box.potg_player_id and box.potg_name:
-                    conn.execute(
-                        "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
-                        (box.potg_name, save_id, box.potg_player_id),
-                    )
+                    if not _should_keep_existing_en_name(existing_player_names.get(box.potg_player_id), box.potg_name):
+                        conn.execute(
+                            "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
+                            (box.potg_name, save_id, box.potg_player_id),
+                        )
+                        existing_player_names[box.potg_player_id] = box.potg_name
 
                 # Detect special feats
                 feats = _detect_special_feats_for_game(box)
@@ -494,12 +953,22 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 r["team_id"]: r["league_id"]
                 for r in conn.execute("SELECT team_id, league_id FROM teams WHERE save_id = ?", (save_id,))
             }
-            known_players = {
-                r["player_id"]
-                for r in conn.execute("SELECT player_id FROM players WHERE save_id = ?", (save_id,))
+            player_league = {
+                r["player_id"]: r["league_id"]
+                for r in conn.execute("SELECT player_id, league_id FROM players WHERE save_id = ?", (save_id,))
             }
+            known_players = set(player_league.keys())
+            league_by_key: Dict[str, int] = {}
+            for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,)):
+                ab = (r["abbr"] or "").strip().upper()
+                nm = (r["name"] or "").strip().upper()
+                if ab == "MLB" or "MAJOR LEAGUE" in nm:
+                    league_by_key["MLB"] = r["league_id"]
+                elif ab == "KBO" or "KBO" in nm:
+                    league_by_key["KBO"] = r["league_id"]
 
-        date_anchors = scan_message_date_anchors(msg_dir)
+        anchor_mtimes: Dict[int, float] = {}
+        date_anchors = scan_message_date_anchors(msg_dir, anchor_mtimes=anchor_mtimes)
         parsed_msgs = []
         for entry in msg_dir.iterdir():
             m = re_mid.match(entry.name)
@@ -524,10 +993,50 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                     continue
             pm = parse_message_file(entry)
             if pm:
+                try:
+                    msg_mtime = entry.stat().st_mtime
+                except OSError:
+                    msg_mtime = 0.0
                 if not pm.event_date:
-                    pm.event_date = resolve_message_date(raw_mid, date_anchors)
+                    pm.event_date = resolve_message_date(
+                        raw_mid,
+                        date_anchors,
+                        entry_mtime=msg_mtime,
+                        anchor_mtimes=anchor_mtimes,
+                    )
+                    # Guard against ring-buffer / offseason anchor mis-stamping award season years
+                    if pm.event_date and pm.event_type in ("award", "championship"):
+                        is_hof = bool(re.search(r"Hall of Fame|명예의\s*전당", pm.title, re.IGNORECASE))
+                        m_yr = re.search(
+                            r"(?:^|[\s\"'(\[「『]|for\s+|in\s+|the\s+|of\s+)(20[2-9]\d)(?:년|\b)",
+                            f"{pm.title} {pm.clean_body[:350]}",
+                            re.IGNORECASE,
+                        )
+                        interp_yr = int(pm.event_date[:4])
+                        interp_mo = int(pm.event_date[5:7]) if len(pm.event_date) >= 7 and pm.event_date[5:7].isdigit() else 0
+                        if is_hof and interp_mo in (9, 10, 11, 12):
+                            # OOTP Hall of Fame inductions happen in January; when synced mid-Jan
+                            # before any new-year dated anchors exist, mtime fallback pulls them to
+                            # late Sep-Dec of the prior season. Normalize to Jan of the following year.
+                            pm.event_date = f"{interp_yr + 1}-01-15"
+                        elif m_yr:
+                            explicit_yr = int(m_yr.group(1))
+                            if explicit_yr != interp_yr and abs(explicit_yr - interp_yr) <= 5:
+                                # If offseason award was pulled into Jan/Feb of next year, normalize to Nov of explicit_yr
+                                if not is_hof and interp_mo in (1, 2) and explicit_yr == interp_yr - 1:
+                                    pm.event_date = f"{explicit_yr}-11-15"
+                                else:
+                                    pm.event_date = f"{explicit_yr}{pm.event_date[4:]}"
+                        elif not is_hof and interp_mo in (1, 2) and (
+                            "Total Points:value_bold#" in pm.body
+                            or re.search(r"수상|Award|사이영상|신인상|신인왕|구원\s*투수|글러브|스틱", pm.title, re.IGNORECASE)
+                        ):
+                            # Undated season-end award interpolated into Jan/Feb belongs to the just-finished season
+                            pm.event_date = f"{interp_yr - 1}-11-15"
                 if pm.event_date and not pm.season:
                     pm.season = int(pm.event_date[:4])
+                if _is_blocked_by_rollback_cutoff(pm.event_date, msg_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
+                    continue
                 # Avoid colliding with an older season's event that used the same file number
                 stored_mid = raw_mid
                 if stored_mid in existing_msg_ids:
@@ -542,14 +1051,20 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
 
         with get_conn() as conn:
             if parsed_msgs:
+                msg_player_names = {
+                    r["player_id"]: r["name"]
+                    for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
+                }
                 for pm in parsed_msgs:
                     # Upgrade player full names whenever a tracked player appears in a message!
                     for pid, pname in pm.players:
-                        if pid in known_players and " " in pname:
-                            conn.execute(
-                                "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
-                                (pname, save_id, pid),
-                            )
+                        if pid in known_players and (" " in pname or contains_hangul(pname)):
+                            if not _should_keep_existing_en_name(msg_player_names.get(pid), pname):
+                                conn.execute(
+                                    "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
+                                    (pname, save_id, pid),
+                                )
+                                msg_player_names[pid] = pname
                         if pm.event_type == "retirement" and pid in known_players:
                             conn.execute(
                                 "UPDATE players SET is_retired = 1, retired_date = COALESCE(retired_date, ?) WHERE save_id = ? AND player_id = ?",
@@ -577,7 +1092,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                             conn.execute("DELETE FROM teams WHERE save_id = ? AND team_id = ?", (save_id, old_tid))
                             team_league[tid] = m_lid
 
-                    # Determine league_id from tagged teams
+                    # Determine league_id from tagged teams, then HOF/award text, then primary player
                     lid = None
                     for tid, _ in pm.teams:
                         if tid in team_league:
@@ -586,6 +1101,25 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
 
                     primary_pid = pm.players[0][0] if pm.players else None
                     primary_tid = pm.teams[0][0] if pm.teams else None
+
+                    if lid is None:
+                        head_txt = f"{pm.title} {(pm.clean_body or '')[:500]}"
+                        if re.search(r"Major\s+League\s+Baseball\s+Hall\s+of\s+Fame|\bMLB\s*(?:Hall\s+of\s+Fame|명예의\s*전당)|메이저리그\s*명예의\s*전당", head_txt, re.IGNORECASE):
+                            lid = league_by_key.get("MLB")
+                        elif re.search(r"KBO(?:\s+League)?\s*(?:Hall\s+of\s+Fame|명예의\s*전당)", head_txt, re.IGNORECASE):
+                            lid = league_by_key.get("KBO")
+                        elif re.search(
+                            r"Honkbal|혼크발|Pioneer|파이오니아|American\s+Association|아메리칸\s*어소시에이션|"
+                            r"Atlantic\s+League|애틀랜틱\s*리그|Frontier\s+League|프런티어\s*리그|"
+                            r"British\s+National|영국\s*내셔널|\b(?:HH|PIO|AA|ALPB|FL)\s+(?:명예의\s*전당|선수|이주의\s*선수)",
+                            head_txt,
+                            re.IGNORECASE,
+                        ):
+                            lid = None
+                        elif not pm.teams and primary_pid and primary_pid in player_league:
+                            # Only fall back to player's league when the message has NO team tag
+                            # (e.g. retirement/HOF/FA). Never override minor/independent league team events.
+                            lid = player_league[primary_pid]
 
                     cur = conn.execute(
                         """INSERT OR IGNORE INTO league_events (
@@ -616,14 +1150,36 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 dt = er["event_date"] or extract_date_from_text(er["body"]) or resolve_message_date(er["message_id"], date_anchors)
                 if dt:
                     yr = int(dt[:4])
+                    mo = int(dt[5:7]) if len(dt) >= 7 and dt[5:7].isdigit() else 0
+                    if (
+                        er["event_type"] == "award"
+                        and mo in (9, 10, 11, 12)
+                        and re.search(r"Hall of Fame|명예의\s*전당", er["title"] or "", re.IGNORECASE)
+                        and not re.search(r"입성할까|Will\s+.+?\s+Be\s+Elected", er["title"] or "", re.IGNORECASE)
+                    ):
+                        yr = yr + 1
+                        dt = f"{yr}-01-15"
                     if er["event_date"] != dt or er["season"] != yr:
                         date_updates.append((dt, yr, er["id"]))
                 if er["event_type"] == "championship":
                     t_low = (er["title"] or "").lower()
                     if "agreement reached" in t_low or "signs" in t_low or "signed" in t_low:
                         type_updates.append(("signing", er["id"]))
-                    elif "elimination" in t_low or "out of playoff race" in t_low:
+                    elif any(k in t_low for k in (
+                        "elimination", "out of playoff race",
+                        "플레이오프 진출 실패", "플레이오프 진출 경쟁에서 탈락", "플레이오프 좌절", "플레이오프 탈락",
+                        "포스트시즌 진출 실패", "포스트시즌 진출 경쟁에서 탈락", "포스트시즌 탈락", "포스트시즌 좌절",
+                        "가을야구 탈락", "가을야구 좌절",
+                    )):
                         fluff_ids.append((er["id"],))
+                    elif re.search(r"\d[\d,]*\s*(?:번째\s*)?(?:안타|홈런|타점|득점|도루|승|탈삼진|삼진|세이브|이닝|경기)?\s*달성", t_low):
+                        type_updates.append(("milestone", er["id"]))
+                    elif any(k in t_low for k in ("top gloves", "best gloves", "best glovemen", "top glovemen", "best fielders", "platinum stick", "silver slugger", "great glove", "gold glove")):
+                        type_updates.append(("award", er["id"]))
+                elif er["event_type"] == "injury":
+                    t_low = (er["title"] or "").lower()
+                    if any(k in t_low for k in ("와일드카드 우승", "플레이오프 시작", "플레이오프 우승")):
+                        type_updates.append(("championship", er["id"]))
             if fluff_ids:
                 conn.executemany("DELETE FROM league_events WHERE id = ?", fluff_ids)
             if date_updates:
@@ -679,7 +1235,9 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
     return {
         "save_id": save_id,
         "new_games": new_games_count,
+        "updated_games": updated_games_count,
         "skipped_untracked_games": skipped_untracked,
+        "skipped_cutoff_boxes": skipped_cutoff_boxes,
         "new_feats": new_feats_count,
         "new_events": new_events_count,
         "milestones_total": new_milestones,
@@ -2514,36 +3072,38 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
 
         conn.executemany(
             """INSERT INTO career_baseline_batting
-               (save_id, player_id, league_id, max_season, g, ab, r, h, doubles, triples, hr, rbi, bb, k, sb)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (save_id, player_id, league_id, max_season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     save_id, pid, lid, d["max_season"], d["g"], d["ab"], d["r"], d["h"],
-                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d["k"], d["sb"],
+                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
+                    d["k"], d["sb"],
                 )
                 for (pid, lid), d in bat_base.items()
             ],
         )
         conn.executemany(
             """INSERT INTO career_baseline_pitching
-               (save_id, player_id, league_id, max_season, g, gs, w, l, sv, hld, outs, h, er, bb, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (save_id, player_id, league_id, max_season, g, gs, w, l, sv, hld, outs, h, r, er, bb, k, hr)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     save_id, pid, lid, d["max_season"], d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d["er"], d["bb"], d["k"], d["hr"],
+                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
                 )
                 for (pid, lid), d in pit_base.items()
             ],
         )
         conn.executemany(
             """INSERT INTO historical_seasons_batting
-               (save_id, player_id, league_id, season, g, ab, r, h, doubles, triples, hr, rbi, bb, k, sb)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (save_id, player_id, league_id, season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     save_id, pid, lid, yr, d["g"], d["ab"], d["r"], d["h"],
-                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d["k"], d["sb"],
+                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
+                    d["k"], d["sb"],
                 )
                 for (pid, lid, yr), d in bat_seasons.items()
                 if yr < min_box_season
@@ -2551,12 +3111,12 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
         )
         conn.executemany(
             """INSERT INTO historical_seasons_pitching
-               (save_id, player_id, league_id, season, g, gs, w, l, sv, outs, h, er, bb, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (save_id, player_id, league_id, season, g, gs, w, l, sv, outs, h, r, er, bb, k, hr)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     save_id, pid, lid, yr, d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d["outs"], d["h"], d["er"], d["bb"], d["k"], d["hr"],
+                    d["sv"], d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
                 )
                 for (pid, lid, yr), d in pit_seasons.items()
                 if yr < min_box_season
@@ -2578,12 +3138,12 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
         )
         conn.executemany(
             """INSERT INTO export_season_pitching
-               (save_id, player_id, league_id, season, team_id, g, gs, w, l, sv, hld, outs, h, er, bb, hbp, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               (save_id, player_id, league_id, season, team_id, g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             [
                 (
                     save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d["er"],
+                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"],
                     d["bb"], d.get("hbp", 0), d["k"], d["hr"],
                 )
                 for (pid, lid, yr), d in pit_seasons.items()
@@ -2591,13 +3151,18 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
             ],
         )
 
-        # Upgrade full names on tracked players
-        tracked_pids = {
-            r[0] for r in conn.execute("SELECT player_id FROM players WHERE save_id = ?", (save_id,))
+        # Upgrade full names on tracked players (preserve existing full English names on EN->KO saves)
+        tracked_player_names = {
+            r[0]: r[1]
+            for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
         }
         conn.executemany(
             "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
-            [(all_names[pid], save_id, pid) for pid in tracked_pids if pid in all_names],
+            [
+                (all_names[pid], save_id, pid)
+                for pid, cur_name in tracked_player_names.items()
+                if pid in all_names and not _should_keep_existing_en_name(cur_name, all_names[pid])
+            ],
         )
 
         # Verification: compare regular-season box-score totals vs regular-season export totals

@@ -164,6 +164,8 @@ CREATE TABLE IF NOT EXISTS career_baseline_batting (
     hr INTEGER NOT NULL DEFAULT 0,
     rbi INTEGER NOT NULL DEFAULT 0,
     bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
     k INTEGER NOT NULL DEFAULT 0,
     sb INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (save_id, player_id, league_id),
@@ -182,6 +184,7 @@ CREATE TABLE IF NOT EXISTS career_baseline_pitching (
     sv INTEGER NOT NULL DEFAULT 0,
     outs INTEGER NOT NULL DEFAULT 0,
     h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
     er INTEGER NOT NULL DEFAULT 0,
     bb INTEGER NOT NULL DEFAULT 0,
     k INTEGER NOT NULL DEFAULT 0,
@@ -204,6 +207,8 @@ CREATE TABLE IF NOT EXISTS historical_seasons_batting (
     hr INTEGER NOT NULL DEFAULT 0,
     rbi INTEGER NOT NULL DEFAULT 0,
     bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
     k INTEGER NOT NULL DEFAULT 0,
     sb INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (save_id, player_id, league_id, season),
@@ -222,6 +227,7 @@ CREATE TABLE IF NOT EXISTS historical_seasons_pitching (
     sv INTEGER NOT NULL DEFAULT 0,
     outs INTEGER NOT NULL DEFAULT 0,
     h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
     er INTEGER NOT NULL DEFAULT 0,
     bb INTEGER NOT NULL DEFAULT 0,
     k INTEGER NOT NULL DEFAULT 0,
@@ -268,6 +274,7 @@ CREATE TABLE IF NOT EXISTS export_season_pitching (
     hld INTEGER NOT NULL DEFAULT 0,
     outs INTEGER NOT NULL DEFAULT 0,
     h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
     er INTEGER NOT NULL DEFAULT 0,
     bb INTEGER NOT NULL DEFAULT 0,
     hbp INTEGER NOT NULL DEFAULT 0,
@@ -399,8 +406,10 @@ CREATE INDEX IF NOT EXISTS idx_gb_save_season ON game_batting(save_id, league_id
 CREATE INDEX IF NOT EXISTS idx_gp_save_player ON game_pitching(save_id, player_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_gp_save_season ON game_pitching(save_id, league_id, season);
 CREATE INDEX IF NOT EXISTS idx_feats_save_type ON special_feats(save_id, feat_type, game_date);
+CREATE INDEX IF NOT EXISTS idx_feats_save_player ON special_feats(save_id, player_id, league_id);
 CREATE INDEX IF NOT EXISTS idx_events_save_type ON league_events(save_id, event_type, message_id);
 CREATE INDEX IF NOT EXISTS idx_milestones_save ON milestones_achieved(save_id, achieved_date);
+CREATE INDEX IF NOT EXISTS idx_milestones_save_player ON milestones_achieved(save_id, player_id, league_id);
 CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
 """
 
@@ -418,6 +427,10 @@ def init_db(db_path: Path = DB_PATH) -> None:
 
         # Safe migrations for existing databases
         _ensure_column(conn, "saves", "focus_team_id", "INTEGER")
+        _ensure_column(conn, "saves", "rollback_cutoff_date", "TEXT")
+        _ensure_column(conn, "saves", "rollback_cutoff_inclusive", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "saves", "rollback_cutoff_mtime", "REAL")
+        _ensure_column(conn, "games", "box_mtime", "REAL")
         _ensure_column(conn, "milestone_rules", "tier", "TEXT NOT NULL DEFAULT 'common'")
         _ensure_column(conn, "milestone_rules", "countdown_start", "INTEGER")
         _ensure_column(conn, "milestone_rules", "group_key", "TEXT")
@@ -431,15 +444,22 @@ def init_db(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, "game_batting", "hbp", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "game_batting", "sf", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "game_pitching", "hbp", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "career_baseline_batting", "hbp", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "career_baseline_batting", "sf", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "career_baseline_pitching", "hld", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "career_baseline_pitching", "r", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_batting", "doubles", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_batting", "triples", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "hbp", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "sf", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_batting", "k", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_pitching", "gs", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_pitching", "l", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_pitching", "h", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_pitching", "r", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_pitching", "er", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "historical_seasons_pitching", "bb", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "export_season_pitching", "r", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "games", "is_postseason", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "teams", "subleague", "TEXT")
         _ensure_column(conn, "historical_seasons_pitching", "hr", "INTEGER NOT NULL DEFAULT 0")

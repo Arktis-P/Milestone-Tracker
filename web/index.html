@@ -123,6 +123,7 @@
 
         <div class="sidebar-footer">
           <div class="db-meta-row"><span>세이브</span><span class="db-meta-val" id="metaSaveName">-</span></div>
+          <div class="db-meta-row"><span>세이브 저장일</span><span class="db-meta-val" id="metaWorldDate">-</span></div>
           <div class="db-meta-row"><span>인게임 최신</span><span class="db-meta-val" id="metaLatestActivity">-</span></div>
           <div class="db-meta-row"><span>최근 경기</span><span class="db-meta-val" id="metaLatestDate">-</span></div>
           <div class="db-meta-row"><span>최근 동기화</span><span class="db-meta-val" id="metaLastSynced">-</span></div>
@@ -135,6 +136,7 @@
       <main class="main-content">
         <!-- 1. DASHBOARD -->
         <section id="tab-dashboard" class="tab-panel active">
+          <div id="rollbackBanner" class="rollback-banner hidden"></div>
           <div id="seasonEndBanner" class="season-end-banner hidden"></div>
           <div class="kpi-strip" id="kpiGrid"></div>
 
@@ -674,6 +676,22 @@
               </div>
             </div>
 
+            <div class="panel" style="margin-bottom:8px;">
+              <div class="panel-head">
+                <h2>크래시 · 롤백 시점 복구</h2>
+                <span class="panel-meta" id="settingsRollbackMeta">세이브 상태 확인 중</span>
+              </div>
+              <div class="rule-form" style="gap:8px;justify-content:space-between;flex-wrap:wrap;">
+                <div id="settingsRollbackSummary" style="font-size:12px;color:var(--text-secondary);">
+                  게임 크래시로 OOTP 세이브가 이전 날짜로 되돌아간 경우, <code>world.dat</code> 기준일에 맞춰 미래 경기·마일스톤을 정리하고 유령 파일 재유입을 차단합니다.
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <button type="button" id="btnClearRollbackCutoff" class="btn btn-secondary hidden">차단 해제</button>
+                  <button type="button" id="btnOpenRollbackModal" class="btn btn-primary">시점 복구 열기</button>
+                </div>
+              </div>
+            </div>
+
             <div class="dash-grid">
               <div class="panel">
                 <div class="panel-head">
@@ -876,6 +894,47 @@
           <button type="button" id="btnCloseSetupGuideFoot" class="btn btn-primary">확인</button>
         </div>
       </div>
+    </div>
+  </div>
+
+  <!-- Crash Rollback Recovery Modal -->
+  <div id="rollbackModal" class="modal-backdrop hidden">
+    <div class="modal-box" style="max-width:560px;">
+      <div class="modal-head">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <h3>크래시 · 롤백 시점 복구</h3>
+          <span class="tag tag-warn">DB 시점 정리</span>
+        </div>
+        <button id="btnCloseRollbackModal" class="btn btn-xs btn-secondary">닫기</button>
+      </div>
+      <form id="rollbackForm">
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:10px;">
+          <div id="rollbackInfoBox" class="rollback-info-box"></div>
+          <div class="form-row" style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+            <label style="font-size:12px;font-weight:600;min-width:86px;">복구 기준일</label>
+            <input id="rollbackTargetDate" type="date" class="ctrl-input" required />
+            <button type="button" id="btnUseWorldDate" class="btn btn-xs btn-secondary">세이브 저장일 적용</button>
+          </div>
+          <label class="checkbox-label" style="font-size:12px;">
+            <input type="checkbox" id="rollbackIncludeDate" />
+            <span>기준일 당일 경기도 함께 삭제 <span id="rollbackIncludeHint" class="muted"></span></span>
+          </label>
+          <label class="checkbox-label" style="font-size:12px;">
+            <input type="checkbox" id="rollbackQuarantineFiles" />
+            <span>세이브 폴더의 유령 박스스코어·로그 파일도 격리 백업 폴더(<code>data/rollback_quarantine/</code>)로 이동</span>
+          </label>
+          <div id="rollbackImpactBox" class="rollback-impact-box"></div>
+          <div style="font-size:11.5px;color:var(--text-secondary);line-height:1.5;">
+            • 복구 시 이전 타임라인의 유령 파일은 <b>mtime 컷오프</b>로 자동 차단되어 다음 동기화 때 재유입되지 않습니다.<br />
+            • 게임을 다시 진행해 같은 날짜 경기가 새로 생성되면 최신 파일만 자동으로 정상 추적됩니다.<br />
+            • 완료된 이전 시즌 기록, 통산 기준선, 수동 입력 마일스톤은 유지됩니다.
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" id="btnCancelRollback" class="btn btn-secondary" style="margin-left:auto;">취소</button>
+          <button type="submit" id="btnExecuteRollback" class="btn btn-primary">기준일로 복구 실행</button>
+        </div>
+      </form>
     </div>
   </div>
 

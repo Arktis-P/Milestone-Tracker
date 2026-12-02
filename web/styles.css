@@ -2215,3 +2215,62 @@ code {
   align-items: center;
   gap: 4px;
 }
+
+/* ---------- Crash Rollback Banner & Modal ---------- */
+.rollback-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(217, 119, 6, 0.45);
+  background: rgba(217, 119, 6, 0.09);
+  font-size: 12px;
+  color: var(--text);
+}
+.rollback-banner.hidden {
+  display: none;
+}
+.rollback-banner-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.rollback-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.rollback-info-box {
+  padding: 9px 11px;
+  border-radius: var(--radius);
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+}
+.rollback-info-item {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+}
+.rollback-info-item span:first-child {
+  color: var(--text-secondary);
+}
+.rollback-info-item strong {
+  font-family: var(--mono);
+}
+.rollback-impact-box {
+  padding: 9px 11px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(217, 119, 6, 0.4);
+  background: rgba(217, 119, 6, 0.07);
+  font-size: 12px;
+  line-height: 1.5;
+}

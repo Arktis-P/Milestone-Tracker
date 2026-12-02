@@ -29,6 +29,41 @@ def _safe_int(val: str) -> int:
 
 RE_BAT_TEAM_MAP = re.compile(r"^//(\d+)\s*=>\s*.+\(.+=>\s*(\d+)\)\s*$")
 RE_PIT_TEAM_MAP = re.compile(r"^//.+=>\s*(\d+)\s*\(.+=>\s*(\d+)\)\s*$")
+_RE_HANGUL_ONLY = re.compile(r"^[가-힣]+$")
+_KR_SURNAMES = {
+    # Common 1-char Korean surnames (excludes Western 1-char surnames like '콴', '콜', '홀', '벨', '힐', '영', '리', '킴' handled carefully)
+    "김", "이", "박", "최", "정", "강", "조", "윤", "장", "임", "한", "오", "서", "신",
+    "권", "황", "안", "송", "류", "유", "전", "홍", "고", "문", "양", "손", "배", "백",
+    "허", "남", "심", "노", "하", "곽", "성", "차", "주", "우", "구", "나", "민", "진",
+    "지", "엄", "채", "원", "천", "방", "공", "현", "함", "변", "염", "여", "추", "도",
+    "소", "석", "선", "설", "마", "길", "연", "위", "표", "명", "기", "반", "라", "왕",
+    "금", "옥", "육", "인", "맹", "제", "모", "탁", "국", "어", "은", "편", "용", "예",
+    "경", "봉", "사", "부", "가", "복", "태", "목", "형", "계", "피", "두", "감", "음",
+    "빈", "동", "온", "호", "범", "좌", "팽", "승", "간", "상", "시", "갈", "단", "견",
+    # Compound 2-char Korean surnames
+    "남궁", "선우", "제갈", "황보", "사공", "독고", "서문",
+}
+
+
+def _format_player_name(first_name: str, last_name: str) -> str:
+    """
+    Formats (first_name, last_name) from OOTP import_export files.
+    - Korean player names (e.g. last='김', first='휘집') -> '김휘집'
+    - English & localized Western names (e.g. last='로메로', first='호세', last='콴', first='스티븐') -> '호세 로메로', '스티븐 콴'
+    """
+    fn = (first_name or "").strip()
+    ln = (last_name or "").strip()
+    if not fn:
+        return ln
+    if not ln:
+        return fn
+    if (
+        ln in _KR_SURNAMES
+        and _RE_HANGUL_ONLY.match(fn)
+        and 1 <= len(fn) <= 2
+    ):
+        return f"{ln}{fn}"
+    return f"{fn} {ln}"
 
 
 def parse_batting_export(
@@ -79,7 +114,7 @@ def parse_batting_export(
 
             pid = _safe_int(parts[0])
             year = _safe_int(parts[3])
-            full_name = f"{parts[2].strip()} {parts[1].strip()}".strip()
+            full_name = _format_player_name(parts[2], parts[1])
             if full_name:
                 names[pid] = full_name
 
@@ -96,7 +131,7 @@ def parse_batting_export(
             bb = _safe_int(parts[17])
             hbp = _safe_int(parts[18])
             k = _safe_int(parts[19])
-            sf = _safe_int(parts[22]) if len(parts) > 22 else 0
+            sf = _safe_int(parts[21]) if len(parts) > 21 else 0
 
             skey = (pid, league_id, year)
             if skey not in seasons:
@@ -130,7 +165,7 @@ def parse_batting_export(
                         "max_season": year,
                         "g": 0, "ab": 0, "r": 0, "h": 0,
                         "doubles": 0, "triples": 0, "hr": 0,
-                        "rbi": 0, "bb": 0, "k": 0, "sb": 0,
+                        "rbi": 0, "bb": 0, "hbp": 0, "sf": 0, "k": 0, "sb": 0,
                     }
                 brec = baselines[bkey]
                 if year > brec["max_season"]:
@@ -144,6 +179,8 @@ def parse_batting_export(
                 brec["hr"] += hr
                 brec["rbi"] += rbi
                 brec["bb"] += bb
+                brec["hbp"] += hbp
+                brec["sf"] += sf
                 brec["k"] += k
                 brec["sb"] += sb
 
@@ -197,7 +234,7 @@ def parse_pitching_export(
 
             pid = _safe_int(parts[0])
             year = _safe_int(parts[3])
-            full_name = f"{parts[2].strip()} {parts[1].strip()}".strip()
+            full_name = _format_player_name(parts[2], parts[1])
             if full_name:
                 names[pid] = full_name
 
@@ -208,6 +245,7 @@ def parse_pitching_export(
             sv = _safe_int(parts[9])
             outs = _ip_str_to_outs(parts[10])
             h = _safe_int(parts[11])
+            r = _safe_int(parts[12])
             er = _safe_int(parts[13])
             bb = _safe_int(parts[14])
             hbp = _safe_int(parts[15])
@@ -220,7 +258,7 @@ def parse_pitching_export(
                 seasons[skey] = {
                     "team_id": team_id,
                     "g": 0, "gs": 0, "w": 0, "l": 0, "sv": 0, "hld": 0,
-                    "outs": 0, "h": 0, "er": 0, "bb": 0, "hbp": 0, "k": 0, "hr": 0,
+                    "outs": 0, "h": 0, "r": 0, "er": 0, "bb": 0, "hbp": 0, "k": 0, "hr": 0,
                 }
             srec = seasons[skey]
             srec["team_id"] = team_id
@@ -232,6 +270,7 @@ def parse_pitching_export(
             srec["hld"] += hld
             srec["outs"] += outs
             srec["h"] += h
+            srec["r"] += r
             srec["er"] += er
             srec["bb"] += bb
             srec["hbp"] += hbp
@@ -244,7 +283,7 @@ def parse_pitching_export(
                     baselines[bkey] = {
                         "max_season": year,
                         "g": 0, "gs": 0, "w": 0, "l": 0, "sv": 0, "hld": 0,
-                        "outs": 0, "h": 0, "er": 0, "bb": 0, "k": 0, "hr": 0,
+                        "outs": 0, "h": 0, "r": 0, "er": 0, "bb": 0, "k": 0, "hr": 0,
                     }
                 brec = baselines[bkey]
                 if year > brec["max_season"]:
@@ -257,6 +296,7 @@ def parse_pitching_export(
                 brec["hld"] += hld
                 brec["outs"] += outs
                 brec["h"] += h
+                brec["r"] += r
                 brec["er"] += er
                 brec["bb"] += bb
                 brec["k"] += k
@@ -286,7 +326,7 @@ def parse_roster_names(exp_dir: Path) -> Dict[int, str]:
                     pid = int(parts[0].strip())
                     last_name = parts[5].strip()
                     first_name = parts[6].strip()
-                    full = f"{first_name} {last_name}".strip()
+                    full = _format_player_name(first_name, last_name)
                     if full:
                         names[pid] = full
         except OSError:

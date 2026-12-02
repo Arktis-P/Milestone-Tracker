@@ -2,42 +2,74 @@ import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-RE_INNING = re.compile(r"(Top|Bottom) of the (\d+)(?:st|nd|rd|th)", re.IGNORECASE)
-RE_PITCHING = re.compile(r'Pitching(?:\s+for[^:]+)?\s*:\s*[RL]HP\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>', re.IGNORECASE)
-RE_BATTING = re.compile(r'Batting:\s*[RLS]HB\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>', re.IGNORECASE)
-RE_PITCHING_SUB = re.compile(r'Pitching:\s*[RL]HP\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>', re.IGNORECASE)
+RE_INNING_EN = re.compile(r"(Top|Bottom) of the (\d+)(?:st|nd|rd|th)", re.IGNORECASE)
+RE_INNING_KO = re.compile(r"(\d+)회\s*(초|말)")
+RE_PITCHING = re.compile(
+    r'(?:Pitching(?:\s+for[^:]+)?|투구)\s*:\s*(?:[RL]HP|우투수|좌투수)\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>',
+    re.IGNORECASE,
+)
+RE_BATTING = re.compile(
+    r'(?:Batting|Pinch Hitting|타격|대타\s*출전)\s*:\s*(?:[RLS]HB|우타자|좌타자|양타자)\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>',
+    re.IGNORECASE,
+)
+RE_PITCHING_SUB = re.compile(
+    r'(?:Pitching|피칭)\s*:\s*(?:[RL]HP|우투수|좌투수)\s*<a[^>]*player_(\d+)\.html"[^>]*>([^<]+)</a>',
+    re.IGNORECASE,
+)
 
-RE_HR = re.compile(r"\bHOME RUN\b", re.IGNORECASE)
-RE_TRIPLE = re.compile(r"\bTRIPLE\b", re.IGNORECASE)
-RE_DOUBLE = re.compile(r"\bDOUBLE\b", re.IGNORECASE)
-RE_SINGLE = re.compile(r"\bSINGLE\b", re.IGNORECASE)
-RE_WALK = re.compile(r"\bBase on Balls\b|\bIntentional Walk\b", re.IGNORECASE)
-RE_HBP = re.compile(r"\bHit by Pitch\b", re.IGNORECASE)
-RE_SAC = re.compile(r"\bSac(?:rifice)?\s+(?:Fly|Bunt)\b|\bSac\s+Fly\b|\bSac\s+Bunt\b", re.IGNORECASE)
-RE_CI = re.compile(r"Catchers? interference", re.IGNORECASE)
-RE_STRIKEOUT = re.compile(r"\bStrikes out\b", re.IGNORECASE)
-RE_STEAL = re.compile(r"\bsteals\s+(?:2nd|3rd|home)\b", re.IGNORECASE)
-RE_SCORES = re.compile(r"\bscores\b", re.IGNORECASE)
+RE_HR = re.compile(r"\bHOME RUN\b|홈런", re.IGNORECASE)
+RE_TRIPLE = re.compile(r"\bTRIPLE\b|3루타", re.IGNORECASE)
+RE_DOUBLE = re.compile(r"\bDOUBLE\b|2루타", re.IGNORECASE)
+RE_SINGLE = re.compile(
+    r"\bSINGLE\b|1루타|희생\s*번트[^\n]*(?:타자\s*세이프|세이프!)|\bSac(?:rifice)?\s+Bunt[^\n]*batter\s+SAFE",
+    re.IGNORECASE,
+)
+RE_WALK = re.compile(r"\bBase on Balls\b|\bIntentional Walk\b|볼넷|고의사구", re.IGNORECASE)
+RE_HBP = re.compile(r"\bHit by Pitch\b|몸에\s*맞는\s*공", re.IGNORECASE)
+RE_SAC = re.compile(
+    r"\bSac(?:rifice)?\s+(?:Fly|Bunt)\b|\bSac\s+Fly\b|\bSac\s+Bunt\b|희생\s*(?:번트|플라이|타)",
+    re.IGNORECASE,
+)
+RE_CI = re.compile(r"Catchers? interference|타격\s*방해", re.IGNORECASE)
+RE_STRIKEOUT = re.compile(r"\bStrikes out\b|삼진", re.IGNORECASE)
+RE_STEAL = re.compile(
+    r"\bsteals\s+(?:2nd|3rd|home)\b|(?:2루|3루|홈)\s*도루합니다|(?:2루|3루|홈)\s*도루\s*\(",
+    re.IGNORECASE,
+)
+RE_SCORES = re.compile(r"\bscores\b|득점", re.IGNORECASE)
 RE_PITCH_LINE = re.compile(r"^\[%N\]\s*(\d+-\d+):\s*(.+)$")
 RE_PA_OUT = re.compile(
-    r"\b(?:Strikes out|Fly out|Ground out|Line out|Pop out|Grounds into|Reaches on|Fielder's choice|Bunt groundout|Bunt popout|Out on)\b",
+    r"\b(?:Strikes out|Fly out|Ground out|Line out|Pop out|Grounds into|Reaches on|Fielder's choice|Bunt groundout|Bunt popout|Out on)\b|"
+    r"(?:땅볼\s*아웃|플라이\s*아웃|플라이아웃|라인\s*아웃|팝\s*아웃|병살타|야수\s*선택|실책\s*출루|번트\s*(?:땅볼|팝|플라이)?\s*아웃)",
     re.IGNORECASE,
 )
 
 
-def _format_inning_ko(half: str, num: str) -> str:
-    return f"{num}회{'초' if half.lower() == 'top' else '말'}"
+def _parse_inning(line: str) -> Optional[Tuple[str, int, str]]:
+    """Returns (half_en, inning_num, inning_ko) from English or Korean [%T] line."""
+    m_en = RE_INNING_EN.search(line)
+    if m_en:
+        half = m_en.group(1).lower()
+        num = int(m_en.group(2))
+        return half, num, f"{num}회{'초' if half == 'top' else '말'}"
+    m_ko = RE_INNING_KO.search(line)
+    if m_ko:
+        num = int(m_ko.group(1))
+        half_ko = m_ko.group(2)
+        half = "top" if half_ko == "초" else "bottom"
+        return half, num, f"{num}회{half_ko}"
+    return None
 
 
 def _describe_hr(line: str) -> str:
     low = line.lower()
-    if "grand slam" in low:
+    if "grand slam" in low or "만루" in line:
         return "만루 홈런"
-    if "3-run" in low or "three-run" in low:
+    if "3-run" in low or "three-run" in low or "쓰리런" in line or "3점" in line:
         return "3점 홈런"
-    if "2-run" in low or "two-run" in low:
+    if "2-run" in low or "two-run" in low or "투런" in line or "2점" in line:
         return "2점 홈런"
-    if "solo" in low:
+    if "solo" in low or "솔로" in line:
         return "솔로 홈런"
     return "홈런"
 
@@ -77,9 +109,9 @@ def extract_milestone_play_context(
 
     for idx, line in enumerate(lines):
         if line.startswith("[%T]"):
-            m_inn = RE_INNING.search(line)
-            if m_inn:
-                inning_ko = _format_inning_ko(m_inn.group(1), m_inn.group(2))
+            inn_info = _parse_inning(line)
+            if inn_info:
+                inning_ko = inn_info[2]
             m_p = RE_PITCHING.search(line)
             if m_p:
                 cur_pitcher_id = int(m_p.group(1))
@@ -105,8 +137,8 @@ def extract_milestone_play_context(
         if stat_type == "batting" and cur_batter_id == player_id:
             desc = None
             if stat_key == "hr" and RE_HR.search(line):
-                # Peek next 3 lines to count runners scoring if not explicitly stated
-                next_block = " ".join(lines[idx : idx + 5])
+                # Peek next [%N] lines to count runners scoring if not explicitly stated
+                next_block = " ".join(l for l in lines[idx : idx + 6] if l.startswith("[%N]"))
                 scores_cnt = len(RE_SCORES.findall(next_block))
                 if scores_cnt >= 3:
                     desc = "만루 홈런"
@@ -151,7 +183,7 @@ def extract_milestone_play_context(
             if stat_key == "k" and RE_STRIKEOUT.search(line):
                 count += 1
                 if count >= nth:
-                    kind = "루킹 삼진" if "looking" in line.lower() else "헛스윙 삼진"
+                    kind = "루킹 삼진" if ("looking" in line.lower() or "루킹" in line) else "헛스윙 삼진"
                     ctx = f"{inning_ko} {{opp}} 상대로 {kind}".strip() if cur_batter_name else f"{inning_ko} {kind}".strip()
                     return cur_batter_id, cur_batter_name, ctx
 
@@ -262,11 +294,9 @@ def parse_game_log_summary(
         if line.startswith("[%T]"):
             if inning_num > 0:
                 _flush_half_inning()
-            m_inn = RE_INNING.search(line)
-            if m_inn:
-                half = m_inn.group(1).lower()
-                inning_num = int(m_inn.group(2))
-                inning_ko = _format_inning_ko(half, m_inn.group(2))
+            inn_info = _parse_inning(line)
+            if inn_info:
+                half, inning_num, inning_ko = inn_info
                 bat_team_id = away_team_id if half == "top" else home_team_id
                 pit_team_id = home_team_id if half == "top" else away_team_id
             m_p = RE_PITCHING.search(line)
@@ -307,9 +337,9 @@ def parse_game_log_summary(
             body = mp.group(2)
 
             if RE_HR.search(body):
-                next_block = " ".join(lines[idx : idx + 6])
+                next_block = " ".join(l for l in lines[idx : idx + 6] if l.startswith("[%N]"))
                 scores_cnt = len(RE_SCORES.findall(next_block))
-                is_gs = scores_cnt >= 3 or ("grand slam" in body.lower())
+                is_gs = scores_cnt >= 3 or ("grand slam" in body.lower()) or ("만루" in body)
                 if is_gs and cur_batter_id is not None:
                     grand_slams.append({
                         "player_id": cur_batter_id,
@@ -359,7 +389,7 @@ def parse_game_log_summary(
                     batter_pa.setdefault(str(cur_batter_id), []).append("H")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
-                    next_block = " ".join(lines[idx : idx + 5])
+                    next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
                     if RE_SCORES.search(next_block):
                         last_bot_score_play = {
                             "kind": "hit",
@@ -379,7 +409,7 @@ def parse_game_log_summary(
                     batter_pa.setdefault(str(cur_batter_id), []).append("W")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
-                    next_block = " ".join(lines[idx : idx + 5])
+                    next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
                     if RE_SCORES.search(next_block):
                         wdesc = "밀어내기 볼넷" if RE_WALK.search(body) else (
                             "밀어내기 사구" if RE_HBP.search(body) else (
@@ -412,7 +442,7 @@ def parse_game_log_summary(
                     batter_pa.setdefault(str(cur_batter_id), []).append("O")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
-                    next_block = " ".join(lines[idx : idx + 5])
+                    next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
                     if RE_SCORES.search(next_block):
                         last_bot_score_play = {
                             "kind": "other",

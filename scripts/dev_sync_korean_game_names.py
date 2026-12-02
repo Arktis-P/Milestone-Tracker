@@ -44,6 +44,7 @@ from app.localization import (  # noqa: E402
     reload_curated_cache,
     sync_localization_from_db,
 )
+from app.parsers.exports import _format_player_name  # noqa: E402
 
 RE_PLAYER_LINK = re.compile(
     r'href="\.\./players/player_(\d+)\.html"[^>]*>([^<]+)</a>',
@@ -74,18 +75,7 @@ def _format_kr_export_name(first_name: str, last_name: str, order: str = "auto")
         return f"{ln} {fn}"
     if order == "last_first_nospace":
         return f"{ln}{fn}"
-
-    # auto heuristic:
-    # - 1-char Hangul surname + 1~3-char Hangul given name -> "김하성" (no space)
-    if (
-        len(ln) == 1
-        and 1 <= len(fn) <= 3
-        and contains_hangul(ln)
-        and contains_hangul(fn)
-        and " " not in fn
-    ):
-        return f"{ln}{fn}"
-    return f"{fn} {ln}"
+    return _format_player_name(fn, ln)
 
 
 def _extract_names_from_export_dir(

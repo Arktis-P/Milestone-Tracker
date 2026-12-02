@@ -419,6 +419,12 @@ async function refreshStatus() {
   document.getElementById("navCntEvents").textContent = (c.events ?? 0).toLocaleString();
 
   document.getElementById("metaSaveName").textContent = st.active_save ? st.active_save.name : "-";
+  const worldEl = document.getElementById("metaWorldDate");
+  if (worldEl) {
+    const rb = st.rollback_status;
+    worldEl.textContent = rb && rb.world_date ? rb.world_date : "-";
+    worldEl.title = rb && rb.saved_at ? `마지막 정상 저장: ${rb.saved_at}` : "world.dat 저장일";
+  }
   const actEl = document.getElementById("metaLatestActivity");
   if (actEl) {
     const actDate = c.global_latest_activity_date || c.latest_activity_date || "-";
@@ -434,6 +440,7 @@ async function refreshStatus() {
   document.getElementById("metaBaseline").textContent = c.has_baseline ? "적용됨" : "박스스코어만";
   document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
   state.lastSyncSignature = `${lastSyncedIso || ""}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
+  renderRollbackUI(st.rollback_status);
   updateScopeUI();
 }
 
@@ -713,12 +720,17 @@ async function loadMilestones() {
 }
 
 /* ---------- 3. Players DB ---------- */
+let _playersReqSeq = 0;
 async function loadPlayers() {
+  const reqSeq = ++_playersReqSeq;
   const q = document.getElementById("playerSearch").value.trim();
   const retiredOnly = document.getElementById("retiredOnlyCheck").checked;
+  const countEl = document.getElementById("playersRowCount");
+  if (countEl) countEl.textContent = "검색 중...";
   const data = await api("/api/players" + activeScopeParams({ q, retired_only: retiredOnly ? "true" : "", limit: 200 }));
+  if (reqSeq !== _playersReqSeq) return;
 
-  document.getElementById("playersRowCount").textContent = `${data.players.length} rows`;
+  if (countEl) countEl.textContent = `${data.players.length} rows`;
 
   document.getElementById("playersBody").innerHTML = data.players.length
     ? data.players.map((p) => `
@@ -772,64 +784,108 @@ async function openPlayer(playerId) {
       </div>
     `;
 
+    const fmtRate3 = (v) => {
+      if (v === null || v === undefined || Number.isNaN(v)) return "-";
+      const s = v.toFixed(3);
+      return v >= 0 && v < 1 ? s.slice(1) : s;
+    };
+    const fmtRate2 = (v) => {
+      if (v === null || v === undefined || Number.isNaN(v)) return "-";
+      if (!Number.isFinite(v)) return "∞";
+      return v.toFixed(2);
+    };
+    const calcBatRates = (r) => {
+      const ab = r.ab || 0, h = r.h || 0, d2 = r.doubles || 0, d3 = r.triples || 0, hr = r.hr || 0;
+      const bb = r.bb || 0, hbp = r.hbp || 0, sf = r.sf || 0;
+      const avg = ab > 0 ? h / ab : null;
+      const obpDen = ab + bb + hbp + sf;
+      const obp = obpDen > 0 ? (h + bb + hbp) / obpDen : null;
+      const tb = h + d2 + 2 * d3 + 3 * hr;
+      const slg = ab > 0 ? tb / ab : null;
+      const ops = obp !== null && slg !== null ? obp + slg : null;
+      return { avg, obp, slg, ops, hbp, sf };
+    };
+    const calcPitRates = (r) => {
+      const outs = r.outs || 0, h = r.h || 0, er = r.er || 0, bb = r.bb || 0, k = r.k || 0;
+      const era = outs > 0 ? (er * 27) / outs : (er > 0 ? Infinity : null);
+      const whip = outs > 0 ? ((h + bb) * 3) / outs : ((h + bb) > 0 ? Infinity : null);
+      const k9 = outs > 0 ? (k * 27) / outs : null;
+      const kbb = bb > 0 ? k / bb : (k > 0 ? Infinity : null);
+      return { era, whip, k9, kbb };
+    };
+    const renderBatRow = (labelHtml, r, cls = "") => {
+      const rt = calcBatRates(r);
+      const obpTip = `HBP ${rt.hbp} · SF ${rt.sf}`;
+      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.ab ?? 0}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.doubles ?? 0}</td><td class="num">${r.triples ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.rbi ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num">${r.sb ?? 0}</td><td class="num">${fmtRate3(rt.avg)}</td><td class="num" title="${obpTip}">${fmtRate3(rt.obp)}</td><td class="num">${fmtRate3(rt.slg)}</td><td class="num"><b>${fmtRate3(rt.ops)}</b></td></tr>`;
+    };
+    const renderPitRow = (labelHtml, r, cls = "") => {
+      const rt = calcPitRates(r);
+      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.gs ?? 0}</td><td class="num">${r.w ?? 0}</td><td class="num">${r.l ?? 0}</td><td class="num">${r.sv ?? 0}</td><td class="num">${formatIP(r.outs ?? 0)}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.er ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num"><b>${fmtRate2(rt.era)}</b></td><td class="num">${fmtRate2(rt.whip)}</td><td class="num">${fmtRate2(rt.k9)}</td><td class="num">${fmtRate2(rt.kbb)}</td></tr>`;
+    };
+    const sumObj = (rows, keys) => {
+      const out = {};
+      for (const k of keys) out[k] = rows.reduce((a, r) => a + (r[k] || 0), 0);
+      return out;
+    };
+    const BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th></tr></thead>`;
+    const PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th></tr></thead>`;
+    const BAT_KEYS = ["g", "ab", "h", "doubles", "triples", "hr", "rbi", "r", "bb", "hbp", "sf", "k", "sb"];
+    const PIT_KEYS = ["g", "gs", "w", "l", "sv", "outs", "h", "r", "er", "hr", "bb", "k"];
+
     if (d.batting_seasons.length || baseBat) {
       const hasHistBat = d.batting_seasons.some((s) => s.source === "history");
-      html += `<div class="detail-section"><h4>타격 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">SB</th></tr></thead><tbody>`;
+      html += `<div class="detail-section"><h4>타격 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table">${BAT_THEAD}<tbody>`;
       for (const s of d.batting_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
-        html += `<tr${cls}><td class="mono">${s.source === "history" ? s.season : `<b>${s.season}</b>`}</td><td class="num">${s.g}</td><td class="num">${s.ab}</td><td class="num">${s.h}</td><td class="num">${s.doubles}</td><td class="num">${s.triples}</td><td class="num">${s.hr}</td><td class="num">${s.rbi}</td><td class="num">${s.r}</td><td class="num">${s.bb ?? 0}</td><td class="num">${s.sb}</td></tr>`;
+        html += renderBatRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls);
       }
       if (!hasHistBat && baseBat) {
-        html += `<tr class="baseline-row"><td class="mono">~${baseBat.max_season}</td><td class="num">${baseBat.g}</td><td class="num">${baseBat.ab}</td><td class="num">${baseBat.h}</td><td class="num">${baseBat.doubles}</td><td class="num">${baseBat.triples}</td><td class="num">${baseBat.hr}</td><td class="num">${baseBat.rbi}</td><td class="num">${baseBat.r}</td><td class="num">${baseBat.bb ?? 0}</td><td class="num">${baseBat.sb}</td></tr>`;
+        html += renderBatRow(`~${baseBat.max_season}`, baseBat, ' class="baseline-row"');
       }
       if (d.batting_seasons.length > 1 || (!hasHistBat && baseBat && d.batting_seasons.length)) {
         const rowsForSum = hasHistBat ? d.batting_seasons : [...d.batting_seasons, ...(baseBat ? [baseBat] : [])];
-        const sum = (k) => rowsForSum.reduce((a, r) => a + (r[k] || 0), 0);
-        html += `<tr class="total-row"><td class="mono"><b>통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("ab")}</td><td class="num">${sum("h")}</td><td class="num">${sum("doubles")}</td><td class="num">${sum("triples")}</td><td class="num">${sum("hr")}</td><td class="num">${sum("rbi")}</td><td class="num">${sum("r")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("sb")}</td></tr>`;
+        html += renderBatRow("<b>통산</b>", sumObj(rowsForSum, BAT_KEYS), ' class="total-row"');
       }
       html += `</tbody></table></div></div>`;
     }
 
     if (d.pitching_seasons.length || basePit) {
       const hasHistPit = d.pitching_seasons.some((s) => s.source === "history");
-      html += `<div class="detail-section"><h4>투구 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">K</th><th class="num">BB</th><th class="num">ER</th></tr></thead><tbody>`;
+      html += `<div class="detail-section"><h4>투구 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table">${PIT_THEAD}<tbody>`;
       for (const s of d.pitching_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
-        html += `<tr${cls}><td class="mono">${s.source === "history" ? s.season : `<b>${s.season}</b>`}</td><td class="num">${s.g}</td><td class="num">${s.gs}</td><td class="num">${s.w}</td><td class="num">${s.l}</td><td class="num">${s.sv}</td><td class="num">${formatIP(s.outs)}</td><td class="num">${s.k}</td><td class="num">${s.bb}</td><td class="num">${s.er}</td></tr>`;
+        html += renderPitRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls);
       }
       if (!hasHistPit && basePit) {
-        html += `<tr class="baseline-row"><td class="mono">~${basePit.max_season}</td><td class="num">${basePit.g}</td><td class="num">${basePit.gs}</td><td class="num">${basePit.w}</td><td class="num">${basePit.l}</td><td class="num">${basePit.sv}</td><td class="num">${formatIP(basePit.outs)}</td><td class="num">${basePit.k}</td><td class="num">${basePit.bb}</td><td class="num">${basePit.er}</td></tr>`;
+        html += renderPitRow(`~${basePit.max_season}`, basePit, ' class="baseline-row"');
       }
       if (d.pitching_seasons.length > 1 || (!hasHistPit && basePit && d.pitching_seasons.length)) {
         const rowsForSum = hasHistPit ? d.pitching_seasons : [...d.pitching_seasons, ...(basePit ? [basePit] : [])];
-        const sum = (k) => rowsForSum.reduce((a, r) => a + (r[k] || 0), 0);
-        html += `<tr class="total-row"><td class="mono"><b>통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("gs")}</td><td class="num">${sum("w")}</td><td class="num">${sum("l")}</td><td class="num">${sum("sv")}</td><td class="num">${formatIP(sum("outs"))}</td><td class="num">${sum("k")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("er")}</td></tr>`;
+        html += renderPitRow("<b>통산</b>", sumObj(rowsForSum, PIT_KEYS), ' class="total-row"');
       }
       html += `</tbody></table></div></div>`;
     }
 
     if (d.ps_batting_seasons && d.ps_batting_seasons.length) {
       const psBat = d.ps_batting_seasons;
-      html += `<div class="detail-section"><h4>포스트시즌 타격 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">SB</th></tr></thead><tbody>`;
+      html += `<div class="detail-section"><h4>포스트시즌 타격 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${BAT_THEAD}<tbody>`;
       for (const s of psBat) {
-        html += `<tr><td class="mono"><b>${s.season}</b></td><td class="num">${s.g}</td><td class="num">${s.ab}</td><td class="num">${s.h}</td><td class="num">${s.doubles}</td><td class="num">${s.triples}</td><td class="num">${s.hr}</td><td class="num">${s.rbi}</td><td class="num">${s.r}</td><td class="num">${s.bb ?? 0}</td><td class="num">${s.sb}</td></tr>`;
+        html += renderBatRow(`<b>${s.season}</b>`, s);
       }
       if (psBat.length > 1) {
-        const sum = (k) => psBat.reduce((a, r) => a + (r[k] || 0), 0);
-        html += `<tr class="total-row"><td class="mono"><b>PS 통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("ab")}</td><td class="num">${sum("h")}</td><td class="num">${sum("doubles")}</td><td class="num">${sum("triples")}</td><td class="num">${sum("hr")}</td><td class="num">${sum("rbi")}</td><td class="num">${sum("r")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("sb")}</td></tr>`;
+        html += renderBatRow("<b>PS 통산</b>", sumObj(psBat, BAT_KEYS), ' class="total-row"');
       }
       html += `</tbody></table></div></div>`;
     }
 
     if (d.ps_pitching_seasons && d.ps_pitching_seasons.length) {
       const psPit = d.ps_pitching_seasons;
-      html += `<div class="detail-section"><h4>포스트시즌 투구 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table"><thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">K</th><th class="num">BB</th><th class="num">ER</th></tr></thead><tbody>`;
+      html += `<div class="detail-section"><h4>포스트시즌 투구 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${PIT_THEAD}<tbody>`;
       for (const s of psPit) {
-        html += `<tr><td class="mono"><b>${s.season}</b></td><td class="num">${s.g}</td><td class="num">${s.gs}</td><td class="num">${s.w}</td><td class="num">${s.l}</td><td class="num">${s.sv}</td><td class="num">${formatIP(s.outs)}</td><td class="num">${s.k}</td><td class="num">${s.bb}</td><td class="num">${s.er}</td></tr>`;
+        html += renderPitRow(`<b>${s.season}</b>`, s);
       }
       if (psPit.length > 1) {
-        const sum = (k) => psPit.reduce((a, r) => a + (r[k] || 0), 0);
-        html += `<tr class="total-row"><td class="mono"><b>PS 통산</b></td><td class="num">${sum("g")}</td><td class="num">${sum("gs")}</td><td class="num">${sum("w")}</td><td class="num">${sum("l")}</td><td class="num">${sum("sv")}</td><td class="num">${formatIP(sum("outs"))}</td><td class="num">${sum("k")}</td><td class="num">${sum("bb")}</td><td class="num">${sum("er")}</td></tr>`;
+        html += renderPitRow("<b>PS 통산</b>", sumObj(psPit, PIT_KEYS), ' class="total-row"');
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1395,44 +1451,57 @@ function renderAlmanacCategory(cat) {
       </div>`;
   };
 
+  const awardNames = data.award_names || {};
+
   /* 1. 주요 개인상 (MVP · 사이영상/최고투수상 · 신인왕 · 최고구원투수상) */
   if (cat === "major_awards") {
     const byYr = cats.major_awards || {};
     const html = subleagues.map((sub) => {
+      const subNames = awardNames[sub] || {};
       const cols = sub === "KBO"
         ? [
-            { key: "MVP", label: "MVP" },
-            { key: "최고 투수", label: "최고 투수상" },
-            { key: "신인왕", label: "신인왕" },
-            { key: "최고 구원", label: "최고 구원투수상" },
+            { key: "MVP", label: subNames.mvp || "MVP" },
+            { key: "최고 투수", label: subNames.pitcher || "최고 투수상" },
+            { key: "신인왕", label: subNames.rookie || "신인왕" },
+            { key: "최고 구원", label: subNames.reliever || "최고 구원투수상" },
           ]
         : [
-            { key: "MVP", label: "MVP" },
-            { key: "사이영", label: "사이영상" },
-            { key: "신인왕", label: "신인왕" },
-            { key: "최고 구원", label: "최고 구원투수상" },
+            { key: "MVP", label: subNames.mvp || "MVP" },
+            { key: "사이영", label: subNames.pitcher || "사이영상" },
+            { key: "신인왕", label: subNames.rookie || "신인왕" },
+            { key: "최고 구원", label: subNames.reliever || "최고 구원투수상" },
           ];
       return buildMatrixSection(`${sub} 주요 개인상`, cols, (yr, key) => {
         const list = byYr[String(yr)] || [];
         return list.filter((a) => (a.label || "").startsWith(sub + " ") && (a.label || "").includes(key));
       }, "수상 부문");
     }).join("");
-    bodyEl.innerHTML = html;
+    const hofTitle = isKbo ? "KBO 명예의 전당" : (isMlb ? "MLB 명예의 전당" : "명예의 전당");
+    const hofBlock = buildMatrixSection(
+      `${hofTitle} 헌액`,
+      [{ key: "명예의 전당", label: "헌액 선수" }],
+      (yr, key) => (byYr[String(yr)] || []).filter((a) => (a.label || "").includes(key)),
+      "구분"
+    );
+    bodyEl.innerHTML = html + hofBlock;
     return;
   }
 
-  /* 2. 포지션별 수상 (플래티넘 스틱 / 그레이트 글러브) */
+  /* 2. 포지션별 수상 (플래티넘 스틱 / 그레이트 글러브·골든 글러브 등 자동 감지) */
   if (cat === "pos_awards") {
     const byYr = cats.pos_awards || {};
     const stickPositions = ["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"].map((p) => ({ key: p, label: p }));
     const glovePositions = ["P", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF"].map((p) => ({ key: p, label: p }));
     const blocks = [];
     for (const sub of subleagues) {
-      blocks.push(buildMatrixSection(`${sub} 플래티넘 스틱 (포지션별 타격상)`, stickPositions, (yr, pos) => {
+      const subNames = awardNames[sub] || {};
+      const offTitle = subNames.pos_offense || "플래티넘 스틱";
+      const defTitle = subNames.pos_defense || "그레이트 글러브";
+      blocks.push(buildMatrixSection(`${sub} ${offTitle} (포지션별 타격상)`, stickPositions, (yr, pos) => {
         const list = byYr[String(yr)] || [];
         return list.filter((a) => (a.label || "").startsWith(sub + " 플래티넘 스틱") && (a.label || "").includes(`(${pos})`));
       }, "포지션"));
-      blocks.push(buildMatrixSection(`${sub} 그레이트 글러브 (포지션별 수비상)`, glovePositions, (yr, pos) => {
+      blocks.push(buildMatrixSection(`${sub} ${defTitle} (포지션별 수비상)`, glovePositions, (yr, pos) => {
         const list = byYr[String(yr)] || [];
         return list.filter((a) => (a.label || "").startsWith(sub + " 그레이트 글러브") && (a.label || "").includes(`(${pos})`));
       }, "포지션"));
@@ -2547,6 +2616,207 @@ function closeGuideLightbox() {
   const modal = document.getElementById("guideLightboxModal");
   if (modal) modal.classList.add("hidden");
 }
+
+/* ---------- Crash Rollback Recovery ---------- */
+let _latestRollbackStatus = null;
+
+function renderRollbackUI(rb) {
+  _latestRollbackStatus = rb || null;
+  const banner = document.getElementById("rollbackBanner");
+  const metaEl = document.getElementById("settingsRollbackMeta");
+  const sumEl = document.getElementById("settingsRollbackSummary");
+  const clearBtn = document.getElementById("btnClearRollbackCutoff");
+
+  if (!rb) {
+    if (banner) banner.classList.add("hidden");
+    return;
+  }
+
+  const recImp = rb.include_world_date_recommended ? rb.impact_inclusive : rb.impact_after;
+  const aheadGames = recImp ? recImp.games : 0;
+
+  if (banner) {
+    if (rb.needs_attention && aheadGames > 0) {
+      banner.classList.remove("hidden");
+      const dayNote = rb.include_world_date_recommended
+        ? ` (${esc(rb.world_date)} 당일 미저장 경기 포함)`
+        : "";
+      banner.innerHTML = `
+        <div class="rollback-banner-text">
+          <span class="tag tag-warn">미저장 / 롤백 감지</span>
+          <span>
+            세이브 저장일 <b>${esc(rb.world_date)}</b>보다 앞선 기록이 DB에 있습니다:
+            <b>${aheadGames.toLocaleString()}경기</b> (~${esc(rb.db_max_game_date)})${dayNote}.
+            정상 플레이 중이라면 그대로 두고, <b>크래시로 롤백</b>됐다면 복구하세요.
+          </span>
+        </div>
+        <div class="rollback-banner-actions">
+          <button type="button" class="btn btn-xs btn-primary" id="btnBannerOpenRollback">크래시 복구...</button>
+        </div>
+      `;
+      const bBtn = document.getElementById("btnBannerOpenRollback");
+      if (bBtn) bBtn.addEventListener("click", openRollbackModal);
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  if (metaEl) {
+    if (rb.world_date) {
+      metaEl.textContent = `세이브 저장일: ${rb.world_date} · DB 최신: ${rb.db_max_game_date || "-"}`;
+    } else {
+      metaEl.textContent = "world.dat 미감지";
+    }
+  }
+  if (sumEl) {
+    const parts = [];
+    if (rb.world_date) {
+      parts.push(`마지막 정상 저장: <b>${esc(rb.world_date)}</b>${rb.saved_at ? ` (${esc(rb.saved_at)})` : ""}`);
+    }
+    if (rb.autosave_date) {
+      parts.push(`자동저장 백업: <code>${esc(rb.autosave_date)}</code>`);
+    }
+    if (rb.active_cutoff && rb.active_cutoff.date) {
+      const opLabel = rb.active_cutoff.inclusive ? "이후(당일 포함)" : "이후";
+      parts.push(`<span class="tag tag-accent">유령 파일 차단 활성: ${esc(rb.active_cutoff.date)} ${opLabel}</span>`);
+    }
+    sumEl.innerHTML = parts.length
+      ? parts.join(" · ")
+      : "게임 크래시로 OOTP 세이브가 이전 날짜로 되돌아간 경우, 기준일에 맞춰 미래 경기·마일스톤을 정리합니다.";
+  }
+  if (clearBtn) {
+    clearBtn.classList.toggle("hidden", !(rb.active_cutoff && rb.active_cutoff.date));
+  }
+}
+
+function updateRollbackModalImpact() {
+  const box = document.getElementById("rollbackImpactBox");
+  const targetInput = document.getElementById("rollbackTargetDate");
+  const incCheck = document.getElementById("rollbackIncludeDate");
+  if (!box || !_latestRollbackStatus) return;
+
+  const rb = _latestRollbackStatus;
+  const targetDate = targetInput ? targetInput.value : "";
+  const inclusive = incCheck ? incCheck.checked : false;
+  const rangeLabel = inclusive ? `${targetDate} 포함 이후` : `${targetDate} 다음 날부터`;
+
+  if (rb.world_date && targetDate === rb.world_date) {
+    const imp = inclusive ? rb.impact_inclusive : rb.impact_after;
+    if (imp) {
+      box.innerHTML = `
+        <b>삭제 예정 (${esc(rangeLabel)}):</b><br />
+        경기 <b>${imp.games.toLocaleString()}건</b> · 진기록 <b>${imp.feats.toLocaleString()}건</b> ·
+        마일스톤 <b>${imp.milestones.toLocaleString()}건</b> · 리그 소식 <b>${imp.events.toLocaleString()}건</b>
+        ${imp.export_season_rows > 0 ? ` · 해당 시즌 스탯 스냅샷 <b>${imp.export_season_rows.toLocaleString()}행</b>` : ""}
+      `;
+      return;
+    }
+  }
+  box.innerHTML = `<b>복구 범위:</b> <code>${esc(rangeLabel)}</code>의 경기·진기록·마일스톤·리그 소식을 정리하고 마일스톤을 재계산합니다.`;
+}
+
+async function openRollbackModal() {
+  const modal = document.getElementById("rollbackModal");
+  if (!modal) return;
+  try {
+    const rb = await api("/api/rollback/status");
+    renderRollbackUI(rb);
+
+    const infoBox = document.getElementById("rollbackInfoBox");
+    if (infoBox) {
+      infoBox.innerHTML = `
+        <div class="rollback-info-item"><span>세이브 저장일 (world.dat)</span><strong>${esc(rb.world_date || "-")}</strong></div>
+        <div class="rollback-info-item"><span>마지막 정상 저장 시각</span><strong>${esc(rb.saved_at || "-")}</strong></div>
+        <div class="rollback-info-item"><span>트래커 DB 최신 경기일</span><strong>${esc(rb.db_max_game_date || "-")}</strong></div>
+        <div class="rollback-info-item"><span>자동저장 백업일</span><strong>${esc(rb.autosave_date || "-")}</strong></div>
+      `;
+    }
+
+    const targetInput = document.getElementById("rollbackTargetDate");
+    const incCheck = document.getElementById("rollbackIncludeDate");
+    const incHint = document.getElementById("rollbackIncludeHint");
+    const qCheck = document.getElementById("rollbackQuarantineFiles");
+
+    if (targetInput) targetInput.value = rb.world_date || rb.db_max_game_date || "";
+    if (incCheck) incCheck.checked = Boolean(rb.include_world_date_recommended);
+    if (incHint) {
+      incHint.textContent = rb.include_world_date_recommended
+        ? "(권장: 저장 시각 이후에 치러진 당일 경기 감지됨)"
+        : "(저장 전 이미 완료된 당일 경기는 유지)";
+    }
+    if (qCheck) qCheck.checked = false;
+
+    updateRollbackModalImpact();
+    modal.classList.remove("hidden");
+  } catch (e) {
+    showToast("복구 상태 조회 실패: " + e.message, 4000);
+  }
+}
+
+function closeRollbackModal() {
+  const modal = document.getElementById("rollbackModal");
+  if (modal) modal.classList.add("hidden");
+}
+
+document.getElementById("btnOpenRollbackModal").addEventListener("click", openRollbackModal);
+document.getElementById("btnCloseRollbackModal").addEventListener("click", closeRollbackModal);
+document.getElementById("btnCancelRollback").addEventListener("click", closeRollbackModal);
+document.getElementById("rollbackModal").addEventListener("click", (e) => {
+  if (e.target.id === "rollbackModal") closeRollbackModal();
+});
+document.getElementById("rollbackTargetDate").addEventListener("change", updateRollbackModalImpact);
+document.getElementById("rollbackIncludeDate").addEventListener("change", updateRollbackModalImpact);
+document.getElementById("btnUseWorldDate").addEventListener("click", () => {
+  if (_latestRollbackStatus && _latestRollbackStatus.world_date) {
+    document.getElementById("rollbackTargetDate").value = _latestRollbackStatus.world_date;
+    document.getElementById("rollbackIncludeDate").checked = Boolean(_latestRollbackStatus.include_world_date_recommended);
+    updateRollbackModalImpact();
+  }
+});
+document.getElementById("btnClearRollbackCutoff").addEventListener("click", async () => {
+  try {
+    await api("/api/rollback/clear-cutoff", { method: "POST" });
+    await refreshStatus();
+    showToast("유령 파일 차단(컷오프)을 해제했습니다.");
+  } catch (e) {
+    showToast("차단 해제 실패: " + e.message, 4000);
+  }
+});
+document.getElementById("rollbackForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const targetDate = document.getElementById("rollbackTargetDate").value;
+  const includeTargetDate = document.getElementById("rollbackIncludeDate").checked;
+  const quarantineFiles = document.getElementById("rollbackQuarantineFiles").checked;
+  if (!targetDate) return;
+
+  const btn = document.getElementById("btnExecuteRollback");
+  btn.disabled = true;
+  btn.textContent = "복구 중...";
+  try {
+    const res = await api("/api/rollback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_date: targetDate,
+        include_target_date: includeTargetDate,
+        quarantine_files: quarantineFiles,
+      }),
+    });
+    closeRollbackModal();
+    await refreshStatus();
+    await loadCurrentTab();
+    const qMsg = res.quarantined_boxes ? `, 유령 파일 ${res.quarantined_boxes}개 격리` : "";
+    showToast(
+      `복구 완료 (${res.target_date}${res.include_target_date ? " 포함" : " 이후"}): 경기 ${res.deleted_games}건·진기록 ${res.deleted_feats}건 정리${qMsg}`,
+      5000
+    );
+  } catch (err) {
+    showToast("복구 실패: " + err.message, 4500);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "기준일로 복구 실행";
+  }
+});
 
 document.getElementById("btnOpenSetupGuide").addEventListener("click", openSetupGuide);
 document.getElementById("btnCloseSetupGuide").addEventListener("click", closeSetupGuide);
