@@ -2,6 +2,7 @@ import re
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .messages import extract_date_from_text
+from ..localization import extract_and_localize_injury, localize_injury_phrase
 
 
 def _call_loc_p(loc_p: Callable[..., str], name: str, player_id: Optional[int] = None) -> str:
@@ -14,16 +15,41 @@ def _call_loc_p(loc_p: Callable[..., str], name: str, player_id: Optional[int] =
     return loc_p(name)
 
 RE_FLUFF_TITLE = re.compile(
-    r"(Visit White House|Hall of Fame Voting Begins|BNN Stats:|Winter Meetings (?:Begin|End)|"
-    r"The Offseason Begins|Enters Free Agency Market|Tournament Round ends|"
+    r"(^Speculation:|Visit White House|Hall of Fame Voting Begins|BNN Stats:|Winter Meetings (?:Start|Begin|End)|"
+    r"The Offseason Begins|Enters Free Agency Market|Free Agents File|Tournament Round ends|"
     r"Power Rankings|Top 100 Prospects|Owner Goals|Scouting|Draft Pool|Preseason Predictions|"
-    r"Talking Trade|Trade Rumor|Trade Talks|Seeking Trade|Discussing Trade|Shopping|Interested in|"
+    r"Talking Trade|Trade Rumor|Trade Talks|Trade Chatter|Seeking Trade|Discussing Trade|Shopping|Interested in|"
     r"Negotiations Ramping Up|in Negotiations with|Proposes Deal|Looking for a Deal|"
+    r"Mum on Contract Rumors|No Comment on .+? Rumors|Silence Deafening on .+? Talks|Talking Contract|"
+    r"Working on Contract|Close to Signing|Discussing Terms|"
     r"All-Star Fan Voting Update|All-Star Game Voting Begins|"
-    r"All-Star Game Rosters Have Been Announced|Midseason Classic|"
+    r"All-Star Game Rosters Have Been Announced|"
+    r"Hope(?:s)? to Make Deal|Looking to Deal|\bin Talks\b|"
+    r"Won't Make Playoffs|Won't Get Playoff Berth|Season Won't Continue in Playoffs|"
+    r"Playoff Hopes Officially Zero|Playoffs Won't Happen|Playoffs\?\s*No Chance|"
+    r"No Playoff Berth Coming|Come up Short of Playoffs|Postseason Bid Ends for|"
     r"BNN\s*톱\s*100\s*유망주|BNN\s*스탯:|트레이드\s*논의|트레이드\s*협상|트레이드\s*회담|트레이드\s*분위기|트레이드\s*준비중|"
-    r"계약\s*임박\?|FA\s*선수\s*파일|Hoping\s+for\s+New\s+Contract|파워\s*랭킹|"
+    r"계약\s*임박\?|대화\s*중이라는\s*소문|FA\s*선수\s*파일|자유\s*계약\s*선수\s*공시|Hoping\s+for\s+New\s+Contract|파워\s*랭킹|"
     r"구단주\s*목표|스카우팅|드래프트\s*풀|뉴스:\s*개막일|프리시즌\s*시작|오프시즌\s*시작|윈터\s*미팅)",
+    re.IGNORECASE,
+)
+
+RE_SIGNING_RUMOR_BODY = re.compile(
+    r"reportedly begun talking contract|if the deal comes to fruition|reportedly seeking a contract|"
+    r"put a lid on the rumors|rumors about .{1,60} moving to .{1,60} persist|"
+    r"would entertain playing at|implicated in contract talks|whispers of a deal between|"
+    r"news of a potential contract deal|told a small gathering of reporters|"
+    r"free agency period|file their paperwork to become free agents|"
+    r"계약\s*협상\s*중이라는\s*보도|계약을\s*추진\s*중이라는\s*보도|현재\s*계약\s*협상\s*중이며|"
+    r"계약이\s*성사되면|소문에\s*대해\s*말을\s*아꼈|제안을\s*수락하기를\s*바라고",
+    re.IGNORECASE,
+)
+
+RE_TRADE_RUMOR_BODY = re.compile(
+    r"potential trade|serious trade offer|discussed a trade|mulling over a trade|"
+    r"preliminary discussions about possibly trading|placed .{1,50} on the trade block|"
+    r"engaged in discussions .{1,80} about making a trade|"
+    r"잠재적\s*트레이드|대화\s*가열",
     re.IGNORECASE,
 )
 
@@ -86,10 +112,18 @@ RE_DATE_TEXT = re.compile(
 )
 
 
-def is_fluff_event(title: str, body: str) -> bool:
-    if RE_FLUFF_TITLE.search(title or ""):
+def is_fluff_event(title: str, body: str, event_type: str = "") -> bool:
+    t = title or ""
+    b = body or ""
+    if RE_FLUFF_TITLE.search(t):
         return True
-    if RE_MINOR_LEAGUE_BODY.search((title or "") + " " + (body or "")[:400]):
+    if event_type in ("signing", "trade") and "?" in t:
+        return True
+    if event_type == "signing" and RE_SIGNING_RUMOR_BODY.search(b[:600]):
+        return True
+    if event_type == "trade" and RE_TRADE_RUMOR_BODY.search(b[:600]):
+        return True
+    if RE_MINOR_LEAGUE_BODY.search(t + " " + b[:400]):
         return True
     return False
 
@@ -246,7 +280,7 @@ def parse_trade_events(
     """
     body = (ev.get("body") or "").strip()
     title = (ev.get("title") or "").strip()
-    if is_fluff_event(title, body):
+    if is_fluff_event(title, body, "trade"):
         return []
 
     disp_dt, sort_dt = infer_event_date(ev, default_date)
@@ -544,7 +578,7 @@ def parse_signing_event(
     """
     title = (ev.get("title") or "").strip()
     body = (ev.get("body") or "").strip()
-    if is_fluff_event(title, body):
+    if is_fluff_event(title, body, "signing"):
         return None
     if not ev.get("primary_player_id") or not ev.get("player_name"):
         return None
@@ -564,9 +598,13 @@ def parse_signing_event(
         ctx = f"{t_disp} {p_disp} 웨이버 클레임(영입)".strip()
     else:
         label = "연장 계약" if is_ext else "FA 계약"
-        m_yr = re.search(r"(?:over|for|to a)\s+(\d+)(?:-|\s+)years?|(\d+)\s*년", body, re.IGNORECASE)
+        m_yr = re.search(
+            r"(?:over|for|to\s+a)\s+(\d+)(?:-|\s+)years?|\b(\d+)-year\s+(?:deal|contract|extension|offer|pact)\b|(\d+)\s*년",
+            body,
+            re.IGNORECASE,
+        )
         m_amt = re.search(r"\$[\d,]+", body)
-        yrs = (m_yr.group(1) or m_yr.group(2)) if m_yr else None
+        yrs = (m_yr.group(1) or m_yr.group(2) or m_yr.group(3)) if m_yr else None
         amt = m_amt.group(0).rstrip(",") if m_amt else None
         is_aav = bool(m_amt and re.match(r"\s*연봉", body[m_amt.end():m_amt.end() + 8]))
         amt_prefix = "연봉" if is_aav else "총액"
@@ -613,7 +651,7 @@ def parse_injury_event(
     """
     title = (ev.get("title") or "").strip()
     body = (ev.get("body") or "").strip()
-    if is_fluff_event(title, body):
+    if is_fluff_event(title, body, "injury"):
         return None
     if not ev.get("primary_player_id") or not ev.get("player_name"):
         return None
@@ -622,7 +660,8 @@ def parse_injury_event(
     pos = (ev.get("player_pos") or "").upper()
     subj = "pitching" if pos in PITCHER_POS else "batting"
 
-    # Try to extract injury name & duration from body (EN + KO)
+    # Try to extract injury name & duration from body (EN + KO + official OOTP 27 injury map)
+    diag_ko_ref, off_field_ko = extract_and_localize_injury(body)
     m_diag = re.search(r"diagnosed with (?:a |an )?([^.,\n]{4,55})", body, re.IGNORECASE)
     if not m_diag:
         m_diag = re.search(r"suffered (?:a |an )?([^.,\n]{4,55})", body, re.IGNORECASE)
@@ -642,8 +681,13 @@ def parse_injury_event(
     is_dtd = bool(re.search(r"day-to-day|일일\s*관찰", title + " " + body, re.IGNORECASE))
 
     parts = []
-    if m_diag:
-        parts.append(re.sub(r"\s+", " ", m_diag.group(1)).strip())
+    if diag_ko_ref:
+        parts.append(diag_ko_ref)
+    elif m_diag:
+        raw_diag = re.sub(r"\s+", " ", m_diag.group(1)).strip()
+        parts.append(localize_injury_phrase(raw_diag) or raw_diag)
+    if off_field_ko:
+        parts.append(re.sub(r"\s*발생한$", "", off_field_ko).strip())
     if is_season_ending:
         parts.append("시즌 아웃")
     elif m_dur:
@@ -1066,13 +1110,35 @@ def parse_championship_event(
 ) -> Optional[Dict[str, Any]]:
     title = (ev.get("title") or "").strip()
     body = (ev.get("body") or "").strip()
-    if is_fluff_event(title, body):
+    if is_fluff_event(title, body, "championship"):
         return None
     if re.search(r"Agreement Reached|Signs with|Signed|pocket \$", title + " " + body[:300], re.IGNORECASE):
         return None
 
+    if re.search(
+        r"Out of Playoff(?:s| Race)|Eliminated from Playoff|Won't Get Playoff Berth|Won't Make Playoffs|"
+        r"Season Won't Continue in Playoffs|Playoff Hopes Officially Zero|Playoffs Won't Happen|"
+        r"Playoffs\?\s*No Chance|No Playoff Berth Coming|Come up Short of Playoffs|Postseason Bid Ends for|"
+        r"eliminated from (?:playoff|postseason) contention|eliminated from the race|will miss the postseason|"
+        r"Playoffs begin|Regular Season ends|Spring Training Begins",
+        title + " " + body[:350],
+        re.IGNORECASE,
+    ):
+        return None
+
     text = title + " " + body[:700]
     league_abbr = (ev.get("league_abbr") or "").upper()
+    is_non_final_en = bool(
+        re.search(
+            r"\b(Wild Card|Wildcard|Division Series|League Championship Series|Playoff Spot|Playoff Berth|"
+            r"Playoff Ticket|Punch(?:es)? Playoff Ticket|Playoff Appearance|Postseason Appearance|Playoff Clinch|Off to the Playoffs|"
+            r"Clinches|Clinch|Secures Top Spot|Advances? to|Heading to|Move(?:s)? on to|"
+            r"Sits? Atop|Division Crown|Division Title|(?:East|West|Central|North|South)\s+Division|"
+            r"ALDS|NLDS|ALCS|NLCS)\b",
+            title,
+            re.IGNORECASE,
+        )
+    )
     is_non_final_ko = bool(
         re.search(
             r"디비전|플레이오프\s*진출|포스트시즌\s*진출|지구\s*우승|와일드카드|챔피언십\s*시리즈|월드\s*시리즈\s*진출|한국\s*시리즈\s*진출|진출합니다",
@@ -1086,8 +1152,20 @@ def parse_championship_event(
             body[:500],
         )
     )
-    if re.search(r"World Series championship|Win World Series|Wins World Series|capture the.*World Series", text, re.IGNORECASE) or (
+    if (
+        not is_non_final_en
+        and re.search(
+            r"Win(?:s)?\s+World Series|World Series\s+(?:Crown|Champs|Champions)|"
+            r"won\s+the\s+(?:\d{4}\s+)?World Series|meant\s+the\s+.{0,40}World Series\s+trophy|"
+            r"(?:earned|claimed|captured|won)\s+(?:their\s+\d+(?:st|nd|rd|th)\s+)?World Series\s+(?:title|crown|championship|trophy)|"
+            r"became\s+the\s+Major League Baseball\s+champion|"
+            r"capture\s+the.{0,30}World Series|winning\s+their\s+\d+(?:st|nd|rd|th)\s+championship",
+            text,
+            re.IGNORECASE,
+        )
+    ) or (
         not is_non_final_ko
+        and not is_non_final_en
         and (
             re.search(r"월드\s*시리즈.*(?:우승|제패|챔피언|제압|정상|왕좌|전승|스윕)", title)
             or re.search(r"월드\s*시리즈\s*(?:트로피|우승을\s*(?:달성|확정|차지)|정상에\s*올랐|왕좌에\s*올랐)", body[:450])
@@ -1096,8 +1174,20 @@ def parse_championship_event(
     ):
         label = "월드시리즈 우승"
         tier = "legendary"
-    elif re.search(r"capture the.*Korean Series|Win Korean Series|Wins Korean Series", text, re.IGNORECASE) or (
+    elif (
+        not is_non_final_en
+        and re.search(
+            r"Win(?:s)?\s+Korean Series|Korean Series\s+(?:Crown|Champs|Champions)|"
+            r"won\s+the\s+(?:\d{4}\s+)?Korean Series|meant\s+the\s+.{0,40}Korean Series\s+trophy|"
+            r"(?:earned|claimed|captured|won)\s+(?:their\s+\d+(?:st|nd|rd|th)\s+)?Korean Series\s+(?:title|crown|championship|trophy)|"
+            r"became\s+the\s+KBO League\s+champion|"
+            r"capture\s+the.{0,30}Korean Series",
+            text,
+            re.IGNORECASE,
+        )
+    ) or (
         not is_non_final_ko
+        and not is_non_final_en
         and (
             re.search(r"한국\s*시리즈.*(?:우승|제패|챔피언|제압|정상|왕좌|전승|스윕)", title)
             or re.search(r"한국\s*시리즈\s*(?:트로피|우승을\s*(?:달성|확정|차지)|정상에\s*올랐|왕좌에\s*올랐)", body[:450])
@@ -1127,7 +1217,15 @@ def parse_championship_event(
         if cand_team:
             win_team_en = cand_team
     win_team_disp = loc_t(win_team_en) or "-"
-    score_m = re.search(r"(?<!\d)([34]-[0-3])(?!\d)", body)
+    score_m = (
+        re.search(
+            r"(?:taking\s+the\s+series|took\s+the\s+series|wrap\s+up\s+the\s+series|capture\s+the\s+series|concluding\s+the\s+series\s+at|series\s+(?:score\s+)?(?:at\s+)?|capture\s+it|won\s+it\s+in\s+a)\s+([34]-[0-3])(?!\d)",
+            body,
+            re.IGNORECASE,
+        )
+        or re.search(r"(?<!\d)([34]-[0-3])\s+series\s+win", body, re.IGNORECASE)
+        or re.search(r"(?<!\d)([34]-[0-3])(?!\d)", body)
+    )
     is_sweep = bool(re.search(r"\bsweep\b|전승으로", text, re.IGNORECASE))
 
     mvp_name = ""
@@ -1138,7 +1236,11 @@ def parse_championship_event(
     if m_mvp1:
         mvp_name = m_mvp1.group(1).strip()
     else:
-        m_mvp2 = re.search(r"([A-Z][A-Za-z'-]+\s+[A-Z][A-Za-z'-]+)\s+(?:was named|won)\s+(?:the\s+)?(?:series\s+)?MVP", body, re.IGNORECASE)
+        m_mvp2 = re.search(
+            r"([A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+)(?:,\s+who)?\s+(?:was named|won)\s+(?:the\s+)?(?:series\s+)?MVP(?:\s+of\s+the\s+series)?",
+            body,
+            re.IGNORECASE,
+        )
         if m_mvp2 and m_mvp2.group(1).lower() not in known_teams:
             mvp_name = m_mvp2.group(1).strip()
         else:
@@ -1233,7 +1335,9 @@ def parse_all_star_event(
     if not has_allstar:
         return None
     if (
-        "prospects game" in tl
+        "hall of fame" in tl
+        or "명예의 전당" in title
+        or "prospects game" in tl
         or "voting begins" in tl
         or "voting update" in tl
         or "유망주" in title
@@ -1284,38 +1388,50 @@ def parse_all_star_event(
         }
 
     # 2. All-Star Game Result / MVP
+    head_txt = title + " " + body[:700]
     is_as_game = (
-        ("all-star" in tl or "all-star game" in bl[:600] or "all-stars" in bl[:600])
+        (
+            "all-star" in tl
+            or "midseason classic" in tl
+            or "all-star game" in bl[:600]
+            or "all-star showcase" in bl[:600]
+            or "midseason classic" in bl[:600]
+            or "all-stars" in bl[:600]
+        )
         and (
-            "defeats" in tl
-            or "mvp" in tl
-            or "stars shine" in tl
-            or "triumph" in bl[:500]
-            or "named mvp" in bl[:500]
-            or "mvp of the game" in bl[:500]
-            or "rewarded as the mvp" in bl[:500]
-            or "win over" in bl[:600]
-            or "victory over" in bl[:600]
+            bool(
+                re.search(
+                    r"\b(defeats?|defeated|bested|tops|beats|reigned|edges|downs?|downed|blanks|shuts\s+out|triumph|mvp|stars\s+shine)\b|"
+                    r"(?:leads|helps?\s+propel)\s+.{1,60}\s+to\s+(?:win|victory)|"
+                    r"came\s+out\s+(?:on\s+top\s+)?over|"
+                    r"(?:win|victory)\s+over|"
+                    r"by\s+a\s+score\s+of\s+\d{1,2}-\d{1,2}|"
+                    r"all-star\s+showcase|annual\s+all-star\s+game",
+                    head_txt,
+                    re.IGNORECASE,
+                )
+            )
         )
     ) or (
-        ("올스타" in title or "올스타" in body[:500])
+        ("올스타" in title or "올스타전" in body[:500] or "올스타 팀" in body[:500])
         and (
             "빛나는 스타" in title
+            or "스타 선수들이" in title
             or "승리를 이끌" in title
             or "압도하다" in title
             or "MVP" in title
             or "올스타 팀을 꺾" in body[:500]
             or "올스타 팀에 패" in body[:500]
-            or "올스타전" in body[:500] and ("MVP" in body[:500] or "최우수" in body[:500] or "꺾" in body[:500] or "승리" in body[:500])
+            or ("올스타전" in body[:500] and ("MVP" in body[:500] or "최우수" in body[:500] or "꺾" in body[:500] or "승리" in body[:500]))
         )
     )
     if is_as_game:
-        score_m = re.search(r"(?<!\d)(\d{1,2}-\d{1,2})(?!\d)", title + " " + body[:600])
+        score_m = re.search(r"(?<!\d)(\d{1,2}-\d{1,2})(?!\d)", head_txt)
         score_txt = score_m.group(1) if score_m else ""
         winner_sub = ""
-        head_txt = title + " " + body[:600]
         if re.search(
-            r"American League(?:'s)?\s+(?:Defeats|Victory\s+over|All-Stars\s+reigned|All-Stars\s+defeated|tops|beats|\d+-\d+\s+win)|"
+            r"American League(?:'s)?\s+(?:All-Stars\s+)?(?:defeats?|defeated|bested|tops|beats|reigned|edges|downs?|downed|blanks|shuts\s+out|came\s+out\s+(?:on\s+top\s+)?over|victory\s+over|\d+-\d+\s+win|Stars\s+Shine)|"
+            r"(?:leads|led|helping|helps?\s+propel)\s+(?:the\s+)?American League(?:\s+All-Stars)?\s+to\s+(?:win|victory)|"
             r"(?:win|victory)\s+over\s+(?:the\s+)?National League|"
             r"National League\s+(?:All-Stars\s+)?fell\s+to\s+(?:the\s+)?American League|"
             r"아메리칸\s*리그\s*올스타\s*팀이\s*[^\n]*?내셔널\s*리그\s*올스타\s*팀을\s*(?:꺾|제압|누르|이겼)|"
@@ -1326,7 +1442,8 @@ def parse_all_star_event(
         ):
             winner_sub = "AL 승리"
         elif re.search(
-            r"National League(?:'s)?\s+(?:Defeats|Victory\s+over|All-Stars\s+reigned|All-Stars\s+defeated|tops|beats|\d+-\d+\s+win)|"
+            r"National League(?:'s)?\s+(?:All-Stars\s+)?(?:defeats?|defeated|bested|tops|beats|reigned|edges|downs?|downed|blanks|shuts\s+out|came\s+out\s+(?:on\s+top\s+)?over|victory\s+over|\d+-\d+\s+win|Stars\s+Shine)|"
+            r"(?:leads|led|helping|helps?\s+propel)\s+(?:the\s+)?National League(?:\s+All-Stars)?\s+to\s+(?:win|victory)|"
             r"(?:win|victory)\s+over\s+(?:the\s+)?American League|"
             r"American League\s+(?:All-Stars\s+)?fell\s+to\s+(?:the\s+)?National League|"
             r"내셔널\s*리그\s*올스타\s*팀이\s*[^\n]*?아메리칸\s*리그\s*올스타\s*팀을\s*(?:꺾|제압|누르|이겼)|"
@@ -1343,6 +1460,14 @@ def parse_all_star_event(
 
         mvp_en = ev.get("player_name") or ""
         if not mvp_en:
+            m_mvp_star = re.search(
+                r"(?:Chief among the stars was|Helping the (?:American|National) League(?: All-Stars)? to victory was)\s+"
+                r"([A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+(?:\s+(?:Jr\.|Sr\.|II|III))?)",
+                body,
+            )
+            if m_mvp_star:
+                mvp_en = m_mvp_star.group(1).strip()
+        if not mvp_en:
             m_mvp = re.search(
                 r"^([A-Z][A-Za-z'.-]+\s+[A-Z][A-Za-z'.-]+(?:\s+(?:Jr\.|Sr\.|II|III))?)\s+(?:shined|Wins MVP|was named|led|cemented|delivered|powered|starred)",
                 body,
@@ -1358,6 +1483,8 @@ def parse_all_star_event(
             if m_mvp_ko:
                 mvp_en = m_mvp_ko.group(1).strip()
 
+        if not winner_sub and not score_txt:
+            return None
         mvp_pid = ev.get("primary_player_id") or (player_name_to_id.get(mvp_en.lower()) if mvp_en else None)
         return {
             "kind": "game",

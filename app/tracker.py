@@ -3,11 +3,12 @@ import re
 import shutil
 import sqlite3
 import struct
+import sys
 import time
 from collections import defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .config import APP_DATA_DIR, DEFAULT_OOTP_SAVES_DIR
 from .database import get_conn
@@ -336,6 +337,91 @@ def _is_blocked_by_rollback_cutoff(
     return in_range and (file_mtime <= cutoff_mtime)
 
 
+def _get_running_ootp_process_info() -> Dict[str, Any]:
+    """
+    Fast (<2ms) Windows API check for a running OOTP process (`ootp*.exe`) and its start time.
+    Used to distinguish normal unsaved play (same OOTP session) from crash/restart rollbacks.
+    """
+    if sys.platform != "win32":
+        return {"running": None, "pid": None, "name": None, "start_time": None}
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        TH32CS_SNAPPROCESS = 0x00000002
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.POINTER(ctypes.c_ulong)),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", wintypes.LONG),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        class FILETIME(ctypes.Structure):
+            _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.OpenProcess.restype = wintypes.HANDLE
+
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return {"running": None, "pid": None, "name": None, "start_time": None}
+
+        found_pid = None
+        found_name = None
+        found_start = None
+        try:
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                exe = (entry.szExeFile or "").lower()
+                if exe.startswith("ootp") and exe.endswith(".exe"):
+                    pid = int(entry.th32ProcessID)
+                    start_ts = None
+                    hproc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+                    if hproc:
+                        try:
+                            ft_c, ft_e, ft_k, ft_u = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                            if k32.GetProcessTimes(
+                                hproc,
+                                ctypes.byref(ft_c),
+                                ctypes.byref(ft_e),
+                                ctypes.byref(ft_k),
+                                ctypes.byref(ft_u),
+                            ):
+                                ticks = (ft_c.dwHighDateTime << 32) | ft_c.dwLowDateTime
+                                start_ts = (ticks - 116444736000000000) / 10_000_000.0
+                        finally:
+                            k32.CloseHandle(hproc)
+                    if found_start is None or (start_ts is not None and start_ts > found_start):
+                        found_pid = pid
+                        found_name = entry.szExeFile
+                        found_start = start_ts
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        finally:
+            k32.CloseHandle(snap)
+
+        return {
+            "running": found_pid is not None,
+            "pid": found_pid,
+            "name": found_name,
+            "start_time": found_start,
+        }
+    except Exception:
+        return {"running": None, "pid": None, "name": None, "start_time": None}
+
+
 def get_save_rollback_status(save_id: int) -> Dict[str, Any]:
     """
     Compares OOTP's saved world.dat date against the tracker DB to detect unsaved/post-crash
@@ -419,12 +505,67 @@ def get_save_rollback_status(save_id: int) -> Dict[str, Any]:
         impact_after = _count_impact(world_date, False) if world_date else None
         impact_inclusive = _count_impact(world_date, True) if world_date else None
 
-        needs_attention = False
+        has_unsaved_future = False
         if world_date and db_max_game_date:
             if db_max_game_date > world_date:
-                needs_attention = True
+                has_unsaved_future = True
             elif db_max_game_date == world_date and include_world_date_recommended and world_date_games_count > 0:
+                has_unsaved_future = True
+
+        # Distinguish normal unsaved play (between monthly auto-saves) from actual crash/rollback:
+        # 1. Date regression: a game on [world_date, db_max_game_date) was written AFTER db_max_game_date
+        #    (proves OOTP reloaded at world_date and re-simulated forward).
+        # 2. OOTP restarted: ootp*.exe is running, but its process StartTime is AFTER the latest
+        #    unsaved box score mtime (proves those unsaved games came from a prior crashed session).
+        # 3. OOTP not running: ootp*.exe is closed yet DB has games ahead of world.dat
+        #    (normal exit always saves world.dat, so this indicates a crash or unsaved exit).
+        # 4. Otherwise (OOTP running in the same session, no date regression): normal unsaved play!
+        ootp_proc = _get_running_ootp_process_info() if has_unsaved_future else {
+            "running": None, "pid": None, "name": None, "start_time": None
+        }
+        date_regression = False
+        max_unsaved_mtime = None
+        if has_unsaved_future and world_date and db_max_game_date:
+            op_unsaved = ">=" if include_world_date_recommended else ">"
+            max_unsaved_mtime = conn.execute(
+                f"SELECT MAX(box_mtime) FROM games WHERE save_id = ? AND game_date {op_unsaved} ?",
+                (save_id, world_date),
+            ).fetchone()[0]
+            if db_max_game_date > world_date:
+                max_dt_mtime = conn.execute(
+                    "SELECT MAX(box_mtime) FROM games WHERE save_id = ? AND game_date = ?",
+                    (save_id, db_max_game_date),
+                ).fetchone()[0]
+                if max_dt_mtime is not None:
+                    reg_row = conn.execute(
+                        """SELECT 1 FROM games
+                           WHERE save_id = ? AND game_date >= ? AND game_date < ?
+                             AND box_mtime IS NOT NULL AND box_mtime > ?
+                           LIMIT 1""",
+                        (save_id, world_date, db_max_game_date, max_dt_mtime + 5.0),
+                    ).fetchone()
+                    date_regression = reg_row is not None
+
+        rollback_reason = "clean"
+        needs_attention = False
+        if has_unsaved_future:
+            if date_regression:
+                rollback_reason = "date_regression"
                 needs_attention = True
+            elif ootp_proc["running"] is False:
+                rollback_reason = "ootp_not_running"
+                needs_attention = True
+            elif (
+                ootp_proc["running"] is True
+                and ootp_proc["start_time"] is not None
+                and max_unsaved_mtime is not None
+                and ootp_proc["start_time"] > max_unsaved_mtime + 2.0
+            ):
+                rollback_reason = "ootp_restarted"
+                needs_attention = True
+            else:
+                rollback_reason = "normal_unsaved"
+                needs_attention = False
 
         return {
             "save_id": save_id,
@@ -438,6 +579,10 @@ def get_save_rollback_status(save_id: int) -> Dict[str, Any]:
             "db_max_event_date": db_max_event_date,
             "world_date_games_count": world_date_games_count,
             "include_world_date_recommended": include_world_date_recommended,
+            "has_unsaved_future": has_unsaved_future,
+            "rollback_reason": rollback_reason,
+            "ootp_running": ootp_proc["running"],
+            "ootp_start_time": ootp_proc["start_time"],
             "needs_attention": needs_attention,
             "impact_after": impact_after,
             "impact_inclusive": impact_inclusive,
@@ -1116,6 +1261,21 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                             re.IGNORECASE,
                         ):
                             lid = None
+                        elif re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
+                            # Exhibition All-Star teams (e.g. AL/NL All-Stars) are not stored in `teams`
+                            # because exhibition games are skipped; infer tracked league from subleague/league text.
+                            if (
+                                (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
+                                or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
+                                or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
+                            ):
+                                lid = league_by_key.get("MLB")
+                            elif (
+                                (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
+                                or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
+                                or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
+                            ):
+                                lid = league_by_key.get("KBO")
                         elif not pm.teams and primary_pid and primary_pid in player_league:
                             # Only fall back to player's league when the message has NO team tag
                             # (e.g. retirement/HOF/FA). Never override minor/independent league team events.
@@ -1140,13 +1300,32 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             fluff_ids = []
             date_updates = []
             type_updates = []
+            league_updates = []
             for er in conn.execute(
-                "SELECT id, message_id, event_type, title, body, event_date, season FROM league_events WHERE save_id = ?",
+                "SELECT id, message_id, event_type, title, body, event_date, season, league_id FROM league_events WHERE save_id = ?",
                 (save_id,),
             ):
-                if is_fluff_event(er["title"], er["body"]):
+                if is_fluff_event(er["title"], er["body"], er["event_type"]):
                     fluff_ids.append((er["id"],))
                     continue
+                if er["league_id"] is None and er["event_type"] == "award":
+                    head_txt = f"{er['title'] or ''} {(er['body'] or '')[:500]}"
+                    if re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
+                        inferred_lid = None
+                        if (
+                            (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
+                            or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
+                            or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
+                        ):
+                            inferred_lid = league_by_key.get("MLB")
+                        elif (
+                            (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
+                            or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
+                            or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
+                        ):
+                            inferred_lid = league_by_key.get("KBO")
+                        if inferred_lid is not None:
+                            league_updates.append((inferred_lid, er["id"]))
                 dt = er["event_date"] or extract_date_from_text(er["body"]) or resolve_message_date(er["message_id"], date_anchors)
                 if dt:
                     yr = int(dt[:4])
@@ -1191,6 +1370,11 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 conn.executemany(
                     "UPDATE league_events SET event_type = ? WHERE id = ?",
                     type_updates,
+                )
+            if league_updates:
+                conn.executemany(
+                    "UPDATE league_events SET league_id = ? WHERE id = ?",
+                    league_updates,
                 )
 
     # Resolve any abbreviated ('A. Kelly') or surname-only ('Tatis Jr.', 'De La Cruz', 'Scott II', 'bin Umayr')
@@ -1277,13 +1461,13 @@ def _format_pitcher_line(row) -> str:
 def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
     """
     Recalculates single-game milestones & special feats from game_batting / game_pitching / games
-    strictly according to enabled `milestone_rules` where scope='game'.
+    strictly according to enabled `milestone_rules` where scope IN ('game', 'ps_game').
     Supports exclusive groups (e.g., game_hits: 4/5/6/7+안타 -> only highest matched tier recorded).
     """
     game_rules = [
         dict(r)
         for r in conn.execute(
-            "SELECT * FROM milestone_rules WHERE enabled = 1 AND scope = 'game' ORDER BY threshold DESC"
+            "SELECT * FROM milestone_rules WHERE enabled = 1 AND scope IN ('game', 'ps_game') ORDER BY threshold DESC"
         )
     ]
     conn.execute("DELETE FROM special_feats WHERE save_id = ?", (save_id,))
@@ -1293,7 +1477,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
     games_map = {
         r["game_id"]: dict(r)
         for r in conn.execute(
-            "SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score, away_hits, home_hits FROM games WHERE save_id = ?",
+            "SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score, away_hits, home_hits, COALESCE(is_postseason, 0) AS is_postseason FROM games WHERE save_id = ?",
             (save_id,),
         )
     }
@@ -1306,31 +1490,34 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
         for r in conn.execute("SELECT team_id, name FROM teams WHERE save_id = ?", (save_id,))
     }
 
-    # Organize game rules
-    bat_numeric_groups: Dict[str, List[dict]] = defaultdict(list)
-    pit_numeric_groups: Dict[str, List[dict]] = defaultdict(list)
+    # Organize game rules separated by scope ('game' vs 'ps_game') for numeric groups
+    bat_numeric_by_scope: Dict[str, Dict[str, List[dict]]] = {"game": defaultdict(list), "ps_game": defaultdict(list)}
+    pit_numeric_by_scope: Dict[str, Dict[str, List[dict]]] = {"game": defaultdict(list), "ps_game": defaultdict(list)}
     special_rule_map: Dict[str, dict] = {}
     for r in game_rules:
         sk = r["stat_key"]
+        sc = r["scope"]
         if r["stat_type"] == "batting" and sk in ("h", "hr", "rbi", "r", "sb", "bb"):
-            grp = r["group_key"] or f"bat_{sk}"
-            bat_numeric_groups[grp].append(r)
-        elif r["stat_type"] == "pitching" and sk in ("k", "outs"):
-            grp = r["group_key"] or f"pit_{sk}"
-            pit_numeric_groups[grp].append(r)
-        else:
+            grp = r["group_key"] or f"{sc}_bat_{sk}"
+            bat_numeric_by_scope[sc][grp].append(r)
+        elif r["stat_type"] == "pitching" and sk in ("k", "outs", "ip"):
+            grp = r["group_key"] or f"{sc}_pit_{sk}"
+            pit_numeric_by_scope[sc][grp].append(r)
+        elif sc == "game":
             special_rule_map[sk] = r
 
     # Sort each exclusive group descending by threshold so first match is the highest tier
-    for grp in bat_numeric_groups:
-        bat_numeric_groups[grp].sort(key=lambda x: x["threshold"], reverse=True)
-    for grp in pit_numeric_groups:
-        pit_numeric_groups[grp].sort(key=lambda x: x["threshold"], reverse=True)
+    for sc in ("game", "ps_game"):
+        for grp in bat_numeric_by_scope[sc]:
+            bat_numeric_by_scope[sc][grp].sort(key=lambda x: x["threshold"], reverse=True)
+        for grp in pit_numeric_by_scope[sc]:
+            pit_numeric_by_scope[sc][grp].sort(key=lambda x: x["threshold"], reverse=True)
 
     rows_to_insert: List[tuple] = []
 
-    # 1. Batting game records + Cycle + Team all-starters feats
+    # 1. Batting game records + Cycle + Team all-starters / all-batters feats
     game_team_starters: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
+    game_team_all_batters: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
     for b in conn.execute("SELECT * FROM game_batting WHERE save_id = ?", (save_id,)):
         gid = b["game_id"]
         g = games_map.get(gid)
@@ -1341,12 +1528,14 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
         pid = b["player_id"]
         pname = players_name.get(pid, str(pid))
         line_str = _format_batter_line(b)
+        sc_key = "ps_game" if g["is_postseason"] else "game"
 
+        game_team_all_batters[(gid, tid)].append(b)
         if b["is_starter"]:
             game_team_starters[(gid, tid)].append(b)
 
-        # Exclusive numeric batting groups (e.g. 4/5/6/7+ hits, 3/4+ HR, 6/8+ RBI)
-        for grp, grp_rules in bat_numeric_groups.items():
+        # Exclusive numeric batting groups (e.g. 4/5/6/7+ hits, 2/3/4/5+ HR, 5..10+ RBI)
+        for grp, grp_rules in bat_numeric_by_scope[sc_key].items():
             sk = grp_rules[0]["stat_key"]
             val = b[sk] or 0
             if val <= 0:
@@ -1377,7 +1566,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
                     r["id"], r["tier"], "batting",
                 ))
 
-    # Team batting feats (All Starters Hit / Run / RBI)
+    # Team batting feats (All Starters & All Batters Hit / Run / RBI)
     for (gid, tid), starters in game_team_starters.items():
         if len(starters) < 9:
             continue
@@ -1401,6 +1590,22 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
                     json.dumps({"starters_count": len(starters), "score": score_str}, ensure_ascii=False),
                     r["id"], r["tier"], "team",
                 ))
+        all_batters = game_team_all_batters.get((gid, tid), [])
+        if len(all_batters) >= 9:
+            for key, field_name, ko_word in (
+                ("all_batters_hit", "h", "안타"),
+                ("all_batters_run", "r", "득점"),
+                ("all_batters_rbi", "rbi", "타점"),
+            ):
+                if key in special_rule_map and all(s[field_name] >= 1 for s in all_batters):
+                    r = special_rule_map[key]
+                    summary = f"출장 타자 {len(all_batters)}명 전원 {ko_word} ({score_str})"
+                    rows_to_insert.append((
+                        save_id, key, r["label"], g["league_id"], g["season"],
+                        gid, g["game_date"], tid, opp_id, 0, tname, summary,
+                        json.dumps({"batters_count": len(all_batters), "score": score_str}, ensure_ascii=False),
+                        r["id"], r["tier"], "team",
+                    ))
 
     # 2. Pitching game records + No-Hitter / Perfect Game / Team No-Hitter / Maddux
     game_team_pitchers: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
@@ -1415,11 +1620,12 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
         pname = players_name.get(pid, str(pid))
         line_str = _format_pitcher_line(p)
         game_team_pitchers[(gid, tid)].append(p)
+        sc_key = "ps_game" if g["is_postseason"] else "game"
 
-        # Exclusive numeric pitching groups (e.g. 12/14/16+ K)
-        for grp, grp_rules in pit_numeric_groups.items():
+        # Exclusive numeric pitching groups (e.g. 10/15/20/25+ K, PS 7/8/9+ IP)
+        for grp, grp_rules in pit_numeric_by_scope[sc_key].items():
             sk = grp_rules[0]["stat_key"]
-            val = p[sk] or 0
+            val = ((p["outs"] or 0) // 3) if sk == "ip" else (p[sk] or 0)
             if val <= 0:
                 continue
             max_thresh = grp_rules[0]["threshold"]
@@ -1601,7 +1807,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
 
 
 def sk_unit(stat_key: str) -> str:
-    return {"h": "안타", "hr": "홈런", "rbi": "타점", "r": "득점", "sb": "도루", "bb": "볼넷", "k": "탈삼진"}.get(stat_key, "")
+    return {"h": "안타", "hr": "홈런", "rbi": "타점", "r": "득점", "sb": "도루", "bb": "볼넷", "k": "탈삼진", "ip": "이닝"}.get(stat_key, "")
 
 
 MLB_AL_TEAMS = {
@@ -1620,11 +1826,16 @@ MLB_NL_TEAMS = {
 
 RATE_STAT_KEYS = {"avg", "obp", "ops", "era", "fip"}
 TITLE_STAT_KEYS = {
-    "title_avg", "title_hr", "title_rbi", "title_h", "title_obp", "title_sb", "title_ops",
+    "title_avg", "title_hr", "title_rbi", "title_h", "title_r", "title_obp", "title_sb", "title_ops",
     "title_era", "title_fip", "title_w", "title_sv", "title_hld", "title_k", "title_ip", "title_wpct",
 }
 COMBO_STAT_KEYS = {"club_hr_sb", "triple_crown_batting", "triple_crown_pitching"}
-NON_CUMULATIVE_KEYS = RATE_STAT_KEYS | TITLE_STAT_KEYS | COMBO_STAT_KEYS
+EVENT_RULE_KEYS = {
+    "ps_berth", "ps_win_wc", "ps_win_ds", "ps_win_cs", "ps_win_ws",
+    "award_bat_wm", "award_bat_pos", "award_pit_wm", "award_reliever", "award_cy",
+    "award_allstar", "award_rookie_wm", "award_roy", "award_defense", "award_mvp",
+}
+NON_CUMULATIVE_KEYS = RATE_STAT_KEYS | TITLE_STAT_KEYS | COMBO_STAT_KEYS | EVENT_RULE_KEYS
 FIP_CONSTANT = 3.10
 
 
@@ -1887,7 +2098,7 @@ def _evaluate_rate_and_team_milestones(
 
         # 1) Load Export-calibrated regular-season stats first
         for row in conn.execute(
-            """SELECT player_id, league_id, season, team_id, pa, ab, h, doubles AS d2, triples AS d3,
+            """SELECT player_id, league_id, season, team_id, pa, ab, r, h, doubles AS d2, triples AS d3,
                       hr, rbi, sb, bb, hbp, sf
                FROM export_season_batting WHERE save_id = ?""",
             (save_id,),
@@ -1901,7 +2112,7 @@ def _evaluate_rate_and_team_milestones(
             pa = row["pa"] if (row["pa"] or 0) > 0 else (ab + bb + hbp + sf)
             bat_season_pool[ls].append({
                 "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
-                "pa": pa, "ab": ab, "h": h, "d2": row["d2"], "d3": row["d3"],
+                "pa": pa, "ab": ab, "r": row["r"], "h": h, "d2": row["d2"], "d3": row["d3"],
                 "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"], "bb": bb, "hbp": hbp, "sf": sf,
             })
 
@@ -1924,7 +2135,7 @@ def _evaluate_rate_and_team_milestones(
         # 2) Fallback to box-score sums for any completed season without Export stats
         for row in conn.execute(
             """SELECT gb.player_id, gb.league_id, gb.season, MAX(gb.team_id) AS team_id,
-                      SUM(gb.ab) AS ab, SUM(gb.h) AS h, SUM(gb.doubles) AS d2, SUM(gb.triples) AS d3,
+                      SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h, SUM(gb.doubles) AS d2, SUM(gb.triples) AS d3,
                       SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi, SUM(gb.sb) AS sb,
                       SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf
                FROM game_batting gb
@@ -1941,7 +2152,7 @@ def _evaluate_rate_and_team_milestones(
             pa = ab + bb + hbp + sf
             bat_season_pool[ls].append({
                 "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
-                "pa": pa, "ab": ab, "h": h, "d2": row["d2"], "d3": row["d3"],
+                "pa": pa, "ab": ab, "r": row["r"], "h": h, "d2": row["d2"], "d3": row["d3"],
                 "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"], "bb": bb, "hbp": hbp, "sf": sf,
             })
 
@@ -2165,7 +2376,7 @@ def _evaluate_rate_and_team_milestones(
                 ops_v = obp_v + ((tb / ab) if ab > 0 else 0.0)
                 bat_groups[(lid, season, sub)].append({
                     "player_id": row["player_id"], "team_id": tid, "pa": pa, "ab": ab,
-                    "h": h, "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"],
+                    "r": row["r"], "h": h, "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"],
                     "avg": avg_v, "obp": obp_v, "ops": ops_v,
                 })
 
@@ -2181,6 +2392,7 @@ def _evaluate_rate_and_team_milestones(
                 ("title_hr", plist, lambda p: p["hr"], lambda p: (p["hr"], f"[{sub}] {p['hr']}홈런{cal_tag}")),
                 ("title_rbi", plist, lambda p: p["rbi"], lambda p: (p["rbi"], f"[{sub}] {p['rbi']}타점{cal_tag}")),
                 ("title_h", plist, lambda p: p["h"], lambda p: (p["h"], f"[{sub}] {p['h']}안타{cal_tag}")),
+                ("title_r", plist, lambda p: p["r"], lambda p: (p["r"], f"[{sub}] {p['r']}득점{cal_tag}")),
                 ("title_obp", qual, lambda p: round(p["obp"], 4), lambda p: (int(round(p["obp"] * 1000)), f"[{sub}] 출루율 {p['obp']:.3f} ({p['pa']}타석{cal_tag})")),
                 ("title_sb", plist, lambda p: p["sb"], lambda p: (p["sb"], f"[{sub}] {p['sb']}도루{cal_tag}")),
                 ("title_ops", qual, lambda p: round(p["ops"], 4), lambda p: (int(round(p["ops"] * 1000)), f"[{sub}] OPS {p['ops']:.3f} ({p['pa']}타석{cal_tag})")),
@@ -2350,9 +2562,11 @@ def _process_streaks(
 ) -> List[tuple]:
     """
     Computes regular-season (`scope='streak'`) or postseason (`scope='ps_streak'`)
-    consecutive-game & consecutive-AB streak milestones:
-      - Batting: streak_h, streak_hr, streak_rbi, streak_ob, streak_sb, streak_g, consec_ab_h, consec_ab_hr
-      - Pitching: streak_w (no L), streak_sv (no BS), streak_hld (no BS/L), streak_qs, streak_qs_plus
+    consecutive-game, consecutive-AB, and consecutive-inning streak milestones.
+    Records ONCE when a streak BREAKS, matching the highest enabled tier rule (threshold <= final_len):
+      - Batting: streak_h, streak_hr, streak_r, streak_rbi, streak_ob, streak_sb, streak_g, consec_ab_h, consec_ab_hr
+      - Pitching: consec_ab_k, streak_scoreless_ip, streak_nohit_ip, streak_perfect_ip,
+                  streak_w (no L), streak_sv (no BS), streak_hld (no BS/L), streak_qs, streak_qs_plus
     """
     target_scope = "ps_streak" if is_postseason else "streak"
     s_rules = [r for r in rules if r["scope"] == target_scope]
@@ -2366,16 +2580,41 @@ def _process_streaks(
             bat_rules_by_key[r["stat_key"]].append(r)
         elif r["stat_type"] == "pitching":
             pit_rules_by_key[r["stat_key"]].append(r)
+    # Sort descending by threshold so first match is always the highest tier
+    for k in bat_rules_by_key:
+        bat_rules_by_key[k].sort(key=lambda x: x["threshold"], reverse=True)
+    for k in pit_rules_by_key:
+        pit_rules_by_key[k].sort(key=lambda x: x["threshold"], reverse=True)
 
+    ps_tag = "PS " if is_postseason else ""
     out_rows: List[tuple] = []
 
-    # ---- 1. Batting Game Streaks (h, hr, rbi, ob, sb) ----
-    bat_game_keys = {"streak_h", "streak_hr", "streak_rbi", "streak_ob", "streak_sb"}
+    def _emit_broken(
+        rules_desc: List[dict],
+        final_len: int,
+        meta: Optional[Tuple[int, int, int, int, int, str, int]],
+        ko_unit: str,
+    ) -> None:
+        if not rules_desc or final_len <= 0 or meta is None:
+            return
+        pid, tid, lid, season, gid, gdate, opp_tid = meta
+        for r in rules_desc:
+            if final_len >= r["threshold"]:
+                out_rows.append((
+                    save_id, r["id"], pid, tid, lid, season, gid, gdate,
+                    final_len - 1, final_len, opp_tid, None, None,
+                    f"{ps_tag}{final_len}{ko_unit} (기록 종료)",
+                ))
+                break
+
+    # ---- 1. Batting Game Streaks (h, hr, r, rbi, ob, sb) ----
+    bat_game_keys = {"streak_h", "streak_hr", "streak_r", "streak_rbi", "streak_ob", "streak_sb"}
     if any(k in bat_rules_by_key for k in bat_game_keys):
         cur_streak: Dict[Tuple[int, int, str], int] = defaultdict(int)
+        cur_meta: Dict[Tuple[int, int, str], Tuple[int, int, int, int, int, str, int]] = {}
         for row in conn.execute(
             """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
-                      gb.ab, gb.h, gb.hr, gb.rbi, gb.bb, gb.hbp, gb.sf, gb.sb
+                      gb.ab, gb.r, gb.h, gb.hr, gb.rbi, gb.bb, gb.hbp, gb.sf, gb.sb
                FROM game_batting gb
                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
                WHERE gb.save_id = ?
@@ -2389,10 +2628,12 @@ def _process_streaks(
             away_tid, home_tid = game_opps.get(gid, (0, 0))
             opp_tid = home_tid if tid == away_tid else away_tid
             pa = (row["ab"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0) + (row["sf"] or 0)
+            meta = (pid, tid, lid, season, gid, gdate, opp_tid)
 
             checks = [
                 ("streak_h", (row["h"] or 0) >= 1, pa > 0, "경기 연속 안타"),
                 ("streak_hr", (row["hr"] or 0) >= 1, pa > 0, "경기 연속 홈런"),
+                ("streak_r", (row["r"] or 0) >= 1, True, "경기 연속 득점"),
                 ("streak_rbi", (row["rbi"] or 0) >= 1, pa > 0, "경기 연속 타점"),
                 ("streak_ob", ((row["h"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0)) >= 1, pa > 0, "경기 연속 출루"),
                 ("streak_sb", (row["sb"] or 0) >= 1, True, "경기 연속 도루"),
@@ -2402,19 +2643,13 @@ def _process_streaks(
                     continue
                 skey = (pid, lid, sk)
                 if hit_cond:
-                    before = cur_streak[skey]
-                    after = before + 1
-                    cur_streak[skey] = after
-                    for r in bat_rules_by_key[sk]:
-                        if before < r["threshold"] <= after:
-                            ps_tag = "PS " if is_postseason else ""
-                            out_rows.append((
-                                save_id, r["id"], pid, tid, lid, season, gid, gdate,
-                                before, after, opp_tid, None, None,
-                                f"{ps_tag}{after}{ko_unit} 달성",
-                            ))
+                    cur_streak[skey] += 1
+                    cur_meta[skey] = meta
                 elif counts_as_game:
-                    cur_streak[skey] = 0
+                    if cur_streak[skey] > 0:
+                        _emit_broken(bat_rules_by_key[sk], cur_streak[skey], cur_meta.get(skey), ko_unit)
+                        cur_streak[skey] = 0
+                        cur_meta.pop(skey, None)
 
     # ---- 2. Batting Consecutive Games Played (streak_g, per team schedule) ----
     if "streak_g" in bat_rules_by_key:
@@ -2428,14 +2663,16 @@ def _process_streaks(
             team_games[(g["league_id"], g["away_team_id"])].append((g["game_id"], g["season"], g["game_date"], g["home_team_id"]))
             team_games[(g["league_id"], g["home_team_id"])].append((g["game_id"], g["season"], g["game_date"], g["away_team_id"]))
 
-        # Map (league_id, team_id, game_id) -> chronological game index
         team_game_idx: Dict[Tuple[int, int, int], int] = {}
+        team_last_idx: Dict[Tuple[int, int], int] = {}
         for (lid, tid), glist in team_games.items():
             for idx, (gid, _, _, _) in enumerate(glist):
                 team_game_idx[(lid, tid, gid)] = idx
+            if glist:
+                team_last_idx[(lid, tid)] = len(glist) - 1
 
-        # Track player's last (team_id, team_game_index) and consecutive streak
-        p_last_state: Dict[Tuple[int, int], Tuple[int, int, int]] = {}  # (pid, lid) -> (last_tid, last_idx, streak)
+        # (pid, lid) -> (last_tid, last_idx, streak_len, last_meta)
+        p_last_state: Dict[Tuple[int, int], Tuple[int, int, int, Tuple[int, int, int, int, int, str, int]]] = {}
         for row in conn.execute(
             """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date
                FROM game_batting gb
@@ -2451,43 +2688,59 @@ def _process_streaks(
             gidx = team_game_idx.get((lid, tid, gid))
             if gidx is None:
                 continue
-            prev = p_last_state.get((pid, lid))
-            if prev and prev[0] == tid and gidx == prev[1] + 1:
-                before = prev[2]
-                after = before + 1
-            elif prev and prev[0] != tid:
-                # Traded mid-streak: continue streak if player didn't miss games (>3 days gap resets)
-                before = 0
-                after = 1
-            else:
-                before = 0
-                after = 1
-            p_last_state[(pid, lid)] = (tid, gidx, after)
             away_tid, home_tid = game_opps.get(gid, (0, 0))
             opp_tid = home_tid if tid == away_tid else away_tid
-            for r in bat_rules_by_key["streak_g"]:
-                if before < r["threshold"] <= after:
-                    ps_tag = "PS " if is_postseason else ""
-                    out_rows.append((
-                        save_id, r["id"], pid, tid, lid, season, gid, gdate,
-                        before, after, opp_tid, None, None,
-                        f"{ps_tag}{after}경기 연속 출장",
-                    ))
+            meta = (pid, tid, lid, season, gid, gdate, opp_tid)
+            prev = p_last_state.get((pid, lid))
+            if prev and prev[0] == tid and gidx == prev[1] + 1:
+                after = prev[2] + 1
+            else:
+                if prev and prev[2] > 0:
+                    _emit_broken(bat_rules_by_key["streak_g"], prev[2], prev[3], "경기 연속 출장")
+                after = 1
+            p_last_state[(pid, lid)] = (tid, gidx, after, meta)
 
-    # ---- 3. Consecutive AB Hits & HRs (consec_ab_h, consec_ab_hr from cached PBP) ----
-    if "consec_ab_h" in bat_rules_by_key or "consec_ab_hr" in bat_rules_by_key:
+        # If a player's team has already played a later game that the player missed, their streak broke!
+        for (pid, lid), (last_tid, last_idx, slen, last_meta) in p_last_state.items():
+            if slen > 0 and team_last_idx.get((lid, last_tid), last_idx) > last_idx:
+                _emit_broken(bat_rules_by_key["streak_g"], slen, last_meta, "경기 연속 출장")
+
+    # ---- 3. Consecutive AB Hits, HRs & Pitcher Consecutive Ks (from cached PBP) ----
+    need_bat_pbp = ("consec_ab_h" in bat_rules_by_key or "consec_ab_hr" in bat_rules_by_key)
+    need_pit_pbp = ("consec_ab_k" in pit_rules_by_key)
+    if need_bat_pbp or need_pit_pbp:
         ab_h_streak: Dict[Tuple[int, int], int] = defaultdict(int)
+        ab_h_meta: Dict[Tuple[int, int], Tuple[int, int, int, int, int, str, int]] = {}
         ab_hr_streak: Dict[Tuple[int, int], int] = defaultdict(int)
-        gb_team_map: Dict[Tuple[int, int], int] = {
-            (r["game_id"], r["player_id"]): r["team_id"]
-            for r in conn.execute(
-                """SELECT gb.game_id, gb.player_id, gb.team_id
-                   FROM game_batting gb
-                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
-                   WHERE gb.save_id = ?""",
-                (is_postseason, save_id),
-            )
-        }
+        ab_hr_meta: Dict[Tuple[int, int], Tuple[int, int, int, int, int, str, int]] = {}
+        ab_k_streak: Dict[Tuple[int, int], int] = defaultdict(int)
+        ab_k_meta: Dict[Tuple[int, int], Tuple[int, int, int, int, int, str, int]] = {}
+
+        gb_team_map: Dict[Tuple[int, int], int] = {}
+        if need_bat_pbp:
+            gb_team_map = {
+                (r["game_id"], r["player_id"]): r["team_id"]
+                for r in conn.execute(
+                    """SELECT gb.game_id, gb.player_id, gb.team_id
+                       FROM game_batting gb
+                       JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
+                       WHERE gb.save_id = ?""",
+                    (is_postseason, save_id),
+                )
+            }
+        gp_team_map: Dict[Tuple[int, int], int] = {}
+        if need_pit_pbp:
+            gp_team_map = {
+                (r["game_id"], r["player_id"]): r["team_id"]
+                for r in conn.execute(
+                    """SELECT gp.game_id, gp.player_id, gp.team_id
+                       FROM game_pitching gp
+                       JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = ?
+                       WHERE gp.save_id = ?""",
+                    (is_postseason, save_id),
+                )
+            }
+
         for row in conn.execute(
             """SELECT g.game_id, g.league_id, g.season, g.game_date, p.pbp_json
                FROM game_pbp_summary p
@@ -2500,54 +2753,68 @@ def _process_streaks(
                 pbp = json.loads(row["pbp_json"])
             except Exception:
                 continue
-            bpa = pbp.get("batter_pa")
-            if not bpa:
-                continue
             gid, lid, season, gdate = row["game_id"], row["league_id"], row["season"], row["game_date"]
             away_tid, home_tid = game_opps.get(gid, (0, 0))
-            ps_tag = "PS " if is_postseason else ""
-            for pid_str, seq_str in bpa.items():
-                pid = int(pid_str)
-                tid = gb_team_map.get((gid, pid), away_tid)
-                opp_tid = home_tid if tid == away_tid else away_tid
-                for code in seq_str.split(","):
-                    if code == "W" or not code:
-                        continue  # Walks/HBP/Sac do not break consecutive-AB streaks
-                    if code in ("H", "HR"):
-                        hb = ab_h_streak[(pid, lid)]
-                        ha = hb + 1
-                        ab_h_streak[(pid, lid)] = ha
-                        for r in bat_rules_by_key.get("consec_ab_h", ()):
-                            if hb < r["threshold"] <= ha:
-                                out_rows.append((
-                                    save_id, r["id"], pid, tid, lid, season, gid, gdate,
-                                    hb, ha, opp_tid, None, None,
-                                    f"{ps_tag}{ha}연타석 안타",
-                                ))
-                    else:
-                        ab_h_streak[(pid, lid)] = 0
 
-                    if code == "HR":
-                        hrb = ab_hr_streak[(pid, lid)]
-                        hra = hrb + 1
-                        ab_hr_streak[(pid, lid)] = hra
-                        for r in bat_rules_by_key.get("consec_ab_hr", ()):
-                            if hrb < r["threshold"] <= hra:
-                                out_rows.append((
-                                    save_id, r["id"], pid, tid, lid, season, gid, gdate,
-                                    hrb, hra, opp_tid, None, None,
-                                    f"{ps_tag}{hra}연타석 홈런",
-                                ))
-                    else:
-                        ab_hr_streak[(pid, lid)] = 0
+            if need_bat_pbp:
+                bpa = pbp.get("batter_pa") or {}
+                for pid_str, seq_str in bpa.items():
+                    pid = int(pid_str)
+                    tid = gb_team_map.get((gid, pid), away_tid)
+                    opp_tid = home_tid if tid == away_tid else away_tid
+                    meta = (pid, tid, lid, season, gid, gdate, opp_tid)
+                    for code in seq_str.split(","):
+                        if code == "W" or not code:
+                            continue  # Walks/HBP/Sac do not break consecutive-AB streaks
+                        if code in ("H", "HR"):
+                            ab_h_streak[(pid, lid)] += 1
+                            ab_h_meta[(pid, lid)] = meta
+                        else:
+                            if ab_h_streak[(pid, lid)] > 0:
+                                _emit_broken(bat_rules_by_key.get("consec_ab_h", []), ab_h_streak[(pid, lid)], ab_h_meta.get((pid, lid)), "연타석 안타")
+                                ab_h_streak[(pid, lid)] = 0
+                                ab_h_meta.pop((pid, lid), None)
 
-    # ---- 4. Pitching Streaks (W, SV, HLD, QS, QS+) ----
-    if pit_rules_by_key:
+                        if code == "HR":
+                            ab_hr_streak[(pid, lid)] += 1
+                            ab_hr_meta[(pid, lid)] = meta
+                        else:
+                            if ab_hr_streak[(pid, lid)] > 0:
+                                _emit_broken(bat_rules_by_key.get("consec_ab_hr", []), ab_hr_streak[(pid, lid)], ab_hr_meta.get((pid, lid)), "연타석 홈런")
+                                ab_hr_streak[(pid, lid)] = 0
+                                ab_hr_meta.pop((pid, lid), None)
+
+            if need_pit_pbp:
+                ppa = pbp.get("pitcher_pa") or {}
+                for pid_str, seq_str in ppa.items():
+                    pid = int(pid_str)
+                    tid = gp_team_map.get((gid, pid), away_tid)
+                    opp_tid = home_tid if tid == away_tid else away_tid
+                    meta = (pid, tid, lid, season, gid, gdate, opp_tid)
+                    for code in seq_str.split(","):
+                        if not code:
+                            continue
+                        if code == "K":
+                            ab_k_streak[(pid, lid)] += 1
+                            ab_k_meta[(pid, lid)] = meta
+                        else:
+                            if ab_k_streak[(pid, lid)] > 0:
+                                _emit_broken(pit_rules_by_key.get("consec_ab_k", []), ab_k_streak[(pid, lid)], ab_k_meta.get((pid, lid)), "연타석 삼진")
+                                ab_k_streak[(pid, lid)] = 0
+                                ab_k_meta.pop((pid, lid), None)
+
+    # ---- 4. Pitching Game & Inning Streaks (W, SV, HLD, QS, QS+, Scoreless/NoHit/Perfect IP) ----
+    pit_game_keys = {
+        "streak_w", "streak_sv", "streak_hld", "streak_qs", "streak_qs_plus",
+        "streak_scoreless_ip", "streak_nohit_ip", "streak_perfect_ip",
+    }
+    if any(k in pit_rules_by_key for k in pit_game_keys):
         p_streak: Dict[Tuple[int, int, str], int] = defaultdict(int)
-        ps_tag = "PS " if is_postseason else ""
+        p_meta: Dict[Tuple[int, int, str], Tuple[int, int, int, int, int, str, int]] = {}
         for row in conn.execute(
             """SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
-                      gp.is_starter, gp.outs, gp.er, gp.decision, gp.w, gp.l, gp.sv, gp.hld
+                      gp.is_starter, gp.outs, gp.h, gp.r, gp.er, gp.bb, gp.hbp, gp.bf,
+                      gp.decision, gp.w, gp.l, gp.sv, gp.hld
                FROM game_pitching gp
                JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = ?
                WHERE gp.save_id = ?
@@ -2561,62 +2828,109 @@ def _process_streaks(
             away_tid, home_tid = game_opps.get(gid, (0, 0))
             opp_tid = home_tid if tid == away_tid else away_tid
             dec = (row["decision"] or "").upper()
+            meta = (pid, tid, lid, season, gid, gdate, opp_tid)
+            outs = row["outs"] or 0
+
+            # Consecutive Scoreless Innings (stored in outs, emitted as full innings when run allowed)
+            if "streak_scoreless_ip" in pit_rules_by_key:
+                sk = (pid, lid, "streak_scoreless_ip")
+                if (row["r"] or 0) == 0:
+                    p_streak[sk] += outs
+                    p_meta[sk] = meta
+                else:
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_scoreless_ip"], p_streak[sk] // 3, p_meta.get(sk), "이닝 연속 무실점")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
+
+            # Consecutive No-Hit Innings (stored in outs, emitted as full innings when hit allowed)
+            if "streak_nohit_ip" in pit_rules_by_key:
+                sk = (pid, lid, "streak_nohit_ip")
+                if (row["h"] or 0) == 0:
+                    p_streak[sk] += outs
+                    p_meta[sk] = meta
+                else:
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_nohit_ip"], p_streak[sk] // 3, p_meta.get(sk), "이닝 연속 노히트")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
+
+            # Consecutive Perfect Innings (stored in outs, emitted as full innings when baserunner allowed)
+            if "streak_perfect_ip" in pit_rules_by_key:
+                sk = (pid, lid, "streak_perfect_ip")
+                is_perf_app = (
+                    (row["h"] or 0) == 0 and (row["bb"] or 0) == 0 and (row["hbp"] or 0) == 0
+                    and (row["r"] or 0) == 0 and (row["bf"] or 0) == outs
+                )
+                if is_perf_app:
+                    p_streak[sk] += outs
+                    p_meta[sk] = meta
+                else:
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_perfect_ip"], p_streak[sk] // 3, p_meta.get(sk), "이닝 연속 퍼펙트")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
 
             # Consecutive Wins (only broken by a Loss; ND preserves streak)
             if "streak_w" in pit_rules_by_key:
                 sk = (pid, lid, "streak_w")
                 if (row["w"] or 0) > 0:
-                    b = p_streak[sk]; a = b + 1; p_streak[sk] = a
-                    for r in pit_rules_by_key["streak_w"]:
-                        if b < r["threshold"] <= a:
-                            out_rows.append((save_id, r["id"], pid, tid, lid, season, gid, gdate, b, a, opp_tid, None, None, f"{ps_tag}{a}연승 달성"))
+                    p_streak[sk] += 1
+                    p_meta[sk] = meta
                 elif (row["l"] or 0) > 0:
-                    p_streak[sk] = 0
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_w"], p_streak[sk], p_meta.get(sk), "연승")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
 
             # Consecutive Saves (only broken by Blown Save 'BS'; non-save appearances preserve streak)
             if "streak_sv" in pit_rules_by_key:
                 sk = (pid, lid, "streak_sv")
                 if (row["sv"] or 0) > 0:
-                    b = p_streak[sk]; a = b + 1; p_streak[sk] = a
-                    for r in pit_rules_by_key["streak_sv"]:
-                        if b < r["threshold"] <= a:
-                            out_rows.append((save_id, r["id"], pid, tid, lid, season, gid, gdate, b, a, opp_tid, None, None, f"{ps_tag}{a}연속 세이브 성공"))
+                    p_streak[sk] += 1
+                    p_meta[sk] = meta
                 elif dec == "BS":
-                    p_streak[sk] = 0
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_sv"], p_streak[sk], p_meta.get(sk), "연속 세이브")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
 
             # Consecutive Holds (only broken by Blown Save 'BS' or Loss)
             if "streak_hld" in pit_rules_by_key:
                 sk = (pid, lid, "streak_hld")
                 if (row["hld"] or 0) > 0:
-                    b = p_streak[sk]; a = b + 1; p_streak[sk] = a
-                    for r in pit_rules_by_key["streak_hld"]:
-                        if b < r["threshold"] <= a:
-                            out_rows.append((save_id, r["id"], pid, tid, lid, season, gid, gdate, b, a, opp_tid, None, None, f"{ps_tag}{a}연속 홀드"))
+                    p_streak[sk] += 1
+                    p_meta[sk] = meta
                 elif dec == "BS" or (row["l"] or 0) > 0:
-                    p_streak[sk] = 0
+                    if p_streak[sk] > 0:
+                        _emit_broken(pit_rules_by_key["streak_hld"], p_streak[sk], p_meta.get(sk), "연속 홀드")
+                        p_streak[sk] = 0
+                        p_meta.pop(sk, None)
 
             # Consecutive Quality Starts (QS: starter, >= 6.0 IP, <= 3 ER) & QS+ (>= 7.0 IP, <= 3 ER)
             if row["is_starter"]:
-                outs, er = row["outs"] or 0, row["er"] or 0
+                er = row["er"] or 0
                 if "streak_qs" in pit_rules_by_key:
                     sk = (pid, lid, "streak_qs")
                     if outs >= 18 and er <= 3:
-                        b = p_streak[sk]; a = b + 1; p_streak[sk] = a
-                        for r in pit_rules_by_key["streak_qs"]:
-                            if b < r["threshold"] <= a:
-                                out_rows.append((save_id, r["id"], pid, tid, lid, season, gid, gdate, b, a, opp_tid, None, None, f"{ps_tag}{a}경기 연속 QS"))
+                        p_streak[sk] += 1
+                        p_meta[sk] = meta
                     else:
-                        p_streak[sk] = 0
+                        if p_streak[sk] > 0:
+                            _emit_broken(pit_rules_by_key["streak_qs"], p_streak[sk], p_meta.get(sk), "경기 연속 QS")
+                            p_streak[sk] = 0
+                            p_meta.pop(sk, None)
 
                 if "streak_qs_plus" in pit_rules_by_key:
                     sk = (pid, lid, "streak_qs_plus")
                     if outs >= 21 and er <= 3:
-                        b = p_streak[sk]; a = b + 1; p_streak[sk] = a
-                        for r in pit_rules_by_key["streak_qs_plus"]:
-                            if b < r["threshold"] <= a:
-                                out_rows.append((save_id, r["id"], pid, tid, lid, season, gid, gdate, b, a, opp_tid, None, None, f"{ps_tag}{a}경기 연속 QS+"))
+                        p_streak[sk] += 1
+                        p_meta[sk] = meta
                     else:
-                        p_streak[sk] = 0
+                        if p_streak[sk] > 0:
+                            _emit_broken(pit_rules_by_key["streak_qs_plus"], p_streak[sk], p_meta.get(sk), "경기 연속 QS+")
+                            p_streak[sk] = 0
+                            p_meta.pop(sk, None)
 
     return out_rows
 
@@ -2859,6 +3173,7 @@ def recalculate_milestones(save_id: int) -> int:
             if not side_rules:
                 return []
             ps_career_totals: Dict[Tuple[int, int], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
+            ps_start_w: Dict[Tuple[int, int], int] = defaultdict(int)
             ps_season_totals: Dict[Tuple[int, int, int], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
             ps_career_rules: Dict[str, List[dict]] = defaultdict(list)
             ps_season_rules: Dict[str, List[dict]] = defaultdict(list)
@@ -2902,6 +3217,26 @@ def recalculate_milestones(save_id: int) -> int:
 
                 ctot = ps_career_totals[(pid, lid)]
                 stot = ps_season_totals[(pid, lid, season)]
+
+                # PS debut first starter win / first relief win
+                if stat_type == "pitching" and (row["w"] or 0) > 0:
+                    w_before = ctot["w"]
+                    sw_before = ps_start_w[(pid, lid)]
+                    if row["gs"] == 1:
+                        if sw_before == 0:
+                            for r in ps_career_rules.get("first_start_w", ()):
+                                out_rows.append((
+                                    save_id, r["id"], pid, tid, lid, season, gid, gdate,
+                                    0, 1, opp_tid, None, None, _format_pitcher_line(row),
+                                ))
+                        ps_start_w[(pid, lid)] = sw_before + row["w"]
+                    else:
+                        if w_before == 0:
+                            for r in ps_career_rules.get("first_relief_w", ()):
+                                out_rows.append((
+                                    save_id, r["id"], pid, tid, lid, season, gid, gdate,
+                                    0, 1, opp_tid, None, None, _format_pitcher_line(row),
+                                ))
 
                 for k in stat_keys:
                     src_col = "outs" if k == "ip" else k
@@ -2980,14 +3315,22 @@ def recalculate_milestones(save_id: int) -> int:
                  opponent_player_id, opponent_player_name, play_context
                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(save_id, rule_id, player_id, season) DO UPDATE SET
+                 achieved_date = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.achieved_date ELSE milestones_achieved.achieved_date END,
+                 game_id = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.game_id ELSE milestones_achieved.game_id END,
+                 value_before = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.value_before ELSE milestones_achieved.value_before END,
+                 value_after = MAX(milestones_achieved.value_after, excluded.value_after),
                  opponent_player_id = COALESCE(excluded.opponent_player_id, milestones_achieved.opponent_player_id),
                  opponent_player_name = COALESCE(excluded.opponent_player_name, milestones_achieved.opponent_player_name),
-                 play_context = COALESCE(excluded.play_context, milestones_achieved.play_context)""",
+                 play_context = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.play_context ELSE COALESCE(excluded.play_context, milestones_achieved.play_context) END""",
             bat_achieved + pit_achieved + ps_bat_achieved + ps_pit_achieved + extra_achieved + reg_streaks + ps_streaks,
         )
 
         # Also recalculate rule-driven single-game feats
         recalculate_game_feats(save_id, conn)
+
+        # Refresh materialized season summaries and active streaks cache
+        refresh_player_season_summaries(conn, save_id)
+        refresh_active_streaks_cache(conn, save_id)
 
         total = conn.execute(
             "SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ?", (save_id,)
@@ -3043,7 +3386,15 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
         min_season_row = conn.execute(
             "SELECT MIN(season) AS ms FROM games WHERE save_id = ?", (save_id,)
         ).fetchone()
-        min_box_season = min_season_row["ms"] if (min_season_row and min_season_row["ms"]) else 2026
+        if min_season_row and min_season_row["ms"]:
+            min_box_season = int(min_season_row["ms"])
+        else:
+            world_info = read_save_world_info(save_path)
+            wd = world_info.get("world_date") if world_info else None
+            if wd and len(wd) >= 4 and wd[:4].isdigit():
+                min_box_season = int(wd[:4])
+            else:
+                min_box_season = 2026
 
     if not tracked_lids:
         tracked_lids = {203, 221}
@@ -3227,6 +3578,315 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
     }
 
 
+_BAT_STREAK_SPECS = [
+    ("streak_h", 5, [15, 20, 25, 30, 40], "경기 연속 안타", "common"),
+    ("streak_ob", 10, [20, 30, 40, 50], "경기 연속 출루", "common"),
+    ("streak_hr", 2, [4, 5, 6, 7, 8], "경기 연속 홈런", "rare"),
+    ("streak_rbi", 4, [7, 10, 12], "경기 연속 타점", "common"),
+    ("streak_sb", 3, [5, 7, 10], "경기 연속 도루", "common"),
+]
+_PIT_STREAK_SPECS = [
+    ("streak_w", 4, [8, 10, 12, 15], "연승", "rare"),
+    ("streak_sv", 6, [15, 20, 25, 30, 40], "연속 세이브", "common"),
+    ("streak_hld", 5, [10, 15, 20], "연속 홀드", "common"),
+    ("streak_qs", 4, [8, 10, 12, 15], "경기 연속 QS", "common"),
+    ("streak_qs_plus", 3, [5, 7, 10], "경기 연속 QS+", "rare"),
+]
+_BAT_STREAK_MIN = {s[0]: s[1] for s in _BAT_STREAK_SPECS}
+_PIT_STREAK_MIN = {s[0]: s[1] for s in _PIT_STREAK_SPECS}
+
+
+def refresh_player_season_summaries(
+    conn: sqlite3.Connection,
+    save_id: int,
+    seasons: Optional[Iterable[int]] = None,
+) -> None:
+    """
+    Rebuilds materialized regular-season per-player summary tables
+    (`player_season_batting`, `player_season_pitching`).
+    Pass `seasons` to refresh only specific seasons incrementally, or None for full rebuild.
+    """
+    if seasons is not None:
+        season_list = sorted({int(s) for s in seasons})
+        if not season_list:
+            return
+        ph = ",".join("?" for _ in season_list)
+        conn.execute(
+            f"DELETE FROM player_season_batting WHERE save_id = ? AND season IN ({ph})",
+            [save_id, *season_list],
+        )
+        conn.execute(
+            f"""INSERT INTO player_season_batting (
+                    save_id, player_id, league_id, season,
+                    g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb
+                )
+                SELECT gb.save_id, gb.player_id, gb.league_id, gb.season,
+                       COUNT(*), SUM(gb.ab), SUM(gb.r), SUM(gb.h),
+                       SUM(gb.doubles), SUM(gb.triples), SUM(gb.hr), SUM(gb.rbi),
+                       SUM(gb.bb), SUM(gb.hbp), SUM(gb.sf), SUM(gb.k), SUM(gb.sb)
+                FROM game_batting gb
+                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                WHERE gb.save_id = ? AND gb.season IN ({ph})
+                GROUP BY gb.save_id, gb.player_id, gb.league_id, gb.season""",
+            [save_id, *season_list],
+        )
+        conn.execute(
+            f"DELETE FROM player_season_pitching WHERE save_id = ? AND season IN ({ph})",
+            [save_id, *season_list],
+        )
+        conn.execute(
+            f"""INSERT INTO player_season_pitching (
+                    save_id, player_id, league_id, season,
+                    g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr
+                )
+                SELECT gp.save_id, gp.player_id, gp.league_id, gp.season,
+                       COUNT(*), SUM(gp.is_starter), SUM(gp.w), SUM(gp.l),
+                       SUM(gp.sv), SUM(gp.hld), SUM(gp.outs), SUM(gp.h),
+                       SUM(gp.r), SUM(gp.er), SUM(gp.bb), SUM(gp.hbp), SUM(gp.k), SUM(gp.hr)
+                FROM game_pitching gp
+                JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                WHERE gp.save_id = ? AND gp.season IN ({ph})
+                GROUP BY gp.save_id, gp.player_id, gp.league_id, gp.season""",
+            [save_id, *season_list],
+        )
+        return
+
+    conn.execute("DELETE FROM player_season_batting WHERE save_id = ?", (save_id,))
+    conn.execute(
+        """INSERT INTO player_season_batting (
+               save_id, player_id, league_id, season,
+               g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb
+           )
+           SELECT gb.save_id, gb.player_id, gb.league_id, gb.season,
+                  COUNT(*), SUM(gb.ab), SUM(gb.r), SUM(gb.h),
+                  SUM(gb.doubles), SUM(gb.triples), SUM(gb.hr), SUM(gb.rbi),
+                  SUM(gb.bb), SUM(gb.hbp), SUM(gb.sf), SUM(gb.k), SUM(gb.sb)
+           FROM game_batting gb
+           JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+           WHERE gb.save_id = ?
+           GROUP BY gb.save_id, gb.player_id, gb.league_id, gb.season""",
+        (save_id,),
+    )
+    conn.execute("DELETE FROM player_season_pitching WHERE save_id = ?", (save_id,))
+    conn.execute(
+        """INSERT INTO player_season_pitching (
+               save_id, player_id, league_id, season,
+               g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr
+           )
+           SELECT gp.save_id, gp.player_id, gp.league_id, gp.season,
+                  COUNT(*), SUM(gp.is_starter), SUM(gp.w), SUM(gp.l),
+                  SUM(gp.sv), SUM(gp.hld), SUM(gp.outs), SUM(gp.h),
+                  SUM(gp.r), SUM(gp.er), SUM(gp.bb), SUM(gp.hbp), SUM(gp.k), SUM(gp.hr)
+           FROM game_pitching gp
+           JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+           WHERE gp.save_id = ?
+           GROUP BY gp.save_id, gp.player_id, gp.league_id, gp.season""",
+        (save_id,),
+    )
+
+
+def _ensure_season_summaries(conn: sqlite3.Connection, save_id: int) -> None:
+    """Auto-populates player_season_* summary tables once if missing on an existing DB."""
+    has_psb = conn.execute(
+        "SELECT 1 FROM player_season_batting WHERE save_id = ? LIMIT 1", (save_id,)
+    ).fetchone()
+    if has_psb:
+        return
+    has_gb = conn.execute(
+        "SELECT 1 FROM game_batting WHERE save_id = ? LIMIT 1", (save_id,)
+    ).fetchone()
+    has_gp = conn.execute(
+        "SELECT 1 FROM game_pitching WHERE save_id = ? LIMIT 1", (save_id,)
+    ).fetchone()
+    if has_gb or has_gp:
+        refresh_player_season_summaries(conn, save_id)
+
+
+def refresh_active_streaks_cache(conn: sqlite3.Connection, save_id: int) -> None:
+    """
+    Computes currently active regular-season streaks for all leagues in `save_id`
+    using reverse-chronological early-exit scans per active player, and caches
+    results in `player_active_streaks`.
+    """
+    conn.execute("DELETE FROM player_active_streaks WHERE save_id = ?", (save_id,))
+
+    league_mx = {
+        r["league_id"]: r["mx"]
+        for r in conn.execute(
+            "SELECT league_id, MAX(game_date) AS mx FROM games WHERE save_id = ? AND is_postseason = 0 GROUP BY league_id",
+            (save_id,),
+        )
+        if r["mx"]
+    }
+    if not league_mx:
+        conn.execute(
+            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, '1')",
+            (f"streaks_cache_ready_{save_id}",),
+        )
+        return
+
+    inserts: List[Tuple[Any, ...]] = []
+
+    for lid, mx_dt in league_mx.items():
+        try:
+            cutoff_dt = (date.fromisoformat(mx_dt) - timedelta(days=45)).isoformat()
+        except ValueError:
+            cutoff_dt = "2000-01-01"
+
+        # Active players in this league who played at least one regular-season game since cutoff_dt
+        recent_bat_pids = [
+            r[0]
+            for r in conn.execute(
+                """SELECT DISTINCT gb.player_id
+                   FROM games g
+                   JOIN game_batting gb ON gb.save_id = g.save_id AND gb.game_id = g.game_id
+                   JOIN players p ON p.save_id = gb.save_id AND p.player_id = gb.player_id
+                   WHERE g.save_id = ? AND g.league_id = ? AND g.is_postseason = 0
+                     AND g.game_date >= ? AND p.is_retired = 0""",
+                (save_id, lid, cutoff_dt),
+            )
+        ]
+
+        for pid in recent_bat_pids:
+            alive = {"streak_h", "streak_ob", "streak_hr", "streak_rbi", "streak_sb"}
+            counts = {k: 0 for k in alive}
+            last_dt = None
+            last_tid = None
+            cur = conn.execute(
+                """SELECT gb.team_id, gb.game_date, gb.ab, gb.h, gb.hr, gb.rbi, gb.bb, gb.hbp, gb.sf, gb.sb
+                   FROM game_batting gb
+                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                   WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
+                   ORDER BY gb.game_date DESC, gb.game_id DESC""",
+                (save_id, pid, lid),
+            )
+            for row in cur:
+                if last_dt is None:
+                    last_dt = row["game_date"]
+                    last_tid = row["team_id"]
+                pa = (row["ab"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0) + (row["sf"] or 0)
+                if "streak_h" in alive:
+                    if (row["h"] or 0) >= 1:
+                        counts["streak_h"] += 1
+                    elif pa > 0:
+                        alive.discard("streak_h")
+                if "streak_ob" in alive:
+                    if ((row["h"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0)) >= 1:
+                        counts["streak_ob"] += 1
+                    elif pa > 0:
+                        alive.discard("streak_ob")
+                if "streak_hr" in alive:
+                    if (row["hr"] or 0) >= 1:
+                        counts["streak_hr"] += 1
+                    elif pa > 0:
+                        alive.discard("streak_hr")
+                if "streak_rbi" in alive:
+                    if (row["rbi"] or 0) >= 1:
+                        counts["streak_rbi"] += 1
+                    elif pa > 0:
+                        alive.discard("streak_rbi")
+                if "streak_sb" in alive:
+                    if (row["sb"] or 0) >= 1:
+                        counts["streak_sb"] += 1
+                    else:
+                        alive.discard("streak_sb")
+                if not alive:
+                    break
+            cur.close()
+            if last_dt:
+                for sk, val in counts.items():
+                    if val >= _BAT_STREAK_MIN[sk]:
+                        inserts.append((save_id, lid, pid, last_tid, "batting", sk, val, last_dt))
+
+        recent_pit_pids = [
+            r[0]
+            for r in conn.execute(
+                """SELECT DISTINCT gp.player_id
+                   FROM games g
+                   JOIN game_pitching gp ON gp.save_id = g.save_id AND gp.game_id = g.game_id
+                   JOIN players p ON p.save_id = gp.save_id AND p.player_id = gp.player_id
+                   WHERE g.save_id = ? AND g.league_id = ? AND g.is_postseason = 0
+                     AND g.game_date >= ? AND p.is_retired = 0""",
+                (save_id, lid, cutoff_dt),
+            )
+        ]
+
+        for pid in recent_pit_pids:
+            alive = {"streak_w", "streak_sv", "streak_hld", "streak_qs", "streak_qs_plus"}
+            counts = {k: 0 for k in alive}
+            last_dt = None
+            last_tid = None
+            cur = conn.execute(
+                """SELECT gp.team_id, gp.game_date, gp.is_starter, gp.outs, gp.er, gp.decision, gp.w, gp.l, gp.sv, gp.hld
+                   FROM game_pitching gp
+                   JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                   WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
+                   ORDER BY gp.game_date DESC, gp.game_id DESC""",
+                (save_id, pid, lid),
+            )
+            for row in cur:
+                if last_dt is None:
+                    last_dt = row["game_date"]
+                    last_tid = row["team_id"]
+                dec = (row["decision"] or "").upper()
+                if "streak_w" in alive:
+                    if (row["w"] or 0) > 0:
+                        counts["streak_w"] += 1
+                    elif (row["l"] or 0) > 0:
+                        alive.discard("streak_w")
+                if "streak_sv" in alive:
+                    if (row["sv"] or 0) > 0:
+                        counts["streak_sv"] += 1
+                    elif dec == "BS":
+                        alive.discard("streak_sv")
+                if "streak_hld" in alive:
+                    if (row["hld"] or 0) > 0:
+                        counts["streak_hld"] += 1
+                    elif dec == "BS" or (row["l"] or 0) > 0:
+                        alive.discard("streak_hld")
+                if row["is_starter"]:
+                    outs, er = row["outs"] or 0, row["er"] or 0
+                    if "streak_qs" in alive:
+                        if outs >= 18 and er <= 3:
+                            counts["streak_qs"] += 1
+                        else:
+                            alive.discard("streak_qs")
+                    if "streak_qs_plus" in alive:
+                        if outs >= 21 and er <= 3:
+                            counts["streak_qs_plus"] += 1
+                        else:
+                            alive.discard("streak_qs_plus")
+                if not alive:
+                    break
+            cur.close()
+            if last_dt:
+                for sk, val in counts.items():
+                    if val >= _PIT_STREAK_MIN[sk]:
+                        inserts.append((save_id, lid, pid, last_tid, "pitching", sk, val, last_dt))
+
+    if inserts:
+        conn.executemany(
+            """INSERT OR REPLACE INTO player_active_streaks
+               (save_id, league_id, player_id, team_id, subject, stat_key, current_val, last_date)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            inserts,
+        )
+    conn.execute(
+        "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, '1')",
+        (f"streaks_cache_ready_{save_id}",),
+    )
+
+
+def _ensure_streaks_cache(conn: sqlite3.Connection, save_id: int) -> None:
+    row = conn.execute(
+        "SELECT value FROM app_settings WHERE key = ?",
+        (f"streaks_cache_ready_{save_id}",),
+    ).fetchone()
+    if row and row["value"] == "1":
+        return
+    refresh_active_streaks_cache(conn, save_id)
+
+
 def get_countdowns(
     save_id: int,
     league_id: Optional[int] = None,
@@ -3235,8 +3895,10 @@ def get_countdowns(
 ) -> List[Dict[str, Any]]:
     """
     Returns players closest to upcoming enabled career & season milestones.
+    Uses pre-aggregated `player_season_batting` / `player_season_pitching` tables.
     """
     with get_conn() as conn:
+        _ensure_season_summaries(conn, save_id)
         rules = [
             dict(r)
             for r in conn.execute("SELECT * FROM milestone_rules WHERE enabled = 1 AND visible = 1 AND scope IN ('career', 'season')")
@@ -3252,71 +3914,71 @@ def get_countdowns(
         cur_season = latest_season_row["ms"] if (latest_season_row and latest_season_row["ms"]) else 2026
         comp_seasons = _get_completed_seasons(conn, save_id)
 
-        players_map = {
-            r["player_id"]: dict(r)
-            for r in conn.execute(
-                """SELECT p.player_id, p.name, p.position, p.is_retired, p.current_team_id, p.league_id,
+        p_sql = """SELECT p.player_id, p.name, p.position, p.is_retired, p.current_team_id, p.league_id,
                           t.name AS team_name, l.abbr AS league_abbr
                    FROM players p
                    LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
                    LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
-                   WHERE p.save_id = ?""",
-                (save_id,),
-            )
-        }
+                   WHERE p.save_id = ? AND p.is_retired = 0"""
+        p_params: List[Any] = [save_id]
+        if league_id:
+            p_sql += " AND p.league_id = ?"; p_params.append(league_id)
+        if team_id:
+            p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
+        players_map = {r["player_id"]: dict(r) for r in conn.execute(p_sql, p_params)}
+        if not players_map:
+            return []
 
-        lid_filter = "AND gb.league_id = ?" if league_id else ""
+        lid_filter = "AND psb.league_id = ?" if league_id else ""
         lid_params = (save_id, league_id) if league_id else (save_id,)
 
-        # Batting career & current season totals (regular season only)
+        # Batting career & current season totals (regular season only, from materialized summary)
         bat_rows = conn.execute(
-            f"""SELECT gb.player_id, gb.league_id,
-                       COUNT(*) + COALESCE(cb.g, 0) AS c_g,
-                       SUM(gb.h) + COALESCE(cb.h, 0) AS c_h,
-                       SUM(gb.hr) + COALESCE(cb.hr, 0) AS c_hr,
-                       SUM(gb.rbi) + COALESCE(cb.rbi, 0) AS c_rbi,
-                       SUM(gb.r) + COALESCE(cb.r, 0) AS c_r,
-                       SUM(gb.sb) + COALESCE(cb.sb, 0) AS c_sb,
-                       SUM(gb.bb) + COALESCE(cb.bb, 0) AS c_bb,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.h ELSE 0 END) AS s_h,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.hr ELSE 0 END) AS s_hr,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.rbi ELSE 0 END) AS s_rbi,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.r ELSE 0 END) AS s_r,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.bb ELSE 0 END) AS s_bb,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN gb.sb ELSE 0 END) AS s_sb,
-                       SUM(CASE WHEN gb.season = {cur_season} THEN 1 ELSE 0 END) AS s_g
-                FROM game_batting gb
-                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+            f"""SELECT psb.player_id, psb.league_id,
+                       SUM(psb.g) + COALESCE(cb.g, 0) AS c_g,
+                       SUM(psb.h) + COALESCE(cb.h, 0) AS c_h,
+                       SUM(psb.hr) + COALESCE(cb.hr, 0) AS c_hr,
+                       SUM(psb.rbi) + COALESCE(cb.rbi, 0) AS c_rbi,
+                       SUM(psb.r) + COALESCE(cb.r, 0) AS c_r,
+                       SUM(psb.sb) + COALESCE(cb.sb, 0) AS c_sb,
+                       SUM(psb.bb) + COALESCE(cb.bb, 0) AS c_bb,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.h ELSE 0 END) AS s_h,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.hr ELSE 0 END) AS s_hr,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.rbi ELSE 0 END) AS s_rbi,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.r ELSE 0 END) AS s_r,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.bb ELSE 0 END) AS s_bb,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.sb ELSE 0 END) AS s_sb,
+                       SUM(CASE WHEN psb.season = {cur_season} THEN psb.g ELSE 0 END) AS s_g
+                FROM player_season_batting psb
                 LEFT JOIN career_baseline_batting cb
-                  ON cb.save_id = gb.save_id AND cb.player_id = gb.player_id AND cb.league_id = gb.league_id
-                WHERE gb.save_id = ? {lid_filter}
-                GROUP BY gb.player_id, gb.league_id""",
+                  ON cb.save_id = psb.save_id AND cb.player_id = psb.player_id AND cb.league_id = psb.league_id
+                WHERE psb.save_id = ? {lid_filter}
+                GROUP BY psb.player_id, psb.league_id""",
             lid_params,
         ).fetchall()
 
-        lid_filter_p = "AND gp.league_id = ?" if league_id else ""
+        lid_filter_p = "AND psp.league_id = ?" if league_id else ""
         pit_rows = conn.execute(
-            f"""SELECT gp.player_id, gp.league_id,
-                       COUNT(*) + COALESCE(cp.g, 0) AS c_g,
-                       SUM(gp.is_starter) + COALESCE(cp.gs, 0) AS c_gs,
-                       (SUM(gp.outs) + COALESCE(cp.outs, 0)) / 3 AS c_ip,
-                       SUM(gp.w) + COALESCE(cp.w, 0) AS c_w,
-                       SUM(gp.hld) + COALESCE(cp.hld, 0) AS c_hld,
-                       SUM(gp.sv) + COALESCE(cp.sv, 0) AS c_sv,
-                       SUM(gp.k) + COALESCE(cp.k, 0) AS c_k,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.outs ELSE 0 END) / 3 AS s_ip,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.w ELSE 0 END) AS s_w,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.hld ELSE 0 END) AS s_hld,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.sv ELSE 0 END) AS s_sv,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.k ELSE 0 END) AS s_k,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN 1 ELSE 0 END) AS s_g,
-                       SUM(CASE WHEN gp.season = {cur_season} THEN gp.is_starter ELSE 0 END) AS s_gs
-                FROM game_pitching gp
-                JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+            f"""SELECT psp.player_id, psp.league_id,
+                       SUM(psp.g) + COALESCE(cp.g, 0) AS c_g,
+                       SUM(psp.gs) + COALESCE(cp.gs, 0) AS c_gs,
+                       (SUM(psp.outs) + COALESCE(cp.outs, 0)) / 3 AS c_ip,
+                       SUM(psp.w) + COALESCE(cp.w, 0) AS c_w,
+                       SUM(psp.hld) + COALESCE(cp.hld, 0) AS c_hld,
+                       SUM(psp.sv) + COALESCE(cp.sv, 0) AS c_sv,
+                       SUM(psp.k) + COALESCE(cp.k, 0) AS c_k,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.outs ELSE 0 END) / 3 AS s_ip,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.w ELSE 0 END) AS s_w,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.hld ELSE 0 END) AS s_hld,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.sv ELSE 0 END) AS s_sv,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.k ELSE 0 END) AS s_k,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.g ELSE 0 END) AS s_g,
+                       SUM(CASE WHEN psp.season = {cur_season} THEN psp.gs ELSE 0 END) AS s_gs
+                FROM player_season_pitching psp
                 LEFT JOIN career_baseline_pitching cp
-                  ON cp.save_id = gp.save_id AND cp.player_id = gp.player_id AND cp.league_id = gp.league_id
-                WHERE gp.save_id = ? {lid_filter_p}
-                GROUP BY gp.player_id, gp.league_id""",
+                  ON cp.save_id = psp.save_id AND cp.player_id = psp.player_id AND cp.league_id = psp.league_id
+                WHERE psp.save_id = ? {lid_filter_p}
+                GROUP BY psp.player_id, psp.league_id""",
             lid_params,
         ).fetchall()
 
@@ -3446,65 +4108,67 @@ def get_preseason_preview(
 ) -> List[Dict[str, Any]]:
     """
     Projects which active players are likely to reach career milestones in the upcoming/next season
-    using recent 1-3 season averages (from historical_seasons + current tracked seasons).
+    using recent season averages from materialized `player_season_*` tables.
     """
     with get_conn() as conn:
+        _ensure_season_summaries(conn, save_id)
         rules = [
             dict(r)
             for r in conn.execute(
                 "SELECT * FROM milestone_rules WHERE enabled = 1 AND visible = 1 AND scope = 'career'"
             )
         ]
-        players_map = {
-            r["player_id"]: dict(r)
-            for r in conn.execute(
-                """SELECT p.player_id, p.name, p.position, p.is_retired, p.current_team_id, p.league_id,
+        p_sql = """SELECT p.player_id, p.name, p.position, p.is_retired, p.current_team_id, p.league_id,
                           t.name AS team_name, l.abbr AS league_abbr
                    FROM players p
                    LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
                    LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
-                   WHERE p.save_id = ?""",
-                (save_id,),
-            )
-        }
+                   WHERE p.save_id = ? AND p.is_retired = 0"""
+        p_params: List[Any] = [save_id]
+        if league_id:
+            p_sql += " AND p.league_id = ?"; p_params.append(league_id)
+        if team_id:
+            p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
+        players_map = {r["player_id"]: dict(r) for r in conn.execute(p_sql, p_params)}
+        if not players_map:
+            return []
+
         lid_filter = "AND league_id = ?" if league_id else ""
         lid_params = (save_id, league_id) if league_id else (save_id,)
 
-        # Batting career totals & recent season averages (regular season only)
+        # Batting career totals & recent season averages (regular season only, from materialized summary)
         bat_career = conn.execute(
-            f"""SELECT gb.player_id, gb.league_id,
-                       SUM(gb.h) + COALESCE(cb.h, 0) AS h,
-                       SUM(gb.hr) + COALESCE(cb.hr, 0) AS hr,
-                       SUM(gb.rbi) + COALESCE(cb.rbi, 0) AS rbi,
-                       SUM(gb.r) + COALESCE(cb.r, 0) AS r,
-                       SUM(gb.sb) + COALESCE(cb.sb, 0) AS sb,
-                       SUM(gb.bb) + COALESCE(cb.bb, 0) AS bb,
-                       COUNT(DISTINCT gb.season) AS tracked_yrs,
-                       SUM(gb.h) AS tracked_h, SUM(gb.hr) AS tracked_hr,
-                       SUM(gb.rbi) AS tracked_rbi, SUM(gb.r) AS tracked_r,
-                       SUM(gb.sb) AS tracked_sb, SUM(gb.bb) AS tracked_bb
-                FROM game_batting gb
-                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+            f"""SELECT psb.player_id, psb.league_id,
+                       SUM(psb.h) + COALESCE(cb.h, 0) AS h,
+                       SUM(psb.hr) + COALESCE(cb.hr, 0) AS hr,
+                       SUM(psb.rbi) + COALESCE(cb.rbi, 0) AS rbi,
+                       SUM(psb.r) + COALESCE(cb.r, 0) AS r,
+                       SUM(psb.sb) + COALESCE(cb.sb, 0) AS sb,
+                       SUM(psb.bb) + COALESCE(cb.bb, 0) AS bb,
+                       COUNT(*) AS tracked_yrs,
+                       SUM(psb.h) AS tracked_h, SUM(psb.hr) AS tracked_hr,
+                       SUM(psb.rbi) AS tracked_rbi, SUM(psb.r) AS tracked_r,
+                       SUM(psb.sb) AS tracked_sb, SUM(psb.bb) AS tracked_bb
+                FROM player_season_batting psb
                 LEFT JOIN career_baseline_batting cb
-                  ON cb.save_id = gb.save_id AND cb.player_id = gb.player_id AND cb.league_id = gb.league_id
-                WHERE gb.save_id = ? {lid_filter.replace('league_id', 'gb.league_id')}
-                GROUP BY gb.player_id, gb.league_id""",
+                  ON cb.save_id = psb.save_id AND cb.player_id = psb.player_id AND cb.league_id = psb.league_id
+                WHERE psb.save_id = ? {lid_filter.replace('league_id', 'psb.league_id')}
+                GROUP BY psb.player_id, psb.league_id""",
             lid_params,
         ).fetchall()
 
         pit_career = conn.execute(
-            f"""SELECT gp.player_id, gp.league_id,
-                       SUM(gp.w) + COALESCE(cp.w, 0) AS w,
-                       SUM(gp.sv) + COALESCE(cp.sv, 0) AS sv,
-                       SUM(gp.k) + COALESCE(cp.k, 0) AS k,
-                       COUNT(DISTINCT gp.season) AS tracked_yrs,
-                       SUM(gp.w) AS tracked_w, SUM(gp.sv) AS tracked_sv, SUM(gp.k) AS tracked_k
-                FROM game_pitching gp
-                JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+            f"""SELECT psp.player_id, psp.league_id,
+                       SUM(psp.w) + COALESCE(cp.w, 0) AS w,
+                       SUM(psp.sv) + COALESCE(cp.sv, 0) AS sv,
+                       SUM(psp.k) + COALESCE(cp.k, 0) AS k,
+                       COUNT(*) AS tracked_yrs,
+                       SUM(psp.w) AS tracked_w, SUM(psp.sv) AS tracked_sv, SUM(psp.k) AS tracked_k
+                FROM player_season_pitching psp
                 LEFT JOIN career_baseline_pitching cp
-                  ON cp.save_id = gp.save_id AND cp.player_id = gp.player_id AND cp.league_id = gp.league_id
-                WHERE gp.save_id = ? {lid_filter.replace('league_id', 'gp.league_id')}
-                GROUP BY gp.player_id, gp.league_id""",
+                  ON cp.save_id = psp.save_id AND cp.player_id = psp.player_id AND cp.league_id = psp.league_id
+                WHERE psp.save_id = ? {lid_filter.replace('league_id', 'psp.league_id')}
+                GROUP BY psp.player_id, psp.league_id""",
             lid_params,
         ).fetchall()
 
@@ -3566,11 +4230,12 @@ def get_active_streaks(
     limit: int = 8,
 ) -> List[Dict[str, Any]]:
     """
-    Computes currently active (unbroken) regular-season streaks for active players,
-    sorted by closeness to the next milestone threshold & streak heat.
+    Returns currently active (unbroken) regular-season streaks for active players,
+    served from the precomputed `player_active_streaks` cache table.
     """
     with get_conn() as conn:
-        # Latest regular-season date for the selected league (or overall)
+        _ensure_streaks_cache(conn, save_id)
+
         l_sql = "SELECT MAX(game_date) AS mx FROM games WHERE save_id = ? AND is_postseason = 0"
         l_params: List[Any] = [save_id]
         if league_id:
@@ -3583,150 +4248,65 @@ def get_active_streaks(
         except ValueError:
             cutoff_dt = "2000-01-01"
 
-        # Load player metadata
-        p_sql = """
-            SELECT p.player_id, p.name, p.current_team_id, p.league_id, p.is_retired,
-                   t.name AS team_name
-            FROM players p
+        sql = """
+            SELECT s.player_id, s.subject, s.stat_key, s.current_val, s.last_date,
+                   p.name AS player_name, t.name AS team_name
+            FROM player_active_streaks s
+            JOIN players p ON p.save_id = s.save_id AND p.player_id = s.player_id
             LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
-            WHERE p.save_id = ? AND p.is_retired = 0
+            WHERE s.save_id = ? AND s.last_date >= ? AND p.is_retired = 0
         """
-        p_params: List[Any] = [save_id]
+        params: List[Any] = [save_id, cutoff_dt]
         if league_id:
-            p_sql += " AND p.league_id = ?"; p_params.append(league_id)
+            sql += " AND s.league_id = ? AND p.league_id = ?"
+            params.extend([league_id, league_id])
         if team_id:
-            p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
-        players_meta = {r["player_id"]: dict(r) for r in conn.execute(p_sql, p_params)}
-        if not players_meta:
-            return []
+            sql += " AND s.team_id = ? AND p.current_team_id = ?"
+            params.extend([team_id, team_id])
 
-        # Batting streaks
-        bat_specs = [
-            ("streak_h", 5, [15, 20, 25, 30, 40], "경기 연속 안타", "common"),
-            ("streak_ob", 10, [20, 30, 40, 50], "경기 연속 출루", "common"),
-            ("streak_hr", 2, [4, 5, 6, 7, 8], "경기 연속 홈런", "rare"),
-            ("streak_rbi", 4, [7, 10, 12], "경기 연속 타점", "common"),
-            ("streak_sb", 3, [5, 7, 10], "경기 연속 도루", "common"),
-        ]
-        bat_cur: Dict[Tuple[int, str], int] = defaultdict(int)
-        bat_last_dt: Dict[int, str] = {}
-        b_sql = """
-            SELECT gb.player_id, gb.team_id, gb.game_date, gb.ab, gb.h, gb.hr, gb.rbi, gb.bb, gb.hbp, gb.sf, gb.sb
-            FROM game_batting gb
-            JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-            WHERE gb.save_id = ?
-        """
-        b_params: List[Any] = [save_id]
-        if league_id:
-            b_sql += " AND gb.league_id = ?"; b_params.append(league_id)
-        b_sql += " ORDER BY gb.game_date ASC, gb.game_id ASC"
-        bat_last_tid: Dict[int, int] = {}
-        for row in conn.execute(b_sql, b_params):
-            pid = row["player_id"]
-            if pid not in players_meta:
-                continue
-            bat_last_dt[pid] = row["game_date"]
-            bat_last_tid[pid] = row["team_id"]
-            pa = (row["ab"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0) + (row["sf"] or 0)
-            checks = [
-                ("streak_h", (row["h"] or 0) >= 1, pa > 0),
-                ("streak_ob", ((row["h"] or 0) + (row["bb"] or 0) + (row["hbp"] or 0)) >= 1, pa > 0),
-                ("streak_hr", (row["hr"] or 0) >= 1, pa > 0),
-                ("streak_rbi", (row["rbi"] or 0) >= 1, pa > 0),
-                ("streak_sb", (row["sb"] or 0) >= 1, True),
-            ]
-            for sk, cond, counts in checks:
-                if cond:
-                    bat_cur[(pid, sk)] += 1
-                elif counts:
-                    bat_cur[(pid, sk)] = 0
+        rows = conn.execute(sql, params).fetchall()
 
-        # Pitching streaks
-        pit_specs = [
-            ("streak_w", 4, [8, 10, 12, 15], "연승", "rare"),
-            ("streak_sv", 6, [15, 20, 25, 30, 40], "연속 세이브", "common"),
-            ("streak_hld", 5, [10, 15, 20], "연속 홀드", "common"),
-            ("streak_qs", 4, [8, 10, 12, 15], "경기 연속 QS", "common"),
-            ("streak_qs_plus", 3, [5, 7, 10], "경기 연속 QS+", "rare"),
-        ]
-        pit_cur: Dict[Tuple[int, str], int] = defaultdict(int)
-        pit_last_dt: Dict[int, str] = {}
-        pit_last_tid: Dict[int, int] = {}
-        gp_sql = """
-            SELECT gp.player_id, gp.team_id, gp.game_date, gp.is_starter, gp.outs, gp.er, gp.decision, gp.w, gp.l, gp.sv, gp.hld
-            FROM game_pitching gp
-            JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
-            WHERE gp.save_id = ?
-        """
-        gp_params: List[Any] = [save_id]
-        if league_id:
-            gp_sql += " AND gp.league_id = ?"; gp_params.append(league_id)
-        gp_sql += " ORDER BY gp.game_date ASC, gp.game_id ASC"
-        for row in conn.execute(gp_sql, gp_params):
-            pid = row["player_id"]
-            if pid not in players_meta:
-                continue
-            pit_last_dt[pid] = row["game_date"]
-            pit_last_tid[pid] = row["team_id"]
-            dec = (row["decision"] or "").upper()
-            if (row["w"] or 0) > 0:
-                pit_cur[(pid, "streak_w")] += 1
-            elif (row["l"] or 0) > 0:
-                pit_cur[(pid, "streak_w")] = 0
-            if (row["sv"] or 0) > 0:
-                pit_cur[(pid, "streak_sv")] += 1
-            elif dec == "BS":
-                pit_cur[(pid, "streak_sv")] = 0
-            if (row["hld"] or 0) > 0:
-                pit_cur[(pid, "streak_hld")] += 1
-            elif dec == "BS" or (row["l"] or 0) > 0:
-                pit_cur[(pid, "streak_hld")] = 0
-            if row["is_starter"]:
-                outs, er = row["outs"] or 0, row["er"] or 0
-                pit_cur[(pid, "streak_qs")] = (pit_cur[(pid, "streak_qs")] + 1) if (outs >= 18 and er <= 3) else 0
-                pit_cur[(pid, "streak_qs_plus")] = (pit_cur[(pid, "streak_qs_plus")] + 1) if (outs >= 21 and er <= 3) else 0
+    spec_map = {
+        ("batting", s[0]): s for s in _BAT_STREAK_SPECS
+    }
+    spec_map.update({
+        ("pitching", s[0]): s for s in _PIT_STREAK_SPECS
+    })
 
     results: List[Dict[str, Any]] = []
+    for r in rows:
+        spec = spec_map.get((r["subject"], r["stat_key"]))
+        if not spec:
+            continue
+        s_key, min_show, targets, unit_ko, base_tier = spec
+        val = r["current_val"]
+        if val < min_show:
+            continue
+        next_t = next((t for t in targets if t > val), targets[-1])
+        if val >= targets[-1]:
+            tier = "legendary"
+            pct = 100.0
+            rem = 0
+        else:
+            pct = round(min(99.0, (val / next_t) * 100), 1)
+            rem = next_t - val
+            tier = "epic" if val >= targets[1] else ("rare" if val >= targets[0] else base_tier)
+        results.append({
+            "player_id": r["player_id"],
+            "player_name": r["player_name"],
+            "team_name": r["team_name"] or "",
+            "subject": r["subject"],
+            "stat_key": s_key,
+            "current": val,
+            "next_target": next_t,
+            "remaining": rem,
+            "progress_pct": pct,
+            "tier": tier,
+            "label": f"{val}{unit_ko} 진행 중",
+            "target_label": f"다음 목표 {next_t}{unit_ko}" if rem > 0 else f"{targets[-1]}+ 달성 유지 중",
+            "last_date": r["last_date"],
+        })
 
-    def _collect(cur_map, last_dt_map, last_tid_map, specs, subject):
-        for (pid, sk), val in cur_map.items():
-            if last_dt_map.get(pid, "") < cutoff_dt:
-                continue
-            if team_id and last_tid_map.get(pid) != team_id:
-                continue
-            for s_key, min_show, targets, unit_ko, base_tier in specs:
-                if s_key != sk or val < min_show:
-                    continue
-                next_t = next((t for t in targets if t > val), targets[-1])
-                if val >= targets[-1]:
-                    tier = "legendary"
-                    pct = 100.0
-                    rem = 0
-                else:
-                    pct = round(min(99.0, (val / next_t) * 100), 1)
-                    rem = next_t - val
-                    tier = "epic" if val >= targets[1] else ("rare" if val >= targets[0] else base_tier)
-                pm = players_meta[pid]
-                results.append({
-                    "player_id": pid,
-                    "player_name": pm["name"],
-                    "team_name": pm["team_name"] or "",
-                    "subject": subject,
-                    "stat_key": sk,
-                    "current": val,
-                    "next_target": next_t,
-                    "remaining": rem,
-                    "progress_pct": pct,
-                    "tier": tier,
-                    "label": f"{val}{unit_ko} 진행 중",
-                    "target_label": f"다음 목표 {next_t}{unit_ko}" if rem > 0 else f"{targets[-1]}+ 달성 유지 중",
-                    "last_date": last_dt_map.get(pid, ""),
-                })
-
-    _collect(bat_cur, bat_last_dt, bat_last_tid, bat_specs, "batting")
-    _collect(pit_cur, pit_last_dt, pit_last_tid, pit_specs, "pitching")
-
-    # Prioritize streaks closest to or past a milestone, then longest streaks
     tier_rank = {"legendary": 4, "epic": 3, "rare": 2, "common": 1}
     results.sort(key=lambda x: (-tier_rank.get(x["tier"], 1), -x["progress_pct"], -x["current"]))
     return results[:limit]

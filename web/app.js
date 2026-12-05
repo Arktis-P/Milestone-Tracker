@@ -28,34 +28,44 @@ const state = {
 };
 
 const SCOPE_LABELS = {
-  career: "통산",
+  game: "경기",
   season: "시즌",
+  career: "통산",
   streak: "연속",
-  ps_career: "PS 통산",
+  ps_game: "PS 경기",
   ps_season: "단일 PS",
+  ps_career: "PS 통산",
   ps_streak: "PS 연속",
   postseason: "포스트시즌",
-  game: "경기",
   history: "이력",
 };
 
 const STAT_KEY_KO = {
+  __debut__: "데뷔 첫 기록",
   g: "경기수", h: "안타", hr: "홈런", rbi: "타점", r: "득점", sb: "도루", bb: "볼넷",
   avg: "타율", obp: "출루율", ops: "OPS", gs: "선발등판", ip: "이닝", w: "승리",
   hld: "홀드", sv: "세이브", k: "탈삼진", era: "ERA", fip: "FIP",
   first_start_w: "데뷔 선발승", first_relief_w: "데뷔 구원승",
-  club_hr_sb: "호타준족 클럽 (HR-SB)", triple_crown_batting: "타자 트리플 크라운", triple_crown_pitching: "투수 트리플 크라운",
-  title_avg: "타격왕", title_hr: "홈런왕", title_rbi: "타점왕", title_h: "안타왕", title_obp: "출루왕", title_sb: "도루왕", title_ops: "OPS 1위",
-  title_era: "ERA 1위", title_fip: "FIP 1위", title_w: "다승왕", title_sv: "구원왕", title_hld: "홀드왕", title_k: "탈삼진왕", title_ip: "최다이닝", title_wpct: "승률왕",
-  cycle: "사이클링 히트", cg: "완투", sho: "완봉", maddux: "매덕스", no_hitter: "노히트노런", perfect_game: "퍼펙트게임",
+  club_hr_sb: "홈런-도루 클럽", triple_crown_batting: "타자 트리플크라운", triple_crown_pitching: "투수 트리플크라운",
+  ps_berth: "포스트시즌 진출", ps_win_wc: "와일드카드 승리", ps_win_ds: "디비전 시리즈 승리",
+  ps_win_cs: "리그챔피언십 승리", ps_win_ws: "월드시리즈 우승",
+  title_avg: "타격왕", title_hr: "홈런왕", title_rbi: "타점왕", title_h: "안타왕", title_r: "득점왕", title_obp: "출루왕", title_sb: "도루왕", title_ops: "OPS 1위",
+  title_era: "ERA 1위", title_fip: "FIP 1위", title_w: "다승왕", title_sv: "구원왕(세이브)", title_hld: "홀드왕", title_k: "탈삼진왕", title_ip: "최다이닝 1위", title_wpct: "승률왕",
+  award_bat_wm: "이주의/이달의 타자상", award_bat_pos: "포지션별 타격상",
+  award_pit_wm: "이주의/이달의 투수상", award_reliever: "구원투수상", award_cy: "사이영상",
+  award_allstar: "올스타 출전/선정", award_rookie_wm: "이주의/이달의 신인상", award_roy: "신인왕",
+  award_defense: "포지션별 수비상", award_mvp: "리그 MVP",
+  cycle: "사이클링히트", cg: "완투", sho: "완봉", maddux: "매덕스", no_hitter: "노히트노런", perfect_game: "퍼펙트게임",
   team_no_hitter: "팀 노히트노런", team_perfect_game: "팀 퍼펙트게임",
   all_starters_hit: "선발 전원 안타", all_starters_run: "선발 전원 득점", all_starters_rbi: "선발 전원 타점",
-  grand_slam: "만루 홈런", walkoff_hr: "끝내기 홈런", walkoff_hit: "끝내기 안타", walkoff_other: "끝내기 결승점",
-  immaculate_inning: "무결점 이닝 (9구 3K)", b2b_hr: "연속 타자 홈런 (백투백)",
-  streak_h: "연속 경기 안타", streak_hr: "연속 경기 홈런", streak_rbi: "연속 경기 타점",
+  all_batters_hit: "출장 전원 안타", all_batters_run: "출장 전원 득점", all_batters_rbi: "출장 전원 타점",
+  grand_slam: "만루홈런", walkoff_hr: "끝내기 홈런", walkoff_hit: "끝내기 안타", walkoff_other: "끝내기 타점",
+  immaculate_inning: "무결점 이닝", b2b_hr: "연속 타자 홈런",
+  streak_h: "연속 경기 안타", streak_hr: "연속 경기 홈런", streak_r: "연속 경기 득점", streak_rbi: "연속 경기 타점",
   streak_ob: "연속 경기 출루", streak_sb: "연속 경기 도루", streak_g: "연속 경기 출장",
-  consec_ab_h: "연타석 안타", consec_ab_hr: "연타석 홈런",
-  streak_w: "연승", streak_sv: "연속 세이브", streak_hld: "연속 홀드",
+  consec_ab_h: "연타석 안타", consec_ab_hr: "연타석 홈런", consec_ab_k: "연타석 삼진",
+  streak_scoreless_ip: "연속 무실점 이닝", streak_nohit_ip: "연속 노히트 이닝", streak_perfect_ip: "연속 퍼펙트 이닝",
+  streak_w: "연속 경기 승리", streak_sv: "연속 경기 세이브", streak_hld: "연속 경기 홀드",
   streak_qs: "연속 경기 QS", streak_qs_plus: "연속 경기 QS+",
 };
 
@@ -63,6 +73,7 @@ const SUBJECT_LABELS = {
   batting: "타자",
   pitching: "투수",
   team: "팀",
+  common: "공통",
 };
 
 const TIER_LABELS = {
@@ -314,8 +325,10 @@ async function initSaves() {
   }
 
   const st = await api("/api/status");
+  let prefetched = null;
   if (st.active_save) {
     sel.value = st.active_save.path;
+    prefetched = st;
   } else {
     const firstPath = sel.options[0].value;
     if (firstPath) {
@@ -327,6 +340,7 @@ async function initSaves() {
     }
   }
   syncCustomSelect(sel);
+  return prefetched;
 }
 
 async function loadTeamOptions() {
@@ -351,8 +365,8 @@ async function loadTeamOptions() {
   updateScopeUI();
 }
 
-async function refreshStatus() {
-  const initialSt = await api("/api/status");
+async function refreshStatus(prefetchedStatus = null) {
+  const initialSt = prefetchedStatus || (await api("/api/status"));
   const trackedLeagues = (initialSt.leagues || []).filter((x) => x.tracked);
 
   const lf = document.getElementById("leagueFilter");
@@ -382,9 +396,11 @@ async function refreshStatus() {
   }
   syncCustomSelect(lf);
 
-  await loadTeamOptions();
-
-  const st = await api("/api/status" + activeScopeParams());
+  const scopeQs = activeScopeParams();
+  const [, st] = await Promise.all([
+    loadTeamOptions(),
+    scopeQs ? api("/api/status" + scopeQs) : Promise.resolve(initialSt),
+  ]);
   state.status = st;
   const c = st.counts || {};
 
@@ -441,6 +457,7 @@ async function refreshStatus() {
   document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
   state.lastSyncSignature = `${lastSyncedIso || ""}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
   renderRollbackUI(st.rollback_status);
+  renderExportBanner(st);
   updateScopeUI();
 }
 
@@ -479,29 +496,8 @@ async function loadDashboard() {
     <div class="kpi-cell"><span class="kpi-label">등록 선수</span><div class="kpi-right"><div class="kpi-val">${(c.players || 0).toLocaleString()}</div><div class="kpi-sub">은퇴 ${c.retired_players || 0} · 신생팀 ${c.expansion_teams || 0}</div></div></div>
   `;
 
-  // Season-End Export Reminder Banner
-  const banner = document.getElementById("seasonEndBanner");
-  const unv = (c.unverified_completed_seasons || []).filter((u) => {
-    return localStorage.getItem(`dismiss_export_${u.league_id}_${u.season}`) !== "1";
-  });
-  if (banner) {
-    if (unv.length > 0) {
-      const top = unv[0];
-      banner.innerHTML = `
-        <div class="banner-text">
-          <b>${esc(top.league_abbr)} ${top.season} 정규시즌 종료 감지 (${esc(top.end_date)})</b> —
-          OOTP에서 새 스탯 파일을 Export한 뒤 아래 버튼을 눌러 시즌 기록과 통산 기준선을 확인·갱신하세요.
-        </div>
-        <div class="banner-actions">
-          <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
-          <button id="btnBannerVerifyExport" class="btn btn-primary" onclick="runExportVerify()">새 스탯 파일 확인 · 갱신</button>
-          <button class="btn btn-secondary" onclick="dismissExportBanner(${top.league_id}, ${top.season})">닫기</button>
-        </div>`;
-      banner.classList.remove("hidden");
-    } else {
-      banner.classList.add("hidden");
-    }
-  }
+  // Season-End / Initial Export Reminder Banner
+  renderExportBanner(st);
 
   const [uni, hist, hl] = await Promise.all([
     api("/api/milestones/unified" + activeScopeParams({ limit: 40 })),
@@ -752,14 +748,16 @@ async function loadPlayers() {
     : `<tr><td colspan="7" class="empty-state">선수가 없습니다.</td></tr>`;
 }
 
-async function openPlayer(playerId) {
+async function openPlayer(playerId, opts = {}) {
+  const pushHist = opts.pushHistory !== false;
   state.selectedPlayerId = playerId;
   if (state.activeTab !== "players") {
-    switchTab("players", false);
+    switchTab("players", false, { pushHistory: false });
     loadPlayers();
   } else {
     document.querySelectorAll("#playersBody tr").forEach((tr) => tr.classList.remove("selected-row"));
   }
+  if (pushHist) pushNavState();
   const panel = document.getElementById("playerDetailPanel");
   document.getElementById("playerDetailMeta").textContent = `ID #${playerId}`;
   panel.innerHTML = `<div class="empty-state">불러오는 중...</div>`;
@@ -1024,7 +1022,8 @@ function expandAllRuleGroups(open) {
   state.expandedRuleGroups.clear();
   if (open) {
     for (const r of state.rulesCache) {
-      state.expandedRuleGroups.add(`${r.scope}|${r.stat_type}|${r.stat_key}`);
+      const isDebut = (r.scope === "career" || r.scope === "ps_career") && (r.threshold === 1 || r.stat_key === "first_start_w" || r.stat_key === "first_relief_w");
+      state.expandedRuleGroups.add(isDebut ? `${r.scope}|${r.stat_type}|__debut__` : `${r.scope}|${r.stat_type}|${r.stat_key}`);
     }
   }
   renderGroupedRules();
@@ -1050,7 +1049,7 @@ function renderGroupedRules() {
   const filtered = state.rulesCache.filter((r) => {
     if (state.ruleScope) {
       if (state.ruleScope === "postseason") {
-        if (!["ps_career", "ps_season", "ps_streak"].includes(r.scope)) return false;
+        if (!["ps_game", "ps_career", "ps_season", "ps_streak"].includes(r.scope)) return false;
       } else if (r.scope !== state.ruleScope) {
         return false;
       }
@@ -1066,10 +1065,11 @@ function renderGroupedRules() {
   const visibleCnt = filtered.filter((r) => r.visible !== 0).length;
   document.getElementById("rulesRowCount").textContent = `${filtered.length} rules (표시 ${visibleCnt})`;
 
-  // Group by scope | stat_type | stat_key
+  // Group by scope | stat_type | stat_key (keeping debut first-records in their own group)
   const groups = new Map();
   for (const r of filtered) {
-    const gk = `${r.scope}|${r.stat_type}|${r.stat_key}`;
+    const isDebut = (r.scope === "career" || r.scope === "ps_career") && (r.threshold === 1 || r.stat_key === "first_start_w" || r.stat_key === "first_relief_w");
+    const gk = isDebut ? `${r.scope}|${r.stat_type}|__debut__` : `${r.scope}|${r.stat_type}|${r.stat_key}`;
     if (!groups.has(gk)) groups.set(gk, []);
     groups.get(gk).push(r);
   }
@@ -1082,15 +1082,16 @@ function renderGroupedRules() {
   const cardsHtml = [];
   for (const [gk, list] of groups.entries()) {
     const first = list[0];
+    const isDebutGroup = gk.endsWith("|__debut__");
     const isOpen = state.expandedRuleGroups.has(gk);
     const visCount = list.filter((x) => x.visible !== 0).length;
     const allVis = visCount === list.length;
     const idsJson = JSON.stringify(list.map((x) => x.id));
-    const skKo = STAT_KEY_KO[first.stat_key] || first.stat_key.toUpperCase();
+    const skKo = isDebutGroup ? "데뷔 첫 기록" : (STAT_KEY_KO[first.stat_key] || first.stat_key.toUpperCase());
     const safeGk = gk.replace(/'/g, "\\'");
 
     const pills = list.map((x) => {
-      const lbl = x.threshold === 1 && list.length === 1 ? x.label : x.threshold.toLocaleString();
+      const lbl = (x.threshold === 1 && (list.length === 1 || isDebutGroup)) ? x.label.replace(/^(PS )?데뷔 첫 /, "") : x.threshold.toLocaleString();
       return `<span class="rule-pill-mini ${x.visible === 0 ? "is-hidden" : ""}" title="${esc(x.label)} (${x.tier})">${esc(lbl)}</span>`;
     }).join("");
 
@@ -1116,8 +1117,14 @@ function renderGroupedRules() {
                 <td style="text-align:center;">
                   <input type="checkbox" ${r.enabled ? "checked" : ""} onchange="updateRuleField(${r.id}, {enabled: this.checked})" />
                 </td>
-                <td class="num"><b>${r.threshold.toLocaleString()}</b></td>
-                <td>${esc(r.label)}</td>
+                <td class="num">
+                  <input type="number" class="inline-input" style="width:74px;text-align:right;font-family:var(--mono);font-weight:700;" value="${r.threshold}"
+                    onchange="if(this.value !== '' && Number(this.value) > 0) updateRuleField(${r.id}, {threshold: Number(this.value)})" />
+                </td>
+                <td>
+                  <input type="text" class="inline-input" style="width:100%;min-width:120px;" value="${esc(r.label)}"
+                    onchange="if(this.value.trim()) updateRuleField(${r.id}, {label: this.value.trim()})" />
+                </td>
                 <td>
                   <select class="ctrl-select" style="height:22px;font-size:11px;" onchange="updateRuleField(${r.id}, {tier: this.value})">
                     <option value="common" ${r.tier === "common" ? "selected" : ""}>Common</option>
@@ -1190,6 +1197,14 @@ async function updateRuleField(ruleId, payload) {
 async function deleteRule(id) {
   await api(`/api/milestones/rules/${id}`, { method: "DELETE" });
   showToast("규칙을 삭제했습니다.");
+  await refreshStatus();
+  loadRulesTable();
+}
+
+async function resetDefaultRules() {
+  if (!confirm("모든 마일스톤 기준을 기본 프리셋으로 복원하고 기록을 재계산할까요?")) return;
+  await api("/api/milestones/rules/reset-defaults", { method: "POST" });
+  showToast("기본 마일스톤 기준을 복원하고 재계산했습니다.");
   await refreshStatus();
   loadRulesTable();
 }
@@ -1368,11 +1383,121 @@ async function toggleLeague(leagueId, tracked) {
   loadTeamsAndLeagues();
 }
 
-/* ---------- Navigation & Event Bindings ---------- */
-function switchTab(tab, reload = true) {
+/* ---------- Navigation & Browser History ---------- */
+const _navHistory = {
+  idx: 0,
+  maxIdx: 0,
+  restoring: false,
+};
+
+function _currentNavSnapshot() {
+  return {
+    tab: state.activeTab || "dashboard",
+    almanacCategory: state.almanacCategory || "major_awards",
+    selectedPlayerId: state.activeTab === "players" ? (state.selectedPlayerId || null) : null,
+  };
+}
+
+function _sameNavSnapshot(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.tab === b.tab &&
+    (a.tab !== "almanac" || a.almanacCategory === b.almanacCategory) &&
+    (a.tab !== "players" || (a.selectedPlayerId || null) === (b.selectedPlayerId || null))
+  );
+}
+
+function _updateNavButtons() {
+  const btnBack = document.getElementById("btnNavBack");
+  const btnFwd = document.getElementById("btnNavForward");
+  if (btnBack) btnBack.disabled = _navHistory.idx <= 0;
+  if (btnFwd) btnFwd.disabled = _navHistory.idx >= _navHistory.maxIdx;
+}
+
+function pushNavState() {
+  if (_navHistory.restoring) return;
+  const snap = _currentNavSnapshot();
+  const cur = window.history.state;
+  if (cur && cur.__nav && _sameNavSnapshot(cur.__nav, snap)) {
+    _updateNavButtons();
+    return;
+  }
+  _navHistory.idx += 1;
+  _navHistory.maxIdx = _navHistory.idx;
+  try {
+    window.history.pushState({ __nav: snap, __idx: _navHistory.idx }, "", window.location.pathname + window.location.search);
+  } catch (e) {}
+  _updateNavButtons();
+}
+
+function initNavHistory() {
+  const snap = _currentNavSnapshot();
+  _navHistory.idx = 0;
+  _navHistory.maxIdx = 0;
+  try {
+    window.history.replaceState({ __nav: snap, __idx: 0 }, "", window.location.pathname + window.location.search);
+  } catch (e) {}
+  _updateNavButtons();
+}
+
+async function _applyNavSnapshot(snap) {
+  if (!snap || !snap.tab) return;
+  // Close any open modal when navigating via history
+  document.querySelectorAll(".modal-backdrop:not(.hidden)").forEach((el) => el.classList.add("hidden"));
+
+  _navHistory.restoring = true;
+  try {
+    if (snap.tab === "almanac") {
+      state.almanacCategory = snap.almanacCategory || "major_awards";
+      document.querySelectorAll("#almanacCategoryChips .chip").forEach((c) => {
+        c.classList.toggle("active", c.dataset.cat === state.almanacCategory);
+      });
+      const needReload = state.activeTab !== "almanac" || !state.almanacData;
+      switchTab("almanac", needReload, { pushHistory: false });
+      if (!needReload) {
+        renderAlmanacCategory(state.almanacCategory);
+      }
+    } else if (snap.tab === "players") {
+      if (snap.selectedPlayerId) {
+        await openPlayer(snap.selectedPlayerId, { pushHistory: false });
+      } else {
+        state.selectedPlayerId = null;
+        switchTab("players", true, { pushHistory: false });
+        const panel = document.getElementById("playerDetailPanel");
+        const meta = document.getElementById("playerDetailMeta");
+        if (meta) meta.textContent = "선수를 선택하세요";
+        if (panel) panel.innerHTML = `<div class="empty-state">왼쪽 목록에서 선수를 클릭하면 통산·시즌 스탯과 마일스톤을 확인할 수 있습니다.</div>`;
+      }
+    } else {
+      switchTab(snap.tab, true, { pushHistory: false });
+    }
+  } finally {
+    _navHistory.restoring = false;
+    _updateNavButtons();
+  }
+}
+
+window.addEventListener("popstate", (e) => {
+  const st = e.state;
+  if (!st || !st.__nav) return;
+  if (typeof st.__idx === "number") {
+    _navHistory.idx = st.__idx;
+    if (_navHistory.idx > _navHistory.maxIdx) _navHistory.maxIdx = _navHistory.idx;
+  }
+  _applyNavSnapshot(st.__nav);
+});
+
+const _btnNavBack = document.getElementById("btnNavBack");
+if (_btnNavBack) _btnNavBack.addEventListener("click", () => window.history.back());
+const _btnNavFwd = document.getElementById("btnNavForward");
+if (_btnNavFwd) _btnNavFwd.addEventListener("click", () => window.history.forward());
+
+function switchTab(tab, reload = true, opts = {}) {
+  const pushHist = opts.pushHistory !== false;
   state.activeTab = tab;
   document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tab}`));
+  if (pushHist) pushNavState();
   if (reload) loadCurrentTab();
 }
 
@@ -1384,11 +1509,13 @@ async function loadAlmanac() {
   renderAlmanacCategory(state.almanacCategory);
 }
 
-function selectAlmanacCategory(cat) {
+function selectAlmanacCategory(cat, opts = {}) {
+  const pushHist = opts.pushHistory !== false;
   state.almanacCategory = cat;
   document.querySelectorAll("#almanacCategoryChips .chip").forEach((c) => {
     c.classList.toggle("active", c.dataset.cat === cat);
   });
+  if (pushHist) pushNavState();
   renderAlmanacCategory(cat);
 }
 
@@ -1514,18 +1641,19 @@ function renderAlmanacCategory(cat) {
   if (cat === "titles_batting") {
     const byYr = cats.titles_batting || {};
     const cols = [
-      { key: "타격왕", label: "타격왕" },
-      { key: "홈런왕", label: "홈런왕" },
-      { key: "타점왕", label: "타점왕" },
-      { key: "안타왕", label: "안타왕" },
-      { key: "도루왕", label: "도루왕" },
-      { key: "출루왕", label: "출루왕" },
-      { key: "OPS 1위", label: "OPS 1위" },
+      { key: "title_avg", label: "타격왕" },
+      { key: "title_hr", label: "홈런왕" },
+      { key: "title_rbi", label: "타점왕" },
+      { key: "title_h", label: "안타왕" },
+      { key: "title_r", label: "득점왕" },
+      { key: "title_sb", label: "도루왕" },
+      { key: "title_obp", label: "출루왕" },
+      { key: "title_ops", label: "OPS 1위" },
     ];
     bodyEl.innerHTML = subleagues.map((sub) =>
       buildMatrixSection(`${sub} 타격 타이틀`, cols, (yr, key) => {
         const list = byYr[String(yr)] || [];
-        return list.filter((t) => (t.subleague || "") === sub && (t.base_label || "") === key);
+        return list.filter((t) => (t.subleague || "") === sub && (t.stat_key || "") === key);
       }, "타이틀")
     ).join("");
     return;
@@ -1535,19 +1663,19 @@ function renderAlmanacCategory(cat) {
   if (cat === "titles_pitching") {
     const byYr = cats.titles_pitching || {};
     const cols = [
-      { key: "다승왕", label: "다승왕" },
-      { key: "ERA 1위", label: "ERA 1위" },
-      { key: "탈삼진왕", label: "탈삼진왕" },
-      { key: "구원왕", label: "세이브왕" },
-      { key: "홀드왕", label: "홀드왕" },
-      { key: "승률왕", label: "승률왕" },
-      { key: "최다이닝 1위", label: "최다이닝" },
-      { key: "FIP 1위", label: "FIP 1위" },
+      { key: "title_w", label: "다승왕" },
+      { key: "title_era", label: "ERA 1위" },
+      { key: "title_k", label: "탈삼진왕" },
+      { key: "title_sv", label: "세이브왕" },
+      { key: "title_hld", label: "홀드왕" },
+      { key: "title_wpct", label: "승률왕" },
+      { key: "title_ip", label: "최다이닝" },
+      { key: "title_fip", label: "FIP 1위" },
     ];
     bodyEl.innerHTML = subleagues.map((sub) =>
       buildMatrixSection(`${sub} 투구 타이틀`, cols, (yr, key) => {
         const list = byYr[String(yr)] || [];
-        return list.filter((t) => (t.subleague || "") === sub && (t.base_label || "") === key);
+        return list.filter((t) => (t.subleague || "") === sub && (t.stat_key || "") === key);
       }, "타이틀")
     ).join("");
     return;
@@ -2044,7 +2172,7 @@ document.getElementById("btnVerifyExport").addEventListener("click", async () =>
     const b2 = document.getElementById("btnBannerVerifyExport");
     if (b2) {
       b2.disabled = false;
-      b2.textContent = "새 스탯 파일 확인 · 갱신";
+      b2.textContent = b2.dataset.label || "새 스탯 파일 확인 · 갱신";
     }
   }
 });
@@ -2461,11 +2589,69 @@ document.getElementById("boxScoreModal").addEventListener("click", (e) => {
   if (e.target.id === "boxScoreModal") closeBoxModal();
 });
 
+function renderExportBanner(st) {
+  const banner = document.getElementById("seasonEndBanner");
+  if (!banner) return;
+  if (!st || !st.active_save) {
+    banner.classList.add("hidden");
+    return;
+  }
+  const c = st.counts || {};
+  const saveId = st.active_save.id;
+  const saveName = st.active_save.name || "";
+
+  // 1) Season-end export verification reminder
+  const unv = (c.unverified_completed_seasons || []).filter((u) => {
+    return localStorage.getItem(`dismiss_export_${u.league_id}_${u.season}`) !== "1";
+  });
+  if (unv.length > 0) {
+    const top = unv[0];
+    const btnLabel = "새 스탯 파일 확인 · 갱신";
+    banner.innerHTML = `
+      <div class="banner-text">
+        <b>${esc(top.league_abbr)} ${top.season} 정규시즌 종료 감지 (${esc(top.end_date)})</b> —
+        OOTP에서 새 스탯 파일을 Export한 뒤 아래 버튼을 눌러 시즌 기록과 통산 기준선을 확인·갱신하세요.
+      </div>
+      <div class="banner-actions">
+        <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
+        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify()">${btnLabel}</button>
+        <button class="btn btn-secondary" onclick="dismissExportBanner(${top.league_id}, ${top.season})">닫기</button>
+      </div>`;
+    banner.classList.remove("hidden");
+    return;
+  }
+
+  // 2) Initial save setup: prompt to import historical player stats baseline once
+  if (c.needs_initial_export && localStorage.getItem(`dismiss_initial_export_${saveId}`) !== "1") {
+    const btnLabel = c.export_files_present ? "스탯 파일 불러오기" : "스탯 파일 확인 · 갱신";
+    const desc = c.export_files_present
+      ? `<code>import_export</code> 폴더에서 스탯 파일이 감지되었습니다. 아래 버튼을 눌러 선수들의 지난 통산 기록과 초기 기준선을 불러오세요.`
+      : `이 세이브의 과거 통산 기록이 아직 불러와지지 않았습니다. OOTP에서 스탯 파일을 Export한 뒤 아래 버튼을 눌러 초기 데이터를 세팅하세요.`;
+    banner.innerHTML = `
+      <div class="banner-text">
+        <b>초기 스탯 세팅 안내 (${esc(saveName)})</b> — ${desc}
+      </div>
+      <div class="banner-actions">
+        <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
+        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify()">${btnLabel}</button>
+        <button class="btn btn-secondary" onclick="dismissInitialExportBanner(${saveId})">닫기</button>
+      </div>`;
+    banner.classList.remove("hidden");
+    return;
+  }
+
+  banner.classList.add("hidden");
+}
+
 function openExportGuide() {
   openSetupGuide("export");
 }
 function dismissExportBanner(lid, season) {
   localStorage.setItem(`dismiss_export_${lid}_${season}`, "1");
+  document.getElementById("seasonEndBanner").classList.add("hidden");
+}
+function dismissInitialExportBanner(saveId) {
+  localStorage.setItem(`dismiss_initial_export_${saveId}`, "1");
   document.getElementById("seasonEndBanner").classList.add("hidden");
 }
 function runExportVerify() {
@@ -2641,14 +2827,25 @@ function renderRollbackUI(rb) {
       const dayNote = rb.include_world_date_recommended
         ? ` (${esc(rb.world_date)} 당일 미저장 경기 포함)`
         : "";
+      const reason = rb.rollback_reason || "";
+      let badgeText = "크래시 / 롤백 감지";
+      let badgeCls = "tag-warn";
+      let detailMsg = `세이브 저장일 <b>${esc(rb.world_date)}</b>보다 앞선 기록이 DB에 있습니다: <b>${aheadGames.toLocaleString()}경기</b> (~${esc(rb.db_max_game_date)})${dayNote}.`;
+      if (reason === "date_regression") {
+        badgeText = "크래시 롤백 확정";
+        badgeCls = "tag-danger";
+        detailMsg = `세이브 저장일 <b>${esc(rb.world_date)}</b> 이후 날짜 역행이 감지되었습니다 (DB 최신 ~${esc(rb.db_max_game_date)}, <b>${aheadGames.toLocaleString()}경기</b>${dayNote}). 크래시 복구를 진행하세요.`;
+      } else if (reason === "ootp_restarted") {
+        badgeText = "크래시 후 재실행 감지";
+        detailMsg = `현재 실행 중인 OOTP 이전 세션의 미저장 기록이 DB에 남아 있습니다: <b>${aheadGames.toLocaleString()}경기</b> (~${esc(rb.db_max_game_date)})${dayNote}. 크래시로 롤백됐다면 복구하세요.`;
+      } else if (reason === "ootp_not_running") {
+        badgeText = "미저장 종료 / 크래시 감지";
+        detailMsg = `OOTP가 종료되었지만 세이브 저장일 <b>${esc(rb.world_date)}</b>보다 앞선 기록(<b>${aheadGames.toLocaleString()}경기</b>, ~${esc(rb.db_max_game_date)})${dayNote}이 남아 있습니다. 크래시로 종료됐다면 복구하세요.`;
+      }
       banner.innerHTML = `
         <div class="rollback-banner-text">
-          <span class="tag tag-warn">미저장 / 롤백 감지</span>
-          <span>
-            세이브 저장일 <b>${esc(rb.world_date)}</b>보다 앞선 기록이 DB에 있습니다:
-            <b>${aheadGames.toLocaleString()}경기</b> (~${esc(rb.db_max_game_date)})${dayNote}.
-            정상 플레이 중이라면 그대로 두고, <b>크래시로 롤백</b>됐다면 복구하세요.
-          </span>
+          <span class="tag ${badgeCls}">${badgeText}</span>
+          <span>${detailMsg}</span>
         </div>
         <div class="rollback-banner-actions">
           <button type="button" class="btn btn-xs btn-primary" id="btnBannerOpenRollback">크래시 복구...</button>
@@ -2672,6 +2869,9 @@ function renderRollbackUI(rb) {
     const parts = [];
     if (rb.world_date) {
       parts.push(`마지막 정상 저장: <b>${esc(rb.world_date)}</b>${rb.saved_at ? ` (${esc(rb.saved_at)})` : ""}`);
+    }
+    if (rb.rollback_reason === "normal_unsaved" && aheadGames > 0) {
+      parts.push(`<span class="tag tag-accent">정상 플레이 중 · 미저장 ${aheadGames.toLocaleString()}경기 (다음 자동저장 시 반영)</span>`);
     }
     if (rb.autosave_date) {
       parts.push(`자동저장 백업: <code>${esc(rb.autosave_date)}</code>`);
@@ -2860,14 +3060,18 @@ function startAutoRefreshLoop() {
       const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
       if (modalOpen || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
-      const st = await api("/api/status" + activeScopeParams());
-      if (!st || !st.active_save) return;
-      const c = st.counts || {};
-      const lastSyncedIso = c.last_synced_at || st.active_save.last_synced_at || "";
-      const sig = `${lastSyncedIso}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
-      if (state.lastSyncSignature && sig !== state.lastSyncSignature) {
+      const chk = await api("/api/sync-check");
+      if (!chk || !chk.active_save_id) return;
+      const sig = chk.signature || "";
+      if (!state.lastSyncCheckSig) {
+        state.lastSyncCheckSig = sig;
+        return;
+      }
+      if (sig !== state.lastSyncCheckSig) {
+        state.lastSyncCheckSig = sig;
         await refreshStatus();
         await loadCurrentTab();
+        const c = (state.status && state.status.counts) || {};
         const actDate = c.global_latest_activity_date || c.latest_activity_date || "";
         showToast(`자동 동기화 반영됨${actDate ? ` (인게임 최신: ${actDate})` : ""}`, 2600);
       }
@@ -2879,9 +3083,12 @@ function startAutoRefreshLoop() {
 
 async function boot() {
   document.querySelectorAll("select.ctrl-select").forEach(enhanceSelect);
-  await initSettingsAndTheme();
-  await initSaves();
-  await refreshStatus();
+  const [, prefetchedStatus] = await Promise.all([
+    initSettingsAndTheme(),
+    initSaves(),
+  ]);
+  await refreshStatus(prefetchedStatus);
+  initNavHistory();
   await loadDashboard();
   startAutoRefreshLoop();
 }

@@ -233,6 +233,7 @@ def parse_game_log_summary(
     immaculate_innings: List[Dict[str, Any]] = []
     b2b_hrs: List[Dict[str, Any]] = []
     batter_pa: Dict[str, List[str]] = {}
+    pitcher_pa: Dict[str, List[str]] = {}
     walkoff: Optional[Dict[str, Any]] = None
 
     half = ""
@@ -352,6 +353,8 @@ def parse_game_log_summary(
                 if cur_batter_id is not None:
                     if not cur_pa_recorded:
                         batter_pa.setdefault(str(cur_batter_id), []).append("HR")
+                        if cur_pitcher_id is not None:
+                            pitcher_pa.setdefault(str(cur_pitcher_id), []).append("H")
                         cur_pa_recorded = True
                     hr_chain.append({
                         "pid": cur_batter_id,
@@ -387,6 +390,8 @@ def parse_game_log_summary(
                 _flush_hr_chain()
                 if cur_batter_id is not None and not cur_pa_recorded:
                     batter_pa.setdefault(str(cur_batter_id), []).append("H")
+                    if cur_pitcher_id is not None:
+                        pitcher_pa.setdefault(str(cur_pitcher_id), []).append("H")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
                     next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
@@ -407,6 +412,8 @@ def parse_game_log_summary(
                 _flush_hr_chain()
                 if cur_batter_id is not None and not cur_pa_recorded:
                     batter_pa.setdefault(str(cur_batter_id), []).append("W")
+                    if cur_pitcher_id is not None:
+                        pitcher_pa.setdefault(str(cur_pitcher_id), []).append("W")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
                     next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
@@ -433,6 +440,8 @@ def parse_game_log_summary(
                 inn_ks += 1
                 if cur_batter_id is not None and not cur_pa_recorded:
                     batter_pa.setdefault(str(cur_batter_id), []).append("O")
+                    if cur_pitcher_id is not None:
+                        pitcher_pa.setdefault(str(cur_pitcher_id), []).append("K")
                     cur_pa_recorded = True
                 continue
 
@@ -440,6 +449,8 @@ def parse_game_log_summary(
                 _flush_hr_chain()
                 if cur_batter_id is not None and not cur_pa_recorded:
                     batter_pa.setdefault(str(cur_batter_id), []).append("O")
+                    if cur_pitcher_id is not None:
+                        pitcher_pa.setdefault(str(cur_pitcher_id), []).append("O")
                     cur_pa_recorded = True
                 if half == "bottom" and inning_num >= 9 and cur_batter_id is not None:
                     next_block = " ".join(l for l in lines[idx : idx + 5] if l.startswith("[%N]"))
@@ -467,4 +478,5 @@ def parse_game_log_summary(
         "immaculate_innings": immaculate_innings,
         "b2b_hrs": b2b_hrs,
         "batter_pa": {k: ",".join(v) for k, v in batter_pa.items()},
+        "pitcher_pa": {k: ",".join(v) for k, v in pitcher_pa.items()},
     }

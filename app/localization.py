@@ -11,9 +11,168 @@ from .config import APP_DATA_DIR
 CURATED_JSON_PATH = APP_DATA_DIR / "curated_localization.json"
 UNLOCALIZED_JSON_PATH = APP_DATA_DIR / "unlocalized_names.json"
 UNLOCALIZED_CSV_PATH = APP_DATA_DIR / "unlocalized_names.csv"
+OOTP_REF_DIR = APP_DATA_DIR / "ootp_ref"
 _CURATED_CACHE: Optional[Dict[str, Dict[str, str]]] = None
 _CURATED_RAW_CACHE: Optional[Dict[str, Dict[str, str]]] = None
+_OOTP_INJURIES_CACHE: Optional[Dict[str, Any]] = None
+_OOTP_INJURY_TERMS_SORTED: Optional[List[Tuple[str, str]]] = None
+_OOTP_OFF_FIELD_SORTED: Optional[List[Tuple[str, str]]] = None
+_OOTP_NICKNAMES_CACHE: Optional[Dict[str, str]] = None
+_OOTP_NAMES_CACHE: Optional[Dict[str, Dict[str, str]]] = None
 _RE_HANGUL = re.compile(r"[가-힣]")
+
+
+def _load_ootp_injuries() -> Dict[str, Any]:
+    global _OOTP_INJURIES_CACHE, _OOTP_INJURY_TERMS_SORTED, _OOTP_OFF_FIELD_SORTED
+    if _OOTP_INJURIES_CACHE is not None:
+        return _OOTP_INJURIES_CACHE
+    path = OOTP_REF_DIR / "injuries_kr.json"
+    data: Dict[str, Any] = {"diagnosis": {}, "phrase": {}, "off_field": {}}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    _OOTP_INJURIES_CACHE = data
+    # Combine diagnosis + phrase terms sorted longest-first for high-precision body matching
+    merged: Dict[str, str] = {}
+    for k, v in (data.get("phrase") or {}).items():
+        if k and v:
+            merged[k.lower()] = v
+    for k, v in (data.get("diagnosis") or {}).items():
+        if k and v:
+            merged[k.lower()] = v
+    _OOTP_INJURY_TERMS_SORTED = sorted(merged.items(), key=lambda kv: -len(kv[0]))
+    _OOTP_OFF_FIELD_SORTED = sorted(
+        ((k.lower(), v) for k, v in (data.get("off_field") or {}).items() if k and v),
+        key=lambda kv: -len(kv[0]),
+    )
+    return data
+
+
+def localize_injury_phrase(text: str) -> Optional[str]:
+    """Maps an English OOTP injury diagnosis or descriptive phrase to official Korean."""
+    s = re.sub(r"\s+", " ", (text or "").strip()).rstrip(".,;!?")
+    if not s:
+        return None
+    if contains_hangul(s):
+        return s
+    data = _load_ootp_injuries()
+    low = s.lower()
+    diag_map = data.get("diagnosis") or {}
+    phrase_map = data.get("phrase") or {}
+    if low in diag_map:
+        return diag_map[low]
+    if low in phrase_map:
+        return phrase_map[low]
+    for art in ("a ", "an ", "the ", "his "):
+        if low.startswith(art):
+            bare = low[len(art):].strip()
+            if bare in diag_map:
+                return diag_map[bare]
+            if bare in phrase_map:
+                return phrase_map[bare]
+    # Substring longest-match fallback inside extracted clause
+    for en_term, ko_term in (_OOTP_INJURY_TERMS_SORTED or []):
+        if len(en_term) >= 4 and re.search(rf"(?<![a-z]){re.escape(en_term)}(?![a-z])", low):
+            return ko_term
+    return None
+
+
+def extract_and_localize_injury(body: str) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Scans an English OOTP injury news body against the official OOTP 27 injury dictionary.
+    Returns (korean_diagnosis, korean_off_field_cause).
+    """
+    if not body:
+        return None, None
+    _load_ootp_injuries()
+    head = body[:1200].lower()
+    diag_ko: Optional[str] = None
+    for en_term, ko_term in (_OOTP_INJURY_TERMS_SORTED or []):
+        if len(en_term) < 4:
+            continue
+        if en_term in head and re.search(rf"(?<![a-z]){re.escape(en_term)}(?![a-z])", head):
+            diag_ko = ko_term
+            break
+    off_ko: Optional[str] = None
+    for en_ev, ko_ev in (_OOTP_OFF_FIELD_SORTED or []):
+        if en_ev in head:
+            off_ko = ko_ev
+            break
+    return diag_ko, off_ko
+
+
+def _load_ootp_nicknames() -> Dict[str, str]:
+    global _OOTP_NICKNAMES_CACHE
+    if _OOTP_NICKNAMES_CACHE is not None:
+        return _OOTP_NICKNAMES_CACHE
+    path = OOTP_REF_DIR / "team_nicknames_kr.json"
+    data: Dict[str, str] = {}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    _OOTP_NICKNAMES_CACHE = data
+    return data
+
+
+def _load_ootp_names() -> Dict[str, Dict[str, str]]:
+    global _OOTP_NAMES_CACHE
+    if _OOTP_NAMES_CACHE is not None:
+        return _OOTP_NAMES_CACHE
+    path = OOTP_REF_DIR / "names_kr.json"
+    data: Dict[str, Dict[str, str]] = {"first": {}, "last": {}}
+    if path.exists():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    _OOTP_NAMES_CACHE = data
+    return data
+
+
+def _localize_player_via_ootp_names(english_name: str) -> Optional[str]:
+    """Translates an unregistered player name using OOTP 27's official names.xml KR dictionary."""
+    names = _load_ootp_names()
+    first_map = names.get("first") or {}
+    last_map = names.get("last") or {}
+    if not first_map or not last_map:
+        return None
+    parts = english_name.strip().split()
+    if len(parts) < 2 or len(parts) > 4:
+        return None
+    suffix_ko = ""
+    if parts[-1].rstrip(".").lower() in ("jr", "sr", "ii", "iii", "iv"):
+        suf = parts.pop().rstrip(".")
+        suffix_ko = " 주니어" if suf.lower() == "jr" else (" 시니어" if suf.lower() == "sr" else f" {suf.upper()}")
+    if len(parts) < 2:
+        return None
+    first_en = parts[0].lower()
+    last_en = " ".join(parts[1:]).lower()
+    ko_first = first_map.get(first_en)
+    ko_last = last_map.get(last_en)
+    if not ko_last and len(parts) == 3:
+        # Handle 2-part surname or middle name (e.g. "De La Cruz" or "Jose Luis Acevedo")
+        ko_mid = first_map.get(parts[1].lower()) or last_map.get(parts[1].lower())
+        ko_l2 = last_map.get(parts[2].lower())
+        if ko_mid and ko_l2:
+            ko_last = f"{ko_mid} {ko_l2}"
+    if ko_first and ko_last and contains_hangul(ko_first) and contains_hangul(ko_last):
+        return f"{ko_first} {ko_last}{suffix_ko}".strip()
+    return None
+
+
+def _localize_team_via_ootp_nicknames(english_name: str) -> Optional[str]:
+    """Translates an unregistered team name if its nickname is in OOTP's team_nick_names.xml."""
+    nicks = _load_ootp_nicknames()
+    if not nicks:
+        return None
+    low = english_name.strip().lower()
+    if low in nicks:
+        return nicks[low]
+    return None
 
 
 def contains_hangul(text: str) -> bool:
@@ -608,6 +767,9 @@ def auto_localize_name_ex(entity_type: str, english_name: str) -> Tuple[str, str
     if entity_type == "team":
         if name in CURATED_TEAMS:
             return CURATED_TEAMS[name], "team", "curated"
+        ko_nick = _localize_team_via_ootp_nicknames(name)
+        if ko_nick:
+            return ko_nick, "ootp_ref", "ootp_ref"
         return "", "unregistered", "auto"
 
     ko_kr = _lookup_curated_key(CURATED_KR_PLAYERS, low)
@@ -619,6 +781,10 @@ def auto_localize_name_ex(entity_type: str, english_name: str) -> Tuple[str, str
     ko_w = _lookup_curated_key(CURATED_WESTERN_PLAYERS, low)
     if ko_w:
         return ko_w, "western", "curated"
+
+    ko_ootp = _localize_player_via_ootp_names(name)
+    if ko_ootp:
+        return ko_ootp, "ootp_ref", "ootp_ref"
 
     # Never use mechanical transliteration; leave blank so English original name is shown
     return "", "unregistered", "auto"

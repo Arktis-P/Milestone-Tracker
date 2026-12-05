@@ -30,6 +30,15 @@
           <span class="brand-title">OOTP 27 DB</span>
         </div>
 
+        <div class="nav-history-group" role="group" aria-label="페이지 이동">
+          <button id="btnNavBack" class="nav-hist-btn" title="뒤로가기 (Alt+← / 마우스 뒤로 버튼)" disabled aria-label="뒤로가기">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>
+          </button>
+          <button id="btnNavForward" class="nav-hist-btn" title="앞으로가기 (Alt+→ / 마우스 앞으로 버튼)" disabled aria-label="앞으로가기">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>
+          </button>
+        </div>
+
         <select id="saveSelect" class="ctrl-select" title="OOTP 세이브"></select>
         <select id="leagueFilter" class="ctrl-select" title="리그 선택"></select>
         <select id="myTeamSelect" class="ctrl-select" title="내 팀 선택">
@@ -473,13 +482,14 @@
               </div>
               <form id="ruleGenForm" class="rule-form">
                 <select id="genScope" class="ctrl-select">
-                  <option value="career">통산</option>
-                  <option value="season">시즌</option>
-                  <option value="streak">연속 (정규)</option>
-                  <option value="ps_career">PS 통산</option>
-                  <option value="ps_season">단일 PS</option>
-                  <option value="ps_streak">연속 (PS)</option>
                   <option value="game">경기</option>
+                  <option value="season">시즌</option>
+                  <option value="career">통산</option>
+                  <option value="streak">연속 (정규)</option>
+                  <option value="ps_game">PS 경기</option>
+                  <option value="ps_season">단일 PS</option>
+                  <option value="ps_career">PS 통산</option>
+                  <option value="ps_streak">연속 (PS)</option>
                 </select>
                 <select id="genStatType" class="ctrl-select">
                   <option value="batting">타자</option>
@@ -520,13 +530,14 @@
                 <summary>단일 규칙 직접 추가 (고급 · 배타 그룹 지정)</summary>
                 <form id="ruleForm" class="rule-form" style="border-top:1px solid var(--border-subtle);">
                   <select id="ruleScope" class="ctrl-select">
-                    <option value="career">통산</option>
-                    <option value="season">시즌</option>
-                    <option value="streak">연속 (정규)</option>
-                    <option value="ps_career">PS 통산</option>
-                    <option value="ps_season">단일 PS</option>
-                    <option value="ps_streak">연속 (PS)</option>
                     <option value="game">경기</option>
+                    <option value="season">시즌</option>
+                    <option value="career">통산</option>
+                    <option value="streak">연속 (정규)</option>
+                    <option value="ps_game">PS 경기</option>
+                    <option value="ps_season">단일 PS</option>
+                    <option value="ps_career">PS 통산</option>
+                    <option value="ps_streak">연속 (PS)</option>
                   </select>
                   <select id="ruleStatType" class="ctrl-select">
                     <option value="batting">타자</option>
@@ -572,17 +583,18 @@
               <div class="toolbar-left" style="gap:6px;flex-wrap:wrap;">
                 <div class="chip-bar" id="ruleScopeChips">
                   <button class="chip active" data-rscope="">전체 항목</button>
-                  <button class="chip" data-rscope="career">통산</button>
+                  <button class="chip" data-rscope="game">경기</button>
                   <button class="chip" data-rscope="season">시즌</button>
+                  <button class="chip" data-rscope="career">통산</button>
                   <button class="chip" data-rscope="streak">연속</button>
                   <button class="chip" data-rscope="postseason">포스트시즌</button>
-                  <button class="chip" data-rscope="game">경기</button>
                 </div>
                 <input id="ruleSearch" class="ctrl-input" style="width:170px;" placeholder="항목 · 라벨 검색" />
               </div>
               <div class="toolbar-right" style="gap:6px;">
                 <button type="button" class="btn btn-xs btn-secondary" onclick="expandAllRuleGroups(true)">전체 펼치기</button>
                 <button type="button" class="btn btn-xs btn-secondary" onclick="expandAllRuleGroups(false)">전체 접기</button>
+                <button type="button" class="btn btn-xs btn-secondary" onclick="resetDefaultRules()" title="기본 마일스톤 기준으로 복원하고 재계산합니다">기본 기준 복원</button>
                 <span class="panel-meta" id="rulesRowCount">0 rules</span>
               </div>
             </div>

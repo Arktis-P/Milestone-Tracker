@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
 
-from .config import APP_DATA_DIR, DB_PATH, DEFAULT_MILESTONE_RULES
+from .config import APP_DATA_DIR, DB_PATH, DEFAULT_MILESTONE_RULES, RULES_PRESET_VERSION
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -296,6 +296,7 @@ CREATE TABLE IF NOT EXISTS milestone_rules (
     group_key TEXT,
     enabled INTEGER NOT NULL DEFAULT 1,
     visible INTEGER NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 9999,
     UNIQUE(stat_type, scope, stat_key, threshold)
 );
 
@@ -400,16 +401,84 @@ CREATE TABLE IF NOT EXISTS game_pbp_summary (
     FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS player_season_batting (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS player_season_pitching (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    hld INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, player_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS player_active_streaks (
+    save_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER,
+    subject TEXT NOT NULL,
+    stat_key TEXT NOT NULL,
+    current_val INTEGER NOT NULL,
+    last_date TEXT NOT NULL,
+    PRIMARY KEY (save_id, league_id, player_id, subject, stat_key),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_games_save_league_date ON games(save_id, league_id, game_date);
+CREATE INDEX IF NOT EXISTS idx_games_save_season ON games(save_id, league_id, season, is_postseason);
+CREATE INDEX IF NOT EXISTS idx_games_save_away ON games(save_id, away_team_id);
+CREATE INDEX IF NOT EXISTS idx_games_save_home ON games(save_id, home_team_id);
 CREATE INDEX IF NOT EXISTS idx_gb_save_player ON game_batting(save_id, player_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_gb_save_season ON game_batting(save_id, league_id, season);
 CREATE INDEX IF NOT EXISTS idx_gp_save_player ON game_pitching(save_id, player_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_gp_save_season ON game_pitching(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_psb_save_league_season ON player_season_batting(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_psp_save_league_season ON player_season_pitching(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_streaks_save_league_team ON player_active_streaks(save_id, league_id, team_id);
 CREATE INDEX IF NOT EXISTS idx_feats_save_type ON special_feats(save_id, feat_type, game_date);
 CREATE INDEX IF NOT EXISTS idx_feats_save_player ON special_feats(save_id, player_id, league_id);
+CREATE INDEX IF NOT EXISTS idx_feats_save_league_team ON special_feats(save_id, league_id, team_id);
 CREATE INDEX IF NOT EXISTS idx_events_save_type ON league_events(save_id, event_type, message_id);
+CREATE INDEX IF NOT EXISTS idx_events_save_league_date ON league_events(save_id, league_id, event_date);
 CREATE INDEX IF NOT EXISTS idx_milestones_save ON milestones_achieved(save_id, achieved_date);
 CREATE INDEX IF NOT EXISTS idx_milestones_save_player ON milestones_achieved(save_id, player_id, league_id);
+CREATE INDEX IF NOT EXISTS idx_milestones_save_league_team ON milestones_achieved(save_id, league_id, team_id);
+CREATE INDEX IF NOT EXISTS idx_players_save_league_team ON players(save_id, league_id, current_team_id);
 CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
 """
 
@@ -418,6 +487,22 @@ def _ensure_column(conn: sqlite3.Connection, table: str, col: str, col_def: str)
     existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
     if col not in existing:
         conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {col_def}")
+
+
+def reset_milestone_rules_to_defaults(conn: sqlite3.Connection) -> int:
+    """Replaces milestone_rules with DEFAULT_MILESTONE_RULES in exact sort_order."""
+    conn.execute("DELETE FROM milestones_achieved")
+    conn.execute("DELETE FROM special_feats")
+    conn.execute("DELETE FROM milestone_rules")
+    for idx, (st, sc, sk, th, lbl, tier, cd_start, grp) in enumerate(DEFAULT_MILESTONE_RULES):
+        so = (idx + 1) * 10
+        conn.execute(
+            """INSERT INTO milestone_rules
+               (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled, visible, sort_order)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)""",
+            (st, sc, sk, th, lbl, tier, cd_start, grp, so),
+        )
+    return len(DEFAULT_MILESTONE_RULES)
 
 
 def init_db(db_path: Path = DB_PATH) -> None:
@@ -435,6 +520,7 @@ def init_db(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, "milestone_rules", "countdown_start", "INTEGER")
         _ensure_column(conn, "milestone_rules", "group_key", "TEXT")
         _ensure_column(conn, "milestone_rules", "visible", "INTEGER NOT NULL DEFAULT 1")
+        _ensure_column(conn, "milestone_rules", "sort_order", "INTEGER NOT NULL DEFAULT 9999")
         _ensure_column(conn, "milestones_achieved", "opponent_player_id", "INTEGER")
         _ensure_column(conn, "milestones_achieved", "opponent_player_name", "TEXT")
         _ensure_column(conn, "milestones_achieved", "play_context", "TEXT")
@@ -468,27 +554,40 @@ def init_db(db_path: Path = DB_PATH) -> None:
         conn.execute("UPDATE localization_names SET source = 'manual' WHERE is_manual = 1 AND source != 'manual'")
         conn.execute("UPDATE localization_names SET first_seen_at = updated_at WHERE first_seen_at IS NULL AND updated_at IS NOT NULL")
 
-        # Seed / backfill default milestone rules (preserving user edits on existing rows)
-        for st, sc, sk, th, lbl, tier, cd_start, grp in DEFAULT_MILESTONE_RULES:
-            row = conn.execute(
-                "SELECT id, tier, countdown_start, group_key FROM milestone_rules "
-                "WHERE stat_type=? AND scope=? AND stat_key=? AND threshold=?",
-                (st, sc, sk, th),
-            ).fetchone()
-            if not row:
-                conn.execute(
-                    """INSERT INTO milestone_rules
-                       (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                    (st, sc, sk, th, lbl, tier, cd_start, grp),
-                )
-            else:
-                # Backfill tier/countdown_start/group_key if still unset from old schema
-                if row[2] is None and cd_start is not None:
+        # Seed / migrate default milestone rules
+        preset_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'rules_preset_version'"
+        ).fetchone()
+        if not preset_row or preset_row[0] != RULES_PRESET_VERSION:
+            reset_milestone_rules_to_defaults(conn)
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES ('rules_preset_version', ?)",
+                (RULES_PRESET_VERSION,),
+            )
+        else:
+            # Preserve user edits on existing rows, backfill any missing defaults & sort_order
+            for idx, (st, sc, sk, th, lbl, tier, cd_start, grp) in enumerate(DEFAULT_MILESTONE_RULES):
+                so = (idx + 1) * 10
+                row = conn.execute(
+                    "SELECT id, tier, countdown_start, group_key, sort_order FROM milestone_rules "
+                    "WHERE stat_type=? AND scope=? AND stat_key=? AND threshold=?",
+                    (st, sc, sk, th),
+                ).fetchone()
+                if not row:
                     conn.execute(
-                        "UPDATE milestone_rules SET tier=?, countdown_start=?, group_key=? WHERE id=?",
-                        (tier, cd_start, grp, row[0]),
+                        """INSERT INTO milestone_rules
+                           (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key, enabled, visible, sort_order)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)""",
+                        (st, sc, sk, th, lbl, tier, cd_start, grp, so),
                     )
+                else:
+                    if row[4] != so:
+                        conn.execute("UPDATE milestone_rules SET sort_order=? WHERE id=?", (so, row[0]))
+                    if row[2] is None and cd_start is not None:
+                        conn.execute(
+                            "UPDATE milestone_rules SET tier=?, countdown_start=?, group_key=? WHERE id=?",
+                            (tier, cd_start, grp, row[0]),
+                        )
 
         # Default app settings
         conn.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('theme', 'light')")
@@ -501,6 +600,8 @@ def get_conn(db_path: Path = DB_PATH) -> Iterator[sqlite3.Connection]:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA temp_store=MEMORY;")
+    conn.execute("PRAGMA cache_size=-32000;")
     try:
         yield conn
         conn.commit()
