@@ -465,8 +465,12 @@ CREATE INDEX IF NOT EXISTS idx_games_save_away ON games(save_id, away_team_id);
 CREATE INDEX IF NOT EXISTS idx_games_save_home ON games(save_id, home_team_id);
 CREATE INDEX IF NOT EXISTS idx_gb_save_player ON game_batting(save_id, player_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_gb_save_season ON game_batting(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_gb_save_season_only ON game_batting(save_id, season);
 CREATE INDEX IF NOT EXISTS idx_gp_save_player ON game_pitching(save_id, player_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_gp_save_season ON game_pitching(save_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_gp_save_season_only ON game_pitching(save_id, season);
+CREATE INDEX IF NOT EXISTS idx_esb_save_season ON export_season_batting(save_id, season);
+CREATE INDEX IF NOT EXISTS idx_esp_save_season ON export_season_pitching(save_id, season);
 CREATE INDEX IF NOT EXISTS idx_psb_save_league_season ON player_season_batting(save_id, league_id, season);
 CREATE INDEX IF NOT EXISTS idx_psp_save_league_season ON player_season_pitching(save_id, league_id, season);
 CREATE INDEX IF NOT EXISTS idx_streaks_save_league_team ON player_active_streaks(save_id, league_id, team_id);
@@ -478,6 +482,7 @@ CREATE INDEX IF NOT EXISTS idx_events_save_league_date ON league_events(save_id,
 CREATE INDEX IF NOT EXISTS idx_milestones_save ON milestones_achieved(save_id, achieved_date);
 CREATE INDEX IF NOT EXISTS idx_milestones_save_player ON milestones_achieved(save_id, player_id, league_id);
 CREATE INDEX IF NOT EXISTS idx_milestones_save_league_team ON milestones_achieved(save_id, league_id, team_id);
+CREATE INDEX IF NOT EXISTS idx_milestones_save_season_rule ON milestones_achieved(save_id, season, rule_id);
 CREATE INDEX IF NOT EXISTS idx_players_save_league_team ON players(save_id, league_id, current_team_id);
 CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
 """

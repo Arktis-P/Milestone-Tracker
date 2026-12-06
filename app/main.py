@@ -997,10 +997,10 @@ def api_clear_rollback_cutoff():
 
 
 @app.post("/api/verify-exports")
-def api_verify_exports():
+def api_verify_exports(force_full: bool = Query(False)):
     active = _require_active_save()
     with _sync_lock:
-        result = import_and_verify_exports(active["id"])
+        result = import_and_verify_exports(active["id"], force_full=force_full)
     _flush_pending_sync_async()
     return result
 

@@ -2129,17 +2129,19 @@ document.getElementById("btnSync").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("btnVerifyExport").addEventListener("click", async () => {
+document.getElementById("btnVerifyExport").addEventListener("click", async (ev) => {
   const btn = document.getElementById("btnVerifyExport");
   const bannerBtn = document.getElementById("btnBannerVerifyExport");
+  const forceFull = Boolean(ev && ev.shiftKey);
   btn.disabled = true;
-  btn.textContent = "확인 · 갱신 중...";
+  btn.textContent = forceFull ? "전체 재적재 중..." : "확인 · 갱신 중...";
   if (bannerBtn) {
     bannerBtn.disabled = true;
     bannerBtn.textContent = "확인 · 갱신 중...";
   }
   try {
-    const r = await api("/api/verify-exports", { method: "POST" });
+    const url = forceFull ? "/api/verify-exports?force_full=true" : "/api/verify-exports";
+    const r = await api(url, { method: "POST" });
     if (r.status === "no_export_files") {
       showToast(r.message, 5000);
     } else {
@@ -2158,10 +2160,22 @@ document.getElementById("btnVerifyExport").addEventListener("click", async () =>
           6000
         );
       } else {
-        showToast(
-          `스탯 파일 갱신 완료${yrNote} — 타자 ${r.baseline_batters}명 · 투수 ${r.baseline_pitchers}명 반영`,
-          4500
-        );
+        const updSeasons = Array.isArray(r.updated_seasons) ? r.updated_seasons : [];
+        const seasonRange = updSeasons.length === 1
+          ? `${updSeasons[0]}시즌`
+          : (updSeasons.length > 1 ? `${updSeasons[0]}~${updSeasons[updSeasons.length - 1]}시즌` : "");
+        const timeTag = typeof r.elapsed_sec === "number" ? ` · ${r.elapsed_sec}초` : "";
+        if (r.mode === "incremental") {
+          showToast(
+            `스탯 파일 증분 갱신 완료${yrNote} — ${seasonRange || "최신 시즌"} 반영${timeTag}`,
+            4500
+          );
+        } else {
+          showToast(
+            `스탯 파일 전체 갱신 완료${yrNote} — 타자 ${r.baseline_batters}명 · 투수 ${r.baseline_pitchers}명 반영${timeTag}`,
+            4500
+          );
+        }
       }
     }
   } catch (err) {

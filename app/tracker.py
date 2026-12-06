@@ -2020,6 +2020,7 @@ def _evaluate_rate_and_team_milestones(
     conn: sqlite3.Connection,
     save_id: int,
     rules: List[dict],
+    target_seasons: Optional[Set[int]] = None,
 ) -> List[tuple]:
     """
     Evaluates:
@@ -2027,12 +2028,18 @@ def _evaluate_rate_and_team_milestones(
       2) Season-end batting & pitching rate milestones (AVG/OBP/OPS, ERA/FIP) for completed seasons
          using official MLB qualification (PA >= 3.1 * G_team, IP >= 1.0 * G_team)
       3) Retired career rate milestones (Career PA >= 3,000, Career IP >= 1,000.0)
+      4) Season-end League Titles & Triple Crowns
+    When `target_seasons` is provided, restricts season-end rate & title evaluation to those seasons only
+    and skips team wins / retired career rates (used for fast incremental export calibration).
     Returns list of tuples ready for `milestones_achieved`.
     """
     rows_out: List[tuple] = []
 
     # --- 1. Team Season Wins ---
-    team_win_rules = [r for r in rules if r["stat_type"] == "team" and r["scope"] == "season" and r["stat_key"] == "w"]
+    team_win_rules = (
+        [r for r in rules if r["stat_type"] == "team" and r["scope"] == "season" and r["stat_key"] == "w"]
+        if target_seasons is None else []
+    )
     if team_win_rules:
         team_wins: Dict[Tuple[int, int, int], int] = defaultdict(int)
         for g in conn.execute(
@@ -2058,6 +2065,10 @@ def _evaluate_rate_and_team_milestones(
                     ))
 
     completed_seasons = _get_completed_seasons(conn, save_id)
+    if target_seasons is not None:
+        completed_seasons = {
+            ls: info for ls, info in completed_seasons.items() if ls[1] in target_seasons
+        }
 
     def _next_day(iso_dt: str) -> str:
         try:
@@ -2076,33 +2087,66 @@ def _evaluate_rate_and_team_milestones(
     pit_export_calibrated: Set[Tuple[int, int]] = set()
 
     if completed_seasons:
-        for r in conn.execute(
-            """SELECT gb.player_id, gb.league_id, gb.season, gb.team_id
-               FROM game_batting gb
-               JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-               WHERE gb.save_id = ?
-               ORDER BY gb.game_date ASC, gb.game_id ASC""",
-            (save_id,),
-        ):
+        target_season_list = sorted({s for (_, s) in completed_seasons.keys()})
+        ts_ph = ",".join("?" for _ in target_season_list)
+
+        if target_seasons is not None:
+            bat_lt_sql = (
+                f"""SELECT gb.player_id, gb.league_id, gb.season, gb.team_id
+                    FROM game_batting gb
+                    JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                    WHERE gb.save_id = ? AND gb.season IN ({ts_ph})
+                    ORDER BY gb.game_date ASC, gb.game_id ASC"""
+            )
+            bat_lt_params = [save_id, *target_season_list]
+            pit_lt_sql = (
+                f"""SELECT gp.player_id, gp.league_id, gp.season, gp.team_id
+                    FROM game_pitching gp
+                    JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                    WHERE gp.save_id = ? AND gp.season IN ({ts_ph})
+                    ORDER BY gp.game_date ASC, gp.game_id ASC"""
+            )
+            pit_lt_params = [save_id, *target_season_list]
+            exp_bat_sql = (
+                f"""SELECT player_id, league_id, season, team_id, pa, ab, r, h, doubles AS d2, triples AS d3,
+                           hr, rbi, sb, bb, hbp, sf
+                    FROM export_season_batting WHERE save_id = ? AND season IN ({ts_ph})"""
+            )
+            exp_bat_params = [save_id, *target_season_list]
+            exp_pit_sql = (
+                f"""SELECT player_id, league_id, season, team_id, outs, er, hr, bb, hbp, k, w, l, sv, hld
+                    FROM export_season_pitching WHERE save_id = ? AND season IN ({ts_ph})"""
+            )
+            exp_pit_params = [save_id, *target_season_list]
+        else:
+            bat_lt_sql = """SELECT gb.player_id, gb.league_id, gb.season, gb.team_id
+                            FROM game_batting gb
+                            JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                            WHERE gb.save_id = ?
+                            ORDER BY gb.game_date ASC, gb.game_id ASC"""
+            bat_lt_params = [save_id]
+            pit_lt_sql = """SELECT gp.player_id, gp.league_id, gp.season, gp.team_id
+                            FROM game_pitching gp
+                            JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                            WHERE gp.save_id = ?
+                            ORDER BY gp.game_date ASC, gp.game_id ASC"""
+            pit_lt_params = [save_id]
+            exp_bat_sql = """SELECT player_id, league_id, season, team_id, pa, ab, r, h, doubles AS d2, triples AS d3,
+                                    hr, rbi, sb, bb, hbp, sf
+                             FROM export_season_batting WHERE save_id = ?"""
+            exp_bat_params = [save_id]
+            exp_pit_sql = """SELECT player_id, league_id, season, team_id, outs, er, hr, bb, hbp, k, w, l, sv, hld
+                             FROM export_season_pitching WHERE save_id = ?"""
+            exp_pit_params = [save_id]
+
+        for r in conn.execute(bat_lt_sql, bat_lt_params):
             bat_last_team[(r["player_id"], r["league_id"], r["season"])] = r["team_id"]
 
-        for r in conn.execute(
-            """SELECT gp.player_id, gp.league_id, gp.season, gp.team_id
-               FROM game_pitching gp
-               JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
-               WHERE gp.save_id = ?
-               ORDER BY gp.game_date ASC, gp.game_id ASC""",
-            (save_id,),
-        ):
+        for r in conn.execute(pit_lt_sql, pit_lt_params):
             pit_last_team[(r["player_id"], r["league_id"], r["season"])] = r["team_id"]
 
         # 1) Load Export-calibrated regular-season stats first
-        for row in conn.execute(
-            """SELECT player_id, league_id, season, team_id, pa, ab, r, h, doubles AS d2, triples AS d3,
-                      hr, rbi, sb, bb, hbp, sf
-               FROM export_season_batting WHERE save_id = ?""",
-            (save_id,),
-        ):
+        for row in conn.execute(exp_bat_sql, exp_bat_params):
             ls = (row["league_id"], row["season"])
             if ls not in completed_seasons:
                 continue
@@ -2116,11 +2160,7 @@ def _evaluate_rate_and_team_milestones(
                 "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"], "bb": bb, "hbp": hbp, "sf": sf,
             })
 
-        for row in conn.execute(
-            """SELECT player_id, league_id, season, team_id, outs, er, hr, bb, hbp, k, w, l, sv, hld
-               FROM export_season_pitching WHERE save_id = ?""",
-            (save_id,),
-        ):
+        for row in conn.execute(exp_pit_sql, exp_pit_params):
             ls = (row["league_id"], row["season"])
             if ls not in completed_seasons:
                 continue
@@ -2132,50 +2172,56 @@ def _evaluate_rate_and_team_milestones(
                 "hbp": row["hbp"], "k": row["k"], "w": row["w"], "l": row["l"], "sv": row["sv"], "hld": row["hld"],
             })
 
-        # 2) Fallback to box-score sums for any completed season without Export stats
-        for row in conn.execute(
-            """SELECT gb.player_id, gb.league_id, gb.season, MAX(gb.team_id) AS team_id,
-                      SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h, SUM(gb.doubles) AS d2, SUM(gb.triples) AS d3,
-                      SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi, SUM(gb.sb) AS sb,
-                      SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf
-               FROM game_batting gb
-               JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-               WHERE gb.save_id = ?
-               GROUP BY gb.player_id, gb.league_id, gb.season""",
-            (save_id,),
-        ):
-            ls = (row["league_id"], row["season"])
-            if ls not in completed_seasons or ls in bat_export_calibrated:
-                continue
-            tid = bat_last_team.get((row["player_id"], ls[0], ls[1])) or row["team_id"] or 0
-            ab, h, bb, hbp, sf = row["ab"], row["h"], row["bb"], row["hbp"], row["sf"]
-            pa = ab + bb + hbp + sf
-            bat_season_pool[ls].append({
-                "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
-                "pa": pa, "ab": ab, "r": row["r"], "h": h, "d2": row["d2"], "d3": row["d3"],
-                "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"], "bb": bb, "hbp": hbp, "sf": sf,
-            })
+        # 2) Fallback to box-score sums ONLY for completed seasons without Export stats
+        missing_bat_seasons = sorted({s for ls, (_, _) in completed_seasons.items() if ls not in bat_export_calibrated for s in (ls[1],)})
+        if missing_bat_seasons:
+            mb_ph = ",".join("?" for _ in missing_bat_seasons)
+            for row in conn.execute(
+                f"""SELECT gb.player_id, gb.league_id, gb.season, MAX(gb.team_id) AS team_id,
+                           SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h, SUM(gb.doubles) AS d2, SUM(gb.triples) AS d3,
+                           SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi, SUM(gb.sb) AS sb,
+                           SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf
+                    FROM game_batting gb
+                    JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                    WHERE gb.save_id = ? AND gb.season IN ({mb_ph})
+                    GROUP BY gb.player_id, gb.league_id, gb.season""",
+                [save_id, *missing_bat_seasons],
+            ):
+                ls = (row["league_id"], row["season"])
+                if ls not in completed_seasons or ls in bat_export_calibrated:
+                    continue
+                tid = bat_last_team.get((row["player_id"], ls[0], ls[1])) or row["team_id"] or 0
+                ab, h, bb, hbp, sf = row["ab"], row["h"], row["bb"], row["hbp"], row["sf"]
+                pa = ab + bb + hbp + sf
+                bat_season_pool[ls].append({
+                    "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
+                    "pa": pa, "ab": ab, "r": row["r"], "h": h, "d2": row["d2"], "d3": row["d3"],
+                    "hr": row["hr"], "rbi": row["rbi"], "sb": row["sb"], "bb": bb, "hbp": hbp, "sf": sf,
+                })
 
-        for row in conn.execute(
-            """SELECT gp.player_id, gp.league_id, gp.season, MAX(gp.team_id) AS team_id,
-                      SUM(gp.outs) AS outs, SUM(gp.er) AS er, SUM(gp.hr) AS hr,
-                      SUM(gp.bb) AS bb, SUM(gp.hbp) AS hbp, SUM(gp.k) AS k,
-                      SUM(gp.w) AS w, SUM(gp.l) AS l, SUM(gp.sv) AS sv, SUM(gp.hld) AS hld
-               FROM game_pitching gp
-               JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
-               WHERE gp.save_id = ?
-               GROUP BY gp.player_id, gp.league_id, gp.season""",
-            (save_id,),
-        ):
-            ls = (row["league_id"], row["season"])
-            if ls not in completed_seasons or ls in pit_export_calibrated:
-                continue
-            tid = pit_last_team.get((row["player_id"], ls[0], ls[1])) or row["team_id"] or 0
-            pit_season_pool[ls].append({
-                "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
-                "outs": row["outs"] or 0, "er": row["er"], "hr": row["hr"], "bb": row["bb"],
-                "hbp": row["hbp"], "k": row["k"], "w": row["w"], "l": row["l"], "sv": row["sv"], "hld": row["hld"],
-            })
+        missing_pit_seasons = sorted({s for ls, (_, _) in completed_seasons.items() if ls not in pit_export_calibrated for s in (ls[1],)})
+        if missing_pit_seasons:
+            mp_ph = ",".join("?" for _ in missing_pit_seasons)
+            for row in conn.execute(
+                f"""SELECT gp.player_id, gp.league_id, gp.season, MAX(gp.team_id) AS team_id,
+                           SUM(gp.outs) AS outs, SUM(gp.er) AS er, SUM(gp.hr) AS hr,
+                           SUM(gp.bb) AS bb, SUM(gp.hbp) AS hbp, SUM(gp.k) AS k,
+                           SUM(gp.w) AS w, SUM(gp.l) AS l, SUM(gp.sv) AS sv, SUM(gp.hld) AS hld
+                    FROM game_pitching gp
+                    JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                    WHERE gp.save_id = ? AND gp.season IN ({mp_ph})
+                    GROUP BY gp.player_id, gp.league_id, gp.season""",
+                [save_id, *missing_pit_seasons],
+            ):
+                ls = (row["league_id"], row["season"])
+                if ls not in completed_seasons or ls in pit_export_calibrated:
+                    continue
+                tid = pit_last_team.get((row["player_id"], ls[0], ls[1])) or row["team_id"] or 0
+                pit_season_pool[ls].append({
+                    "player_id": row["player_id"], "league_id": ls[0], "season": ls[1], "team_id": tid,
+                    "outs": row["outs"] or 0, "er": row["er"], "hr": row["hr"], "bb": row["bb"],
+                    "hbp": row["hbp"], "k": row["k"], "w": row["w"], "l": row["l"], "sv": row["sv"], "hld": row["hld"],
+                })
 
     # --- 2. Season-End Rate Stats (recorded day after last regular-season game) ---
     bat_season_rate = [r for r in rules if r["stat_type"] == "batting" and r["scope"] == "season" and r["stat_key"] in ("avg", "obp", "ops")]
@@ -2252,7 +2298,10 @@ def _evaluate_rate_and_team_milestones(
                             break
 
     # --- 3. Retired Career Rate Stats (MLB official: PA >= 3,000 / IP >= 1,000.0) ---
-    bat_career_rate = [r for r in rules if r["stat_type"] == "batting" and r["scope"] == "career" and r["stat_key"] in ("avg", "obp", "ops")]
+    bat_career_rate = (
+        [r for r in rules if r["stat_type"] == "batting" and r["scope"] == "career" and r["stat_key"] in ("avg", "obp", "ops")]
+        if target_seasons is None else []
+    )
     if bat_career_rate:
         by_key = defaultdict(list)
         for r in bat_career_rate:
@@ -2301,7 +2350,10 @@ def _evaluate_rate_and_team_milestones(
                         ))
                         break
 
-    pit_career_rate = [r for r in rules if r["stat_type"] == "pitching" and r["scope"] == "career" and r["stat_key"] in ("era", "fip")]
+    pit_career_rate = (
+        [r for r in rules if r["stat_type"] == "pitching" and r["scope"] == "career" and r["stat_key"] in ("era", "fip")]
+        if target_seasons is None else []
+    )
     if pit_career_rate:
         by_key = defaultdict(list)
         for r in pit_career_rate:
@@ -3367,13 +3419,82 @@ def _resolve_context(
     return opp_pid, opp_pname, ctx
 
 
-def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
+def recalculate_export_season_milestones(
+    save_id: int,
+    target_seasons: Set[int],
+) -> int:
+    """
+    Fast incremental recalculation for Export-calibrated seasons ONLY.
+    Export season stats (`export_season_batting`, `export_season_pitching`) only affect
+    season-end rate milestones (AVG/OBP/OPS, ERA/FIP) and season-end league titles / triple crowns.
+    Instead of rescanning all career games, streaks, and single-game feats, this recomputes
+    only those season-end rate/title milestones for `target_seasons`.
+    """
+    with get_conn() as conn:
+        if target_seasons:
+            _sync_team_subleagues(conn, save_id)
+
+            export_affected_keys = RATE_STAT_KEYS | TITLE_STAT_KEYS | {"triple_crown_batting", "triple_crown_pitching"}
+            all_season_rate_title_rules = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM milestone_rules WHERE scope = 'season'"
+                )
+                if r["stat_key"] in export_affected_keys
+            ]
+            all_rule_ids = [r["id"] for r in all_season_rate_title_rules]
+            enabled_rules = [r for r in all_season_rate_title_rules if r["enabled"] == 1]
+
+            season_list = sorted({int(s) for s in target_seasons})
+            if all_rule_ids and season_list:
+                s_ph = ",".join("?" for _ in season_list)
+                r_ph = ",".join("?" for _ in all_rule_ids)
+                conn.execute(
+                    f"DELETE FROM milestones_achieved WHERE save_id = ? AND season IN ({s_ph}) AND rule_id IN ({r_ph})",
+                    [save_id, *season_list, *all_rule_ids],
+                )
+
+            if enabled_rules and season_list:
+                new_rows = _evaluate_rate_and_team_milestones(
+                    conn, save_id, enabled_rules, target_seasons=set(season_list)
+                )
+                if new_rows:
+                    conn.executemany(
+                        """INSERT INTO milestones_achieved (
+                             save_id, rule_id, player_id, team_id, league_id, season, game_id,
+                             achieved_date, value_before, value_after, opponent_team_id,
+                             opponent_player_id, opponent_player_name, play_context
+                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                           ON CONFLICT(save_id, rule_id, player_id, season) DO UPDATE SET
+                             achieved_date = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.achieved_date ELSE milestones_achieved.achieved_date END,
+                             game_id = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.game_id ELSE milestones_achieved.game_id END,
+                             value_before = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.value_before ELSE milestones_achieved.value_before END,
+                             value_after = MAX(milestones_achieved.value_after, excluded.value_after),
+                             opponent_player_id = COALESCE(excluded.opponent_player_id, milestones_achieved.opponent_player_id),
+                             opponent_player_name = COALESCE(excluded.opponent_player_name, milestones_achieved.opponent_player_name),
+                             play_context = CASE WHEN excluded.value_after > milestones_achieved.value_after THEN excluded.play_context ELSE COALESCE(excluded.play_context, milestones_achieved.play_context) END""",
+                        new_rows,
+                    )
+
+        return conn.execute(
+            "SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ?", (save_id,)
+        ).fetchone()[0]
+
+
+def import_and_verify_exports(save_id: int, force_full: bool = False) -> Dict[str, Any]:
     """
     Optional: reads import_export/player_batting_stats.txt & player_pitching_stats.txt
     1. Imports historical career baselines (for seasons prior to tracked box scores)
     2. Upgrades player full names
-    3. Compares box-score tracked season stats against export stats for verification!
+    3. Calibrates completed regular-season stats and verifies against box scores
+
+    Incremental mode (automatic after initial baseline import, unless `force_full=True`):
+      - Skips all historical seasons (< inc_min_season) during text parsing
+      - Preserves immutable `career_baseline_*` and `historical_seasons_*` tables
+      - Replaces only `export_season_*` rows for `season >= inc_min_season`
+      - Recomputes only season-end rate & title milestones for the updated seasons
     """
+    t0 = time.perf_counter()
     with get_conn() as conn:
         save_row = conn.execute("SELECT * FROM saves WHERE id = ?", (save_id,)).fetchone()
         if not save_row:
@@ -3396,8 +3517,49 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
             else:
                 min_box_season = 2026
 
-    if not tracked_lids:
-        tracked_lids = {203, 221}
+        if not tracked_lids:
+            tracked_lids = {203, 221}
+
+        existing_bat_base_cnt = conn.execute(
+            "SELECT COUNT(*) FROM career_baseline_batting WHERE save_id = ?", (save_id,)
+        ).fetchone()[0]
+        existing_pit_base_cnt = conn.execute(
+            "SELECT COUNT(*) FROM career_baseline_pitching WHERE save_id = ?", (save_id,)
+        ).fetchone()[0]
+        has_baseline = (existing_bat_base_cnt > 0) or (existing_pit_base_cnt > 0)
+
+        meta_key = f"export_baseline_meta_{save_id}"
+        expected_meta = f"{min_box_season}:{','.join(str(x) for x in sorted(tracked_lids))}"
+        meta_row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (meta_key,)).fetchone()
+        stored_meta = meta_row["value"] if meta_row else None
+
+        # Determine already-imported max season per tracked league (checking both settings & actual DB rows)
+        db_max_exp_by_lid: Dict[int, int] = {}
+        for r in conn.execute(
+            "SELECT league_id, MAX(season) AS ms FROM export_season_batting WHERE save_id = ? GROUP BY league_id",
+            (save_id,),
+        ):
+            if r["ms"]:
+                db_max_exp_by_lid[int(r["league_id"])] = int(r["ms"])
+        for r in conn.execute(
+            "SELECT league_id, MAX(season) AS ms FROM export_season_pitching WHERE save_id = ? GROUP BY league_id",
+            (save_id,),
+        ):
+            if r["ms"]:
+                lid = int(r["league_id"])
+                db_max_exp_by_lid[lid] = max(db_max_exp_by_lid.get(lid, 0), int(r["ms"]))
+
+        prev_max_by_lid: Dict[int, int] = {}
+        for lid in tracked_lids:
+            srow = conn.execute(
+                "SELECT value FROM app_settings WHERE key = ?", (f"export_max_season_{save_id}_{lid}",)
+            ).fetchone()
+            setting_max = int(srow["value"]) if (srow and str(srow["value"]).isdigit()) else 0
+            db_max = db_max_exp_by_lid.get(lid, 0)
+            if setting_max > 0 and db_max > 0:
+                prev_max_by_lid[lid] = min(setting_max, db_max)
+            elif db_max > 0:
+                prev_max_by_lid[lid] = db_max
 
     exp_dir = save_path / "import_export"
     bat_file = exp_dir / "player_batting_stats.txt"
@@ -3406,125 +3568,190 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
     if not bat_file.exists() and not pit_file.exists():
         return {"status": "no_export_files", "message": "import_export 폴더에 스탯 파일이 없습니다."}
 
-    bat_base, bat_seasons, bat_names = parse_batting_export(bat_file, tracked_lids, min_box_season)
-    pit_base, pit_seasons, pit_names = parse_pitching_export(pit_file, tracked_lids, min_box_season)
+    can_incremental = (
+        not force_full
+        and has_baseline
+        and (stored_meta is None or stored_meta == expected_meta)
+        and len(prev_max_by_lid) == len(tracked_lids)
+        and min(prev_max_by_lid.values()) >= min_box_season
+    )
+    inc_min_season: Optional[int] = min(prev_max_by_lid.values()) if can_incremental else None
+
+    bat_base, bat_seasons, bat_names = parse_batting_export(
+        bat_file, tracked_lids, min_box_season, min_year=inc_min_season
+    )
+    pit_base, pit_seasons, pit_names = parse_pitching_export(
+        pit_file, tracked_lids, min_box_season, min_year=inc_min_season
+    )
     roster_names = parse_roster_names(exp_dir)
 
     all_names = {**roster_names, **bat_names, **pit_names}
 
     with get_conn() as conn:
-        # Clear and reload baselines & export season calibration tables
-        conn.execute("DELETE FROM career_baseline_batting WHERE save_id = ?", (save_id,))
-        conn.execute("DELETE FROM career_baseline_pitching WHERE save_id = ?", (save_id,))
-        conn.execute("DELETE FROM historical_seasons_batting WHERE save_id = ?", (save_id,))
-        conn.execute("DELETE FROM historical_seasons_pitching WHERE save_id = ?", (save_id,))
-        conn.execute("DELETE FROM export_season_batting WHERE save_id = ?", (save_id,))
-        conn.execute("DELETE FROM export_season_pitching WHERE save_id = ?", (save_id,))
+        if inc_min_season is not None:
+            # Incremental mode: preserve immutable baselines & historical seasons; replace only season >= inc_min_season
+            conn.execute(
+                "DELETE FROM export_season_batting WHERE save_id = ? AND season >= ?",
+                (save_id, inc_min_season),
+            )
+            conn.execute(
+                "DELETE FROM export_season_pitching WHERE save_id = ? AND season >= ?",
+                (save_id, inc_min_season),
+            )
+            conn.executemany(
+                """INSERT INTO export_season_batting
+                   (save_id, player_id, league_id, season, team_id, g, pa, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d.get("pa", 0), d["ab"],
+                        d["r"], d["h"], d["doubles"], d["triples"], d["hr"], d["rbi"],
+                        d["bb"], d.get("hbp", 0), d.get("sf", 0), d["k"], d["sb"],
+                    )
+                    for (pid, lid, yr), d in bat_seasons.items()
+                    if yr >= inc_min_season
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO export_season_pitching
+                   (save_id, player_id, league_id, season, team_id, g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d["gs"], d["w"], d["l"],
+                        d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"],
+                        d["bb"], d.get("hbp", 0), d["k"], d["hr"],
+                    )
+                    for (pid, lid, yr), d in pit_seasons.items()
+                    if yr >= inc_min_season
+                ],
+            )
+        else:
+            # Full mode: clear and reload baselines, historical seasons & export season calibration tables
+            conn.execute("DELETE FROM career_baseline_batting WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM career_baseline_pitching WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM historical_seasons_batting WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM historical_seasons_pitching WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM export_season_batting WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM export_season_pitching WHERE save_id = ?", (save_id,))
 
-        conn.executemany(
-            """INSERT INTO career_baseline_batting
-               (save_id, player_id, league_id, max_season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, d["max_season"], d["g"], d["ab"], d["r"], d["h"],
-                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
-                    d["k"], d["sb"],
-                )
-                for (pid, lid), d in bat_base.items()
-            ],
-        )
-        conn.executemany(
-            """INSERT INTO career_baseline_pitching
-               (save_id, player_id, league_id, max_season, g, gs, w, l, sv, hld, outs, h, r, er, bb, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, d["max_season"], d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
-                )
-                for (pid, lid), d in pit_base.items()
-            ],
-        )
-        conn.executemany(
-            """INSERT INTO historical_seasons_batting
-               (save_id, player_id, league_id, season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, yr, d["g"], d["ab"], d["r"], d["h"],
-                    d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
-                    d["k"], d["sb"],
-                )
-                for (pid, lid, yr), d in bat_seasons.items()
-                if yr < min_box_season
-            ],
-        )
-        conn.executemany(
-            """INSERT INTO historical_seasons_pitching
-               (save_id, player_id, league_id, season, g, gs, w, l, sv, outs, h, r, er, bb, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, yr, d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
-                )
-                for (pid, lid, yr), d in pit_seasons.items()
-                if yr < min_box_season
-            ],
-        )
-        conn.executemany(
-            """INSERT INTO export_season_batting
-               (save_id, player_id, league_id, season, team_id, g, pa, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d.get("pa", 0), d["ab"],
-                    d["r"], d["h"], d["doubles"], d["triples"], d["hr"], d["rbi"],
-                    d["bb"], d.get("hbp", 0), d.get("sf", 0), d["k"], d["sb"],
-                )
-                for (pid, lid, yr), d in bat_seasons.items()
-                if yr >= min_box_season
-            ],
-        )
-        conn.executemany(
-            """INSERT INTO export_season_pitching
-               (save_id, player_id, league_id, season, team_id, g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            [
-                (
-                    save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d["gs"], d["w"], d["l"],
-                    d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"],
-                    d["bb"], d.get("hbp", 0), d["k"], d["hr"],
-                )
-                for (pid, lid, yr), d in pit_seasons.items()
-                if yr >= min_box_season
-            ],
-        )
+            conn.executemany(
+                """INSERT INTO career_baseline_batting
+                   (save_id, player_id, league_id, max_season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, d["max_season"], d["g"], d["ab"], d["r"], d["h"],
+                        d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
+                        d["k"], d["sb"],
+                    )
+                    for (pid, lid), d in bat_base.items()
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO career_baseline_pitching
+                   (save_id, player_id, league_id, max_season, g, gs, w, l, sv, hld, outs, h, r, er, bb, k, hr)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, d["max_season"], d["g"], d["gs"], d["w"], d["l"],
+                        d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
+                    )
+                    for (pid, lid), d in pit_base.items()
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO historical_seasons_batting
+                   (save_id, player_id, league_id, season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d["g"], d["ab"], d["r"], d["h"],
+                        d["doubles"], d["triples"], d["hr"], d["rbi"], d["bb"], d.get("hbp", 0), d.get("sf", 0),
+                        d["k"], d["sb"],
+                    )
+                    for (pid, lid, yr), d in bat_seasons.items()
+                    if yr < min_box_season
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO historical_seasons_pitching
+                   (save_id, player_id, league_id, season, g, gs, w, l, sv, outs, h, r, er, bb, k, hr)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d["g"], d["gs"], d["w"], d["l"],
+                        d["sv"], d["outs"], d["h"], d.get("r", 0), d["er"], d["bb"], d["k"], d["hr"],
+                    )
+                    for (pid, lid, yr), d in pit_seasons.items()
+                    if yr < min_box_season
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO export_season_batting
+                   (save_id, player_id, league_id, season, team_id, g, pa, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d.get("pa", 0), d["ab"],
+                        d["r"], d["h"], d["doubles"], d["triples"], d["hr"], d["rbi"],
+                        d["bb"], d.get("hbp", 0), d.get("sf", 0), d["k"], d["sb"],
+                    )
+                    for (pid, lid, yr), d in bat_seasons.items()
+                    if yr >= min_box_season
+                ],
+            )
+            conn.executemany(
+                """INSERT INTO export_season_pitching
+                   (save_id, player_id, league_id, season, team_id, g, gs, w, l, sv, hld, outs, h, r, er, bb, hbp, k, hr)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, d.get("team_id", 0), d["g"], d["gs"], d["w"], d["l"],
+                        d["sv"], d.get("hld", 0), d["outs"], d["h"], d.get("r", 0), d["er"],
+                        d["bb"], d.get("hbp", 0), d["k"], d["hr"],
+                    )
+                    for (pid, lid, yr), d in pit_seasons.items()
+                    if yr >= min_box_season
+                ],
+            )
 
-        # Upgrade full names on tracked players (preserve existing full English names on EN->KO saves)
+        # Upgrade full names on tracked players (only update rows whose name actually changed)
         tracked_player_names = {
             r[0]: r[1]
             for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
         }
-        conn.executemany(
-            "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
-            [
-                (all_names[pid], save_id, pid)
-                for pid, cur_name in tracked_player_names.items()
-                if pid in all_names and not _should_keep_existing_en_name(cur_name, all_names[pid])
-            ],
-        )
+        name_updates = [
+            (all_names[pid], save_id, pid)
+            for pid, cur_name in tracked_player_names.items()
+            if pid in all_names
+            and all_names[pid] != cur_name
+            and not _should_keep_existing_en_name(cur_name, all_names[pid])
+        ]
+        if name_updates:
+            conn.executemany(
+                "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
+                name_updates,
+            )
 
-        # Verification: compare regular-season box-score totals vs regular-season export totals
+        # Verification: compare regular-season box-score totals vs export totals
+        # Use materialized `player_season_batting` when available (milliseconds vs full game_batting scan)
+        verify_min_season = inc_min_season if inc_min_season is not None else min_box_season
         box_bat = conn.execute(
-            """SELECT gb.player_id, gb.league_id, gb.season, SUM(gb.h) AS h, SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi
-               FROM game_batting gb
-               JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-               WHERE gb.save_id = ?
-               GROUP BY gb.player_id, gb.league_id, gb.season""",
-            (save_id,),
+            """SELECT player_id, league_id, season, h, hr, rbi
+               FROM player_season_batting
+               WHERE save_id = ? AND season >= ?""",
+            (save_id, verify_min_season),
         ).fetchall()
+        if not box_bat:
+            box_bat = conn.execute(
+                """SELECT gb.player_id, gb.league_id, gb.season, SUM(gb.h) AS h, SUM(gb.hr) AS hr, SUM(gb.rbi) AS rbi
+                   FROM game_batting gb
+                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                   WHERE gb.save_id = ? AND gb.season >= ?
+                   GROUP BY gb.player_id, gb.league_id, gb.season""",
+                (save_id, verify_min_season),
+            ).fetchall()
 
         matched = 0
         diff_samples = []
@@ -3549,7 +3776,7 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
             "UPDATE saves SET last_export_verified_at = ? WHERE id = ?", (now_iso, save_id)
         )
         # Record highest season present in the exported stats per league (for season-end verification reminders)
-        max_exp_by_lid: Dict[int, int] = {}
+        max_exp_by_lid: Dict[int, int] = dict(prev_max_by_lid) if inc_min_season is not None else {}
         for (_, lid, yr) in bat_seasons.keys():
             if yr > max_exp_by_lid.get(lid, 0):
                 max_exp_by_lid[lid] = yr
@@ -3561,15 +3788,36 @@ def import_and_verify_exports(save_id: int) -> Dict[str, Any]:
                 "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                 (f"export_max_season_{save_id}_{lid}", str(max_yr)),
             )
+        conn.execute(
+            "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (meta_key, expected_meta),
+        )
         sync_localization_from_db(conn)
 
-    # Recalculate milestones now that career baselines are loaded!
-    milestones_total = recalculate_milestones(save_id)
+    updated_seasons = sorted(
+        {yr for (_, _, yr) in bat_seasons.keys() if yr >= (inc_min_season or min_box_season)}
+        | {yr for (_, _, yr) in pit_seasons.keys() if yr >= (inc_min_season or min_box_season)}
+    )
 
+    if inc_min_season is not None:
+        milestones_total = recalculate_export_season_milestones(save_id, set(updated_seasons))
+        out_bat_base = existing_bat_base_cnt
+        out_pit_base = existing_pit_base_cnt
+        mode = "incremental"
+    else:
+        milestones_total = recalculate_milestones(save_id)
+        out_bat_base = len(bat_base)
+        out_pit_base = len(pit_base)
+        mode = "full"
+
+    elapsed_sec = round(time.perf_counter() - t0, 2)
     return {
         "status": "ok",
-        "baseline_batters": len(bat_base),
-        "baseline_pitchers": len(pit_base),
+        "mode": mode,
+        "updated_seasons": updated_seasons,
+        "elapsed_sec": elapsed_sec,
+        "baseline_batters": out_bat_base,
+        "baseline_pitchers": out_pit_base,
         "verified_exact_matches": matched,
         "diff_samples": diff_samples,
         "milestones_total": milestones_total,

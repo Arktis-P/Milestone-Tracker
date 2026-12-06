@@ -1,7 +1,7 @@
 import re
 from collections import defaultdict
 from pathlib import Path
-from typing import Dict, Set, Tuple
+from typing import Dict, Optional, Set, Tuple
 
 
 def _ip_str_to_outs(ip_str: str) -> int:
@@ -70,6 +70,7 @@ def parse_batting_export(
     path: Path,
     target_league_ids: Set[int],
     baseline_before_season: int,
+    min_year: Optional[int] = None,
 ) -> Tuple[
     Dict[Tuple[int, int], dict],  # (player_id, league_id) -> baseline totals (< baseline_before_season)
     Dict[Tuple[int, int, int], dict],  # (player_id, league_id, season) -> per-season totals
@@ -81,8 +82,9 @@ def parse_batting_export(
       0:player_id, 1:lastname, 2:firstname, 3:year, 4:team_id,
       5:g, 6:gs, 7:pa, 8:ab, 9:h, 10:2b, 11:3b, 12:hr, 13:rbi, 14:r, 15:sb, 16:cs, 17:bb, 18:hp, 19:k,
       ..., 27:split_id
+    When `min_year` is set, rows with `year < min_year` are skipped before full column parsing.
     """
-    team_to_league: Dict[int, int] = {}
+    target_team_to_league: Dict[str, int] = {}
     baselines: Dict[Tuple[int, int], dict] = {}
     seasons: Dict[Tuple[int, int, int], dict] = {}
     names: Dict[int, str] = {}
@@ -92,97 +94,110 @@ def parse_batting_export(
 
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if line.startswith("//"):
-                m = RE_BAT_TEAM_MAP.match(line.strip())
-                if m:
-                    team_to_league[int(m.group(1))] = int(m.group(2))
+            if not line or line == "\n":
                 continue
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split(",")
-            if len(parts) < 30:
-                continue
-            # Only regular season overall (split_id == 1)
-            if parts[27].strip() != "1":
+            if line[0] == "/":
+                if line.startswith("//"):
+                    m = RE_BAT_TEAM_MAP.match(line.strip())
+                    if m:
+                        lid = int(m.group(2))
+                        if lid in target_league_ids:
+                            target_team_to_league[m.group(1)] = lid
                 continue
 
-            team_id = _safe_int(parts[4])
-            league_id = team_to_league.get(team_id)
-            if league_id not in target_league_ids:
+            # Fast pre-filter on first 5 columns (pid, last, first, year, team_id)
+            head = line.split(",", 5)
+            if len(head) < 6:
+                continue
+            tid_str = head[4].strip()
+            league_id = target_team_to_league.get(tid_str)
+            if league_id is None:
                 continue
 
-            pid = _safe_int(parts[0])
-            year = _safe_int(parts[3])
-            full_name = _format_player_name(parts[2], parts[1])
+            year = _safe_int(head[3])
+            if min_year is not None and year < min_year:
+                continue
+
+            tail = head[5].split(",")
+            # tail[0] corresponds to original parts[5]; split_id (parts[27]) is tail[22]
+            if len(tail) < 25:
+                continue
+            if tail[22].strip() != "1":
+                continue
+
+            pid = _safe_int(head[0])
+            team_id = int(tid_str)
+            full_name = _format_player_name(head[2], head[1])
             if full_name:
                 names[pid] = full_name
 
-            g = _safe_int(parts[5])
-            pa = _safe_int(parts[7])
-            ab = _safe_int(parts[8])
-            h = _safe_int(parts[9])
-            d2 = _safe_int(parts[10])
-            d3 = _safe_int(parts[11])
-            hr = _safe_int(parts[12])
-            rbi = _safe_int(parts[13])
-            r = _safe_int(parts[14])
-            sb = _safe_int(parts[15])
-            bb = _safe_int(parts[17])
-            hbp = _safe_int(parts[18])
-            k = _safe_int(parts[19])
-            sf = _safe_int(parts[21]) if len(parts) > 21 else 0
+            g = _safe_int(tail[0])
+            pa = _safe_int(tail[2])
+            ab = _safe_int(tail[3])
+            h = _safe_int(tail[4])
+            d2 = _safe_int(tail[5])
+            d3 = _safe_int(tail[6])
+            hr = _safe_int(tail[7])
+            rbi = _safe_int(tail[8])
+            r = _safe_int(tail[9])
+            sb = _safe_int(tail[10])
+            bb = _safe_int(tail[12])
+            hbp = _safe_int(tail[13])
+            k = _safe_int(tail[14])
+            sf = _safe_int(tail[16]) if len(tail) > 16 else 0
 
             skey = (pid, league_id, year)
-            if skey not in seasons:
+            srec = seasons.get(skey)
+            if srec is None:
                 seasons[skey] = {
                     "team_id": team_id,
-                    "g": 0, "pa": 0, "ab": 0, "r": 0, "h": 0,
-                    "doubles": 0, "triples": 0, "hr": 0,
-                    "rbi": 0, "bb": 0, "hbp": 0, "sf": 0, "k": 0, "sb": 0,
+                    "g": g, "pa": pa, "ab": ab, "r": r, "h": h,
+                    "doubles": d2, "triples": d3, "hr": hr,
+                    "rbi": rbi, "bb": bb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
                 }
-            srec = seasons[skey]
-            srec["team_id"] = team_id
-            srec["g"] += g
-            srec["pa"] += pa
-            srec["ab"] += ab
-            srec["r"] += r
-            srec["h"] += h
-            srec["doubles"] += d2
-            srec["triples"] += d3
-            srec["hr"] += hr
-            srec["rbi"] += rbi
-            srec["bb"] += bb
-            srec["hbp"] += hbp
-            srec["sf"] += sf
-            srec["k"] += k
-            srec["sb"] += sb
+            else:
+                srec["team_id"] = team_id
+                srec["g"] += g
+                srec["pa"] += pa
+                srec["ab"] += ab
+                srec["r"] += r
+                srec["h"] += h
+                srec["doubles"] += d2
+                srec["triples"] += d3
+                srec["hr"] += hr
+                srec["rbi"] += rbi
+                srec["bb"] += bb
+                srec["hbp"] += hbp
+                srec["sf"] += sf
+                srec["k"] += k
+                srec["sb"] += sb
 
             if year < baseline_before_season:
                 bkey = (pid, league_id)
-                if bkey not in baselines:
+                brec = baselines.get(bkey)
+                if brec is None:
                     baselines[bkey] = {
                         "max_season": year,
-                        "g": 0, "ab": 0, "r": 0, "h": 0,
-                        "doubles": 0, "triples": 0, "hr": 0,
-                        "rbi": 0, "bb": 0, "hbp": 0, "sf": 0, "k": 0, "sb": 0,
+                        "g": g, "ab": ab, "r": r, "h": h,
+                        "doubles": d2, "triples": d3, "hr": hr,
+                        "rbi": rbi, "bb": bb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
                     }
-                brec = baselines[bkey]
-                if year > brec["max_season"]:
-                    brec["max_season"] = year
-                brec["g"] += g
-                brec["ab"] += ab
-                brec["r"] += r
-                brec["h"] += h
-                brec["doubles"] += d2
-                brec["triples"] += d3
-                brec["hr"] += hr
-                brec["rbi"] += rbi
-                brec["bb"] += bb
-                brec["hbp"] += hbp
-                brec["sf"] += sf
-                brec["k"] += k
-                brec["sb"] += sb
+                else:
+                    if year > brec["max_season"]:
+                        brec["max_season"] = year
+                    brec["g"] += g
+                    brec["ab"] += ab
+                    brec["r"] += r
+                    brec["h"] += h
+                    brec["doubles"] += d2
+                    brec["triples"] += d3
+                    brec["hr"] += hr
+                    brec["rbi"] += rbi
+                    brec["bb"] += bb
+                    brec["hbp"] += hbp
+                    brec["sf"] += sf
+                    brec["k"] += k
+                    brec["sb"] += sb
 
     return baselines, seasons, names
 
@@ -191,6 +206,7 @@ def parse_pitching_export(
     path: Path,
     target_league_ids: Set[int],
     baseline_before_season: int,
+    min_year: Optional[int] = None,
 ) -> Tuple[
     Dict[Tuple[int, int], dict],
     Dict[Tuple[int, int, int], dict],
@@ -201,9 +217,10 @@ def parse_pitching_export(
     Columns:
       0:player_id, 1:lastname, 2:firstname, 3:year, 4:team_id,
       5:g, 6:gs, 7:w, 8:l, 9:s, 10:ip, 11:ha, 12:r, 13:er, 14:bb, 15:hp, 16:k,
-      ..., 22:hr, ..., 46:split_id
+      ..., 22:hr, ..., 37:hld, ..., 46:split_id
+    When `min_year` is set, rows with `year < min_year` are skipped before full column parsing.
     """
-    team_to_league: Dict[int, int] = {}
+    target_team_to_league: Dict[str, int] = {}
     baselines: Dict[Tuple[int, int], dict] = {}
     seasons: Dict[Tuple[int, int, int], dict] = {}
     names: Dict[int, str] = {}
@@ -213,94 +230,108 @@ def parse_pitching_export(
 
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            if line.startswith("//"):
-                m = RE_PIT_TEAM_MAP.match(line.strip())
-                if m:
-                    team_to_league[int(m.group(1))] = int(m.group(2))
+            if not line or line == "\n":
                 continue
-            line = line.strip()
-            if not line:
-                continue
-            parts = line.split(",")
-            if len(parts) < 49:
-                continue
-            if parts[46].strip() != "1":
+            if line[0] == "/":
+                if line.startswith("//"):
+                    m = RE_PIT_TEAM_MAP.match(line.strip())
+                    if m:
+                        lid = int(m.group(2))
+                        if lid in target_league_ids:
+                            target_team_to_league[m.group(1)] = lid
                 continue
 
-            team_id = _safe_int(parts[4])
-            league_id = team_to_league.get(team_id)
-            if league_id not in target_league_ids:
+            # Fast pre-filter on first 5 columns (pid, last, first, year, team_id)
+            head = line.split(",", 5)
+            if len(head) < 6:
+                continue
+            tid_str = head[4].strip()
+            league_id = target_team_to_league.get(tid_str)
+            if league_id is None:
                 continue
 
-            pid = _safe_int(parts[0])
-            year = _safe_int(parts[3])
-            full_name = _format_player_name(parts[2], parts[1])
+            year = _safe_int(head[3])
+            if min_year is not None and year < min_year:
+                continue
+
+            tail = head[5].split(",")
+            # tail[0] corresponds to original parts[5]; split_id (parts[46]) is tail[41]
+            if len(tail) < 44:
+                continue
+            if tail[41].strip() != "1":
+                continue
+
+            pid = _safe_int(head[0])
+            team_id = int(tid_str)
+            full_name = _format_player_name(head[2], head[1])
             if full_name:
                 names[pid] = full_name
 
-            g = _safe_int(parts[5])
-            gs = _safe_int(parts[6])
-            w = _safe_int(parts[7])
-            l = _safe_int(parts[8])
-            sv = _safe_int(parts[9])
-            outs = _ip_str_to_outs(parts[10])
-            h = _safe_int(parts[11])
-            r = _safe_int(parts[12])
-            er = _safe_int(parts[13])
-            bb = _safe_int(parts[14])
-            hbp = _safe_int(parts[15])
-            k = _safe_int(parts[16])
-            hr = _safe_int(parts[22])
-            hld = _safe_int(parts[37]) if len(parts) > 37 else 0
+            g = _safe_int(tail[0])
+            gs = _safe_int(tail[1])
+            w = _safe_int(tail[2])
+            l = _safe_int(tail[3])
+            sv = _safe_int(tail[4])
+            outs = _ip_str_to_outs(tail[5])
+            h = _safe_int(tail[6])
+            r = _safe_int(tail[7])
+            er = _safe_int(tail[8])
+            bb = _safe_int(tail[9])
+            hbp = _safe_int(tail[10])
+            k = _safe_int(tail[11])
+            hr = _safe_int(tail[17])
+            hld = _safe_int(tail[32]) if len(tail) > 32 else 0
 
             skey = (pid, league_id, year)
-            if skey not in seasons:
+            srec = seasons.get(skey)
+            if srec is None:
                 seasons[skey] = {
                     "team_id": team_id,
-                    "g": 0, "gs": 0, "w": 0, "l": 0, "sv": 0, "hld": 0,
-                    "outs": 0, "h": 0, "r": 0, "er": 0, "bb": 0, "hbp": 0, "k": 0, "hr": 0,
+                    "g": g, "gs": gs, "w": w, "l": l, "sv": sv, "hld": hld,
+                    "outs": outs, "h": h, "r": r, "er": er, "bb": bb, "hbp": hbp, "k": k, "hr": hr,
                 }
-            srec = seasons[skey]
-            srec["team_id"] = team_id
-            srec["g"] += g
-            srec["gs"] += gs
-            srec["w"] += w
-            srec["l"] += l
-            srec["sv"] += sv
-            srec["hld"] += hld
-            srec["outs"] += outs
-            srec["h"] += h
-            srec["r"] += r
-            srec["er"] += er
-            srec["bb"] += bb
-            srec["hbp"] += hbp
-            srec["k"] += k
-            srec["hr"] += hr
+            else:
+                srec["team_id"] = team_id
+                srec["g"] += g
+                srec["gs"] += gs
+                srec["w"] += w
+                srec["l"] += l
+                srec["sv"] += sv
+                srec["hld"] += hld
+                srec["outs"] += outs
+                srec["h"] += h
+                srec["r"] += r
+                srec["er"] += er
+                srec["bb"] += bb
+                srec["hbp"] += hbp
+                srec["k"] += k
+                srec["hr"] += hr
 
             if year < baseline_before_season:
                 bkey = (pid, league_id)
-                if bkey not in baselines:
+                brec = baselines.get(bkey)
+                if brec is None:
                     baselines[bkey] = {
                         "max_season": year,
-                        "g": 0, "gs": 0, "w": 0, "l": 0, "sv": 0, "hld": 0,
-                        "outs": 0, "h": 0, "r": 0, "er": 0, "bb": 0, "k": 0, "hr": 0,
+                        "g": g, "gs": gs, "w": w, "l": l, "sv": sv, "hld": hld,
+                        "outs": outs, "h": h, "r": r, "er": er, "bb": bb, "k": k, "hr": hr,
                     }
-                brec = baselines[bkey]
-                if year > brec["max_season"]:
-                    brec["max_season"] = year
-                brec["g"] += g
-                brec["gs"] += gs
-                brec["w"] += w
-                brec["l"] += l
-                brec["sv"] += sv
-                brec["hld"] += hld
-                brec["outs"] += outs
-                brec["h"] += h
-                brec["r"] += r
-                brec["er"] += er
-                brec["bb"] += bb
-                brec["k"] += k
-                brec["hr"] += hr
+                else:
+                    if year > brec["max_season"]:
+                        brec["max_season"] = year
+                    brec["g"] += g
+                    brec["gs"] += gs
+                    brec["w"] += w
+                    brec["l"] += l
+                    brec["sv"] += sv
+                    brec["hld"] += hld
+                    brec["outs"] += outs
+                    brec["h"] += h
+                    brec["r"] += r
+                    brec["er"] += er
+                    brec["bb"] += bb
+                    brec["k"] += k
+                    brec["hr"] += hr
 
     return baselines, seasons, names
 
