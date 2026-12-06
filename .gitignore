@@ -4,14 +4,24 @@ __pycache__/
 .venv/
 venv/
 
-# Local runtime logs & transient launcher signals
+# User runtime DB, logs & transient launcher signals
+data/*.db
 data/launcher/
 data/launcher.log
 data/tracker.log
 data/bat_boot.log
 data/rollback_quarantine/
+data/unlocalized_names.csv
+data/unlocalized_names.json
 
-# Pre-update / manual DB backups
+# Development-only reference & extraction artifacts
+# (Keep runtime localization JSONs: data/curated_localization.json, data/ootp_ref/*.json)
+data/dev_kr_game_diff.csv
+data/localization_lists/
+data/ootp_ref/*.xml
+data/ootp_ref/*.txt
+
+# Pre-update / manual DB & save backups
 backup/
 
 # Native launcher build intermediates

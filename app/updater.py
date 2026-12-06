@@ -584,11 +584,18 @@ def _apply_zip_release_update(release: Dict[str, Any], root: Path = ROOT_DIR) ->
             else:
                 shutil.copy2(src_item, dst_item)
 
-        # Also update curated localization dictionary if present in release
+        # Also update runtime localization dictionaries if present in release
         curated_src = src_root / "data" / "curated_localization.json"
         if curated_src.exists():
             (root / "data").mkdir(parents=True, exist_ok=True)
             shutil.copy2(curated_src, root / "data" / "curated_localization.json")
+
+        ootp_ref_src = src_root / "data" / "ootp_ref"
+        if ootp_ref_src.is_dir():
+            ootp_ref_dst = root / "data" / "ootp_ref"
+            ootp_ref_dst.mkdir(parents=True, exist_ok=True)
+            for ref_file in ootp_ref_src.glob("*.json"):
+                shutil.copy2(ref_file, ootp_ref_dst / ref_file.name)
 
         return True, f"Release {release.get('tag_name', '')} extracted"
     except Exception as exc:
