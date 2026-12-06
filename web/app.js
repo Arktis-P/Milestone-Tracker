@@ -3065,6 +3065,245 @@ document.getElementById("locSearch").addEventListener("input", () => debounce(()
 document.getElementById("locActiveOnlyCheck").addEventListener("change", () => { state.locPage = 1; loadLocalizationTable(); });
 
 let _autoPollTimer = null;
+let _updateInfo = null;
+let _updateBannerDismissed = false;
+let _updateInProgress = false;
+
+function _formatUpdateLabel(info) {
+  if (!info) return "";
+  if (info.source === "github_release" && info.latest_version) {
+    return `v${info.latest_version}`;
+  }
+  if (info.latest_version && info.latest_version !== info.current_version) {
+    return `v${info.latest_version}`;
+  }
+  if (info.behind_count > 0) {
+    return `main +${info.behind_count}`;
+  }
+  return info.latest_commit || "최신";
+}
+
+function renderUpdateUI(info) {
+  _updateInfo = info;
+  const topBtn = document.getElementById("btnTopbarUpdate");
+  const topLabel = document.getElementById("btnTopbarUpdateLabel");
+  const banner = document.getElementById("updateBanner");
+  const metaVer = document.getElementById("metaAppVersion");
+  const setMeta = document.getElementById("settingsUpdateMeta");
+  const setSummary = document.getElementById("settingsUpdateSummary");
+  const setApplyBtn = document.getElementById("btnApplyUpdate");
+
+  const curVer = info ? `v${info.current_version || "0.1.0"}` : "-";
+  const curCommit = info && info.current_commit ? ` (${info.current_commit})` : "";
+  const avail = Boolean(info && info.update_available);
+  const canAuto = Boolean(info && info.can_auto_update);
+  const targetLabel = _formatUpdateLabel(info);
+
+  if (metaVer) {
+    if (avail) {
+      metaVer.innerHTML = `<span class="update-meta-badge">${esc(curVer)} ↑</span>`;
+      metaVer.title = `새 업데이트 가능 (${targetLabel}) · 클릭하여 설정 열기`;
+    } else {
+      metaVer.textContent = `${curVer}${curCommit}`;
+      metaVer.title = "클릭하여 업데이트 설정 보기";
+    }
+  }
+
+  if (topBtn && topLabel) {
+    if (avail && canAuto) {
+      topLabel.textContent = `업데이트 (${targetLabel})`;
+      topBtn.classList.remove("hidden");
+    } else {
+      topBtn.classList.add("hidden");
+    }
+  }
+
+  if (banner) {
+    if (avail && !_updateBannerDismissed) {
+      const detailText = info.release_name && info.release_name !== info.latest_version
+        ? info.release_name
+        : (info.commit_summary || "");
+      const detailHtml = detailText
+        ? `<span class="muted">· ${esc(detailText.slice(0, 80))}</span>`
+        : "";
+      const actionBtnHtml = canAuto
+        ? `<button type="button" class="btn btn-xs btn-update" id="btnBannerApplyUpdate">지금 업데이트 및 재시작</button>`
+        : `<span class="muted">${esc(info.cannot_update_reason || "수동 업데이트 필요")}</span>`;
+      const relLinkHtml = info.release_url
+        ? `<a href="${esc(info.release_url)}" target="_blank" rel="noopener noreferrer" class="btn btn-xs btn-secondary">릴리즈 보기</a>`
+        : "";
+
+      banner.innerHTML = `
+        <div class="update-banner-text">
+          <span class="tag tag-green">새 업데이트</span>
+          <span><b>${esc(targetLabel)}</b> 버전을 적용할 수 있습니다 (현재 ${esc(curVer)}${esc(curCommit)}).</span>
+          ${detailHtml}
+        </div>
+        <div class="update-banner-actions">
+          ${relLinkHtml}
+          ${actionBtnHtml}
+          <button type="button" class="btn btn-xs btn-secondary" id="btnDismissUpdateBanner">닫기</button>
+        </div>
+      `;
+      banner.classList.remove("hidden");
+      const applyEl = document.getElementById("btnBannerApplyUpdate");
+      if (applyEl) applyEl.addEventListener("click", runOneClickUpdate);
+      const dismissEl = document.getElementById("btnDismissUpdateBanner");
+      if (dismissEl) {
+        dismissEl.addEventListener("click", () => {
+          _updateBannerDismissed = true;
+          banner.classList.add("hidden");
+        });
+      }
+    } else {
+      banner.classList.add("hidden");
+    }
+  }
+
+  if (setMeta && setSummary && setApplyBtn) {
+    if (!info) {
+      setMeta.textContent = "확인 대기";
+      setApplyBtn.classList.add("hidden");
+    } else if (info.error && !avail) {
+      setMeta.textContent = "확인 오류";
+      setSummary.innerHTML = `현재 버전: <b>${esc(curVer)}${esc(curCommit)}</b> · 확인 실패: <span style="color:var(--red);">${esc(info.error)}</span>`;
+      setApplyBtn.classList.add("hidden");
+    } else if (avail) {
+      setMeta.textContent = `업데이트 가능 · ${targetLabel}`;
+      const notes = info.release_notes || info.commit_summary || "";
+      const notesHtml = notes ? `<br /><span class="muted">${esc(notes.slice(0, 140))}</span>` : "";
+      const reasonHtml = !canAuto && info.cannot_update_reason
+        ? `<br /><span style="color:var(--red);">${esc(info.cannot_update_reason)}</span>`
+        : "";
+      setSummary.innerHTML = `현재 <b>${esc(curVer)}${esc(curCommit)}</b> → 최신 <b>${esc(targetLabel)}</b> (<code>${esc(info.target_branch || "main")}</code>)${notesHtml}${reasonHtml}`;
+      if (canAuto) {
+        setApplyBtn.classList.remove("hidden");
+        setApplyBtn.disabled = _updateInProgress;
+      } else {
+        setApplyBtn.classList.add("hidden");
+      }
+    } else {
+      const checkedAt = info.checked_at ? info.checked_at.replace("T", " ").slice(0, 16) : "";
+      setMeta.textContent = checkedAt ? `최신 상태 · ${checkedAt}` : "최신 상태";
+      setSummary.innerHTML = `현재 최신 버전입니다: <b>${esc(curVer)}${esc(curCommit)}</b> (브랜치: <code>${esc(info.branch || "main")}</code>)`;
+      setApplyBtn.classList.add("hidden");
+    }
+  }
+}
+
+async function checkAppUpdate(force = false, showResultToast = false) {
+  const checkBtn = document.getElementById("btnCheckUpdate");
+  if (checkBtn && force) {
+    checkBtn.disabled = true;
+    checkBtn.textContent = "확인 중...";
+  }
+  try {
+    const info = force
+      ? await api("/api/update/check", { method: "POST" })
+      : await api("/api/update/status");
+    if (force) _updateBannerDismissed = false;
+    renderUpdateUI(info);
+    if (showResultToast) {
+      if (info.update_available) {
+        showToast(`새 업데이트(${_formatUpdateLabel(info)})가 있습니다!`, 3500);
+      } else if (info.error) {
+        showToast("업데이트 확인 실패: " + info.error, 4000);
+      } else {
+        showToast("현재 최신 버전입니다.", 2400);
+      }
+    }
+  } catch (e) {
+    if (showResultToast) showToast("업데이트 확인 오류: " + e.message, 4000);
+  } finally {
+    if (checkBtn && force) {
+      checkBtn.disabled = false;
+      checkBtn.textContent = "업데이트 확인";
+    }
+  }
+}
+
+function _waitForServerAfterRestart() {
+  const titleEl = document.getElementById("updateOverlayTitle");
+  const msgEl = document.getElementById("updateOverlayMsg");
+  if (titleEl) titleEl.textContent = "앱 재시작 중...";
+  if (msgEl) msgEl.textContent = "업데이트가 완료되었습니다. 새 버전을 불러오는 중입니다...";
+
+  let sawDown = false;
+  let attempts = 0;
+  const maxAttempts = 60;
+
+  setTimeout(() => {
+    const poll = setInterval(async () => {
+      attempts += 1;
+      try {
+        const res = await fetch("/api/health", { cache: "no-store" });
+        if (res.ok) {
+          if (sawDown || attempts >= 4) {
+            clearInterval(poll);
+            window.location.reload();
+          }
+        } else {
+          sawDown = true;
+        }
+      } catch (e) {
+        sawDown = true;
+      }
+      if (attempts >= maxAttempts) {
+        clearInterval(poll);
+        if (msgEl) msgEl.textContent = "재시작에 시간이 걸리고 있습니다. 앱이 자동으로 열리지 않으면 직접 다시 실행해 주세요.";
+      }
+    }, 1000);
+  }, 1500);
+}
+
+async function runOneClickUpdate() {
+  if (_updateInProgress) return;
+  _updateInProgress = true;
+
+  const overlay = document.getElementById("updateOverlay");
+  const titleEl = document.getElementById("updateOverlayTitle");
+  const msgEl = document.getElementById("updateOverlayMsg");
+  const topBtn = document.getElementById("btnTopbarUpdate");
+  const setApplyBtn = document.getElementById("btnApplyUpdate");
+  if (topBtn) topBtn.disabled = true;
+  if (setApplyBtn) setApplyBtn.disabled = true;
+
+  if (overlay) {
+    if (titleEl) titleEl.textContent = "업데이트 적용 중";
+    if (msgEl) msgEl.textContent = "사용자 DB를 백업하고 최신 버전을 적용하는 중입니다...";
+    overlay.classList.remove("hidden");
+  }
+
+  try {
+    const res = await api("/api/update/apply", { method: "POST" });
+    if (res && res.restarting) {
+      _waitForServerAfterRestart();
+      return;
+    }
+    if (overlay) overlay.classList.add("hidden");
+    _updateInProgress = false;
+    if (topBtn) topBtn.disabled = false;
+    if (setApplyBtn) setApplyBtn.disabled = false;
+    showToast((res && res.message) || "이미 최신 버전입니다.", 3000);
+    await checkAppUpdate(false, false);
+  } catch (err) {
+    if (overlay) overlay.classList.add("hidden");
+    _updateInProgress = false;
+    if (topBtn) topBtn.disabled = false;
+    if (setApplyBtn) setApplyBtn.disabled = false;
+    showToast("업데이트 실패: " + err.message, 5500);
+  }
+}
+
+document.getElementById("btnTopbarUpdate").addEventListener("click", runOneClickUpdate);
+document.getElementById("btnCheckUpdate").addEventListener("click", () => checkAppUpdate(true, true));
+document.getElementById("btnApplyUpdate").addEventListener("click", runOneClickUpdate);
+document.getElementById("metaAppVersion").addEventListener("click", () => {
+  switchTab("settings");
+  const teamsSubBtn = document.querySelector('#tab-settings .subtab-btn[data-subtab="set-teams"]');
+  if (teamsSubBtn) teamsSubBtn.click();
+});
+
 function startAutoRefreshLoop() {
   if (_autoPollTimer) clearInterval(_autoPollTimer);
   _autoPollTimer = setInterval(async () => {
@@ -3105,6 +3344,9 @@ async function boot() {
   initNavHistory();
   await loadDashboard();
   startAutoRefreshLoop();
+  // Non-blocking auto-update check (and periodic re-check every 30 min)
+  checkAppUpdate(false, false);
+  setInterval(() => checkAppUpdate(true, false), 30 * 60 * 1000);
 }
 
 boot().catch((e) => showToast("초기화 오류: " + e.message));

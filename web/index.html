@@ -52,6 +52,12 @@
       </div>
 
       <div class="topbar-right">
+        <button id="btnTopbarUpdate" class="btn btn-update hidden" title="최신 버전으로 업데이트하고 앱을 재시작합니다">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 19V5"/><polyline points="5 12 12 5 19 12"/>
+          </svg>
+          <span id="btnTopbarUpdateLabel">업데이트</span>
+        </button>
         <span id="watchBadge" class="watch-pill">
           <span class="watch-dot"></span>
           <span id="watchBadgeText">대기</span>
@@ -139,12 +145,14 @@
           <div class="db-meta-row"><span>조회 범위</span><span class="db-meta-val" id="metaScope">MLB 전체</span></div>
           <div class="db-meta-row"><span>표기 언어</span><span class="db-meta-val" id="metaLang">한글</span></div>
           <div class="db-meta-row"><span>기준선</span><span class="db-meta-val" id="metaBaseline">-</span></div>
+          <div class="db-meta-row"><span>앱 버전</span><span class="db-meta-val update-meta-link" id="metaAppVersion" title="클릭하여 업데이트 설정 보기">-</span></div>
         </div>
       </aside>
 
       <main class="main-content">
         <!-- 1. DASHBOARD -->
         <section id="tab-dashboard" class="tab-panel active">
+          <div id="updateBanner" class="update-banner hidden"></div>
           <div id="rollbackBanner" class="rollback-banner hidden"></div>
           <div id="seasonEndBanner" class="season-end-banner hidden"></div>
           <div class="kpi-strip" id="kpiGrid"></div>
@@ -677,6 +685,22 @@
           <div id="subtab-set-teams" class="subtab-panel">
             <div class="panel" style="margin-bottom:8px;">
               <div class="panel-head">
+                <h2>앱 버전 · 자동 업데이트 (<code>main</code>)</h2>
+                <span class="panel-meta" id="settingsUpdateMeta">확인 중...</span>
+              </div>
+              <div class="rule-form" style="gap:8px;justify-content:space-between;flex-wrap:wrap;">
+                <div id="settingsUpdateSummary" style="font-size:12px;color:var(--text-secondary);line-height:1.5;">
+                  GitHub <code>main</code> 브랜치의 최신 릴리즈 및 커밋을 자동으로 확인합니다.
+                </div>
+                <div style="display:flex;gap:6px;align-items:center;">
+                  <button type="button" id="btnCheckUpdate" class="btn btn-secondary">업데이트 확인</button>
+                  <button type="button" id="btnApplyUpdate" class="btn btn-update hidden">지금 업데이트 및 재시작</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="panel" style="margin-bottom:8px;">
+              <div class="panel-head">
                 <h2>OOTP 세이브 폴더 위치 (<code>.lg</code> 폴더 상위 경로)</h2>
                 <span class="panel-meta" id="savesDirStatus">기본 위치</span>
               </div>
@@ -960,6 +984,16 @@
       <div class="lightbox-body">
         <img id="guideLightboxImg" src="" alt="가이드 스크린샷" />
       </div>
+    </div>
+  </div>
+
+  <!-- Auto-Update / Restart Overlay -->
+  <div id="updateOverlay" class="modal-backdrop hidden" style="z-index:1200;">
+    <div class="update-overlay-card">
+      <div class="update-spinner" aria-hidden="true"></div>
+      <h3 id="updateOverlayTitle">업데이트 적용 중</h3>
+      <p id="updateOverlayMsg">사용자 데이터를 백업하고 최신 버전을 적용하는 중입니다...</p>
+      <span class="muted" style="font-size:11px;">완료되면 자동으로 앱이 재시작됩니다. 창을 닫지 마세요.</span>
     </div>
   </div>
 

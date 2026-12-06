@@ -1,0 +1,20 @@
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Local runtime logs & transient launcher signals
+data/launcher/
+data/launcher.log
+data/tracker.log
+data/bat_boot.log
+data/rollback_quarantine/
+
+# Pre-update / manual DB backups
+backup/
+
+# Native launcher build intermediates
+tools/native_launcher/*.obj
+tools/native_launcher/*.res
+tools/native_launcher/launcher_native_compat.ico

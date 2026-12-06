@@ -54,6 +54,12 @@ from .tracker import (
     rollback_save_to_date,
     sync_save,
 )
+from .updater import (
+    apply_update_and_restart,
+    check_for_updates,
+    get_apply_state,
+    get_current_version,
+)
 from .watcher import SaveWatcher
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
@@ -132,6 +138,12 @@ def on_startup() -> None:
     active = get_active_save()
     if active and Path(active["path"]).exists():
         watcher.start(Path(active["path"]))
+    # Kick off non-blocking startup update check against origin/main & GitHub Releases
+    threading.Thread(
+        target=lambda: check_for_updates(force=True),
+        daemon=True,
+        name="startup-update-check",
+    ).start()
 
 
 @app.on_event("shutdown")
@@ -1009,7 +1021,30 @@ def api_verify_exports(force_full: bool = Query(False)):
 @app.get("/api/health")
 def api_health():
     """Ultra-lightweight liveness probe that does not touch the SQLite DB."""
-    return {"ok": True}
+    return {"ok": True, "version": get_current_version()}
+
+
+@app.get("/api/update/status")
+def api_update_status(force: bool = Query(False)):
+    return check_for_updates(force=force)
+
+
+@app.post("/api/update/check")
+def api_update_check():
+    return check_for_updates(force=True)
+
+
+@app.get("/api/update/progress")
+def api_update_progress():
+    return get_apply_state()
+
+
+@app.post("/api/update/apply")
+def api_update_apply():
+    res = apply_update_and_restart(restart=True)
+    if not res.get("ok"):
+        raise HTTPException(status_code=400, detail=res.get("message") or "업데이트 적용 실패")
+    return res
 
 
 @app.get("/api/sync-check")

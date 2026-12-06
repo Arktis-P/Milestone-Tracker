@@ -19,19 +19,46 @@ LOG_DIR = ROOT_DIR / "data"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "tracker.log"
 
+_log_handlers: list[logging.Handler] = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
+if sys.stdout is not None:
+    _log_handlers.append(logging.StreamHandler(sys.stdout))
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
-    handlers=[
-        logging.FileHandler(LOG_FILE, encoding="utf-8"),
-        logging.StreamHandler(sys.stdout),
-    ],
+    handlers=_log_handlers,
 )
 logger = logging.getLogger("tracker")
 
 HOST = "127.0.0.1"
 PORT = 8765
 URL = f"http://{HOST}:{PORT}"
+
+_uvicorn_server = None
+_qt_app_ref = None
+_shutdown_event = threading.Event()
+
+
+def _graceful_shutdown() -> None:
+    """Close Qt desktop window, watcher, and Uvicorn server cleanly for restart."""
+    logger.info("Graceful shutdown requested (app restart).")
+    _shutdown_event.set()
+    try:
+        from app.main import watcher as save_watcher
+        save_watcher.stop()
+    except Exception:
+        pass
+    if _uvicorn_server is not None:
+        try:
+            _uvicorn_server.should_exit = True
+        except Exception:
+            pass
+    if _qt_app_ref is not None:
+        try:
+            from PyQt6.QtCore import QTimer
+            QTimer.singleShot(0, _qt_app_ref.quit)
+        except Exception:
+            pass
 
 
 def is_server_ready(timeout: float = 1.5) -> bool:
@@ -52,6 +79,7 @@ def wait_for_server(max_wait: float = 25.0) -> bool:
 
 
 def start_server_in_thread() -> threading.Thread:
+    global _uvicorn_server
     from app.main import app as fastapi_app
 
     config = uvicorn.Config(
@@ -62,6 +90,7 @@ def start_server_in_thread() -> threading.Thread:
         access_log=False,
     )
     server = uvicorn.Server(config)
+    _uvicorn_server = server
     # Prevent Uvicorn from trying to install signal handlers in a non-main thread
     server.install_signal_handlers = lambda: None
 
@@ -93,7 +122,7 @@ def launch_desktop_window() -> bool:
 
     try:
         from PyQt6.QtCore import QEvent, QObject, Qt, QUrl
-        from PyQt6.QtGui import QColor
+        from PyQt6.QtGui import QColor, QIcon
         from PyQt6.QtWidgets import QApplication, QMainWindow
         from PyQt6.QtWebEngineWidgets import QWebEngineView
     except Exception:
@@ -127,10 +156,27 @@ def launch_desktop_window() -> bool:
             return super().eventFilter(obj, event)
 
     try:
+        global _qt_app_ref
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ArktisP.OOTP27MilestoneTracker")
+            except Exception:
+                pass
+
         QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts, True)
         qt_app = QApplication(sys.argv)
+        _qt_app_ref = qt_app
+
+        icon_path = ROOT_DIR / "assets" / "app" / "milestone_tracker_icon.ico"
+        if icon_path.exists():
+            app_icon = QIcon(str(icon_path))
+            qt_app.setWindowIcon(app_icon)
+
         win = QMainWindow()
         win.setWindowTitle("OOTP 27 Milestone Tracker")
+        if icon_path.exists():
+            win.setWindowIcon(QIcon(str(icon_path)))
         win.resize(1380, 880)
 
         view = QWebEngineView()
@@ -145,6 +191,11 @@ def launch_desktop_window() -> bool:
         win.show()
         win.raise_()
         win.activateWindow()
+        try:
+            from app.launcher_ready import signal_launcher_ready
+            signal_launcher_ready(LOG_DIR)
+        except Exception:
+            pass
         logger.info("Desktop window launched.")
         qt_app.exec()
         return True
@@ -157,14 +208,24 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="OOTP 27 Milestone Tracker Launcher")
     parser.add_argument("--browser", action="store_true", help="Open in default web browser instead of desktop window")
     parser.add_argument("--server-only", action="store_true", help="Run API/UI server without opening a window")
+    parser.add_argument("--restarted", action="store_true", help="Internal flag set after auto-update restart")
     args = parser.parse_args()
+
+    from app.updater import register_shutdown_hook
+
+    relaunch_args = [a for a in sys.argv[1:] if a != "--restarted"]
+    register_shutdown_hook(_graceful_shutdown, relaunch_args=relaunch_args)
 
     logger.info("=== Launching OOTP 27 Milestone Tracker ===")
 
     if args.server_only:
+        global _uvicorn_server
         from app.main import app as fastapi_app
         logger.info("Running in server-only mode at %s", URL)
-        uvicorn.run(fastapi_app, host=HOST, port=PORT, log_level="info")
+        config = uvicorn.Config(fastapi_app, host=HOST, port=PORT, log_level="info")
+        server = uvicorn.Server(config)
+        _uvicorn_server = server
+        server.run()
         return
 
     if is_server_ready():
@@ -177,20 +238,30 @@ def main() -> None:
         logger.info("Local server is ready at %s", URL)
 
     if args.browser:
-        webbrowser.open(URL)
-        logger.info("Opened %s in browser. Press Ctrl+C to stop.", URL)
+        if not args.restarted:
+            webbrowser.open(URL)
+            logger.info("Opened %s in browser. Press Ctrl+C to stop.", URL)
+        else:
+            logger.info("Restarted in browser mode at %s (reusing existing tab).", URL)
         try:
-            while True:
-                time.sleep(1)
+            while not _shutdown_event.is_set():
+                time.sleep(0.25)
         except KeyboardInterrupt:
             return
+        return
 
     if not launch_desktop_window():
-        logger.info("Falling back to default web browser at %s", URL)
-        webbrowser.open(URL)
         try:
-            while True:
-                time.sleep(1)
+            from app.launcher_ready import signal_launcher_ready
+            signal_launcher_ready(LOG_DIR)
+        except Exception:
+            pass
+        if not args.restarted:
+            logger.info("Falling back to default web browser at %s", URL)
+            webbrowser.open(URL)
+        try:
+            while not _shutdown_event.is_set():
+                time.sleep(0.25)
         except KeyboardInterrupt:
             return
 
