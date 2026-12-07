@@ -482,6 +482,127 @@ async function setFocusTeam(teamId) {
 }
 
 /* ---------- 1. Dashboard ---------- */
+function _renderSteppedBarCell(bar, statLabel) {
+  if (!bar) {
+    return `<td class="mono muted">-</td>`;
+  }
+  const isZero = !bar.value || bar.value <= 0;
+  const pct = Math.max(0, Math.min(100, Number(bar.pct || 0)));
+  const chipHtml =
+    bar.achieved !== null && bar.achieved !== undefined
+      ? `<span class="ms-bar-chip tier-${esc(bar.achieved_tier || "common")}">${bar.achieved}✓</span>`
+      : "";
+  const targetTxt = bar.maxed ? "MAX" : `/${bar.target}`;
+  const tooltip = bar.maxed
+    ? `${statLabel}: ${bar.display} (최고 기준 ${bar.achieved} 돌파)`
+    : bar.achieved !== null && bar.achieved !== undefined
+      ? `${statLabel}: ${bar.display} (${bar.achieved} 달성 → 다음 목표 ${bar.target}, 구간 ${Math.round(pct)}%)`
+      : `${statLabel}: ${bar.display} / 목표 ${bar.target} (${Math.round(pct)}%)`;
+  const fillCls = `ms-bar-fill tier-${esc(bar.target_tier || "common")}${bar.maxed ? " is-maxed" : ""}`;
+  return `
+    <td>
+      <div class="ms-bar-cell${isZero ? " is-zero" : ""}" title="${esc(tooltip)}">
+        <div class="ms-bar-top">
+          <span class="ms-bar-left"><span class="ms-bar-val">${esc(bar.display)}</span>${chipHtml}</span>
+          <span class="ms-bar-target">${esc(targetTxt)}</span>
+        </div>
+        <div class="ms-bar-track"><div class="${fillCls}" style="width:${pct}%"></div></div>
+      </div>
+    </td>`;
+}
+
+function renderTeamSeasonMilestones(data) {
+  const emptyEl = document.getElementById("dashTeamSeasonEmpty");
+  const batPanel = document.getElementById("dashTeamSeasonBatPanel");
+  const pitPanel = document.getElementById("dashTeamSeasonPitPanel");
+  if (!emptyEl || !batPanel || !pitPanel) return;
+
+  if (!data || !data.has_team) {
+    emptyEl.style.display = "";
+    batPanel.style.display = "none";
+    pitPanel.style.display = "none";
+    return;
+  }
+
+  emptyEl.style.display = "none";
+  batPanel.style.display = "";
+  pitPanel.style.display = "";
+
+  const teamLabel = data.team_name ? `${data.team_name} ` : "우리 팀 ";
+  const seasonTxt = data.season ? `${data.season} 시즌` : "현재 시즌";
+  const batCols = data.bat_cols || [];
+  const pitCols = data.pit_cols || [];
+  const batters = data.batters || [];
+  const pitchers = data.pitchers || [];
+
+  const batTitle = document.getElementById("dashTeamBatTitle");
+  const batMeta = document.getElementById("dashTeamBatMeta");
+  const batHead = document.getElementById("dashTeamBatHead");
+  const batBody = document.getElementById("dashTeamBatBody");
+  if (batTitle) batTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 타자`;
+  if (batMeta) batMeta.textContent = `${seasonTxt} · 타자 ${batters.length}명 · 구간 전환 막대`;
+  if (batHead) {
+    batHead.innerHTML = `
+      <tr>
+        <th style="width:155px;">선수</th>
+        <th style="width:40px;text-align:center;">G</th>
+        <th style="width:94px;">AVG / OPS</th>
+        ${batCols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
+      </tr>`;
+  }
+  if (batBody) {
+    batBody.innerHTML = batters.length
+      ? batters.map((p) => `
+          <tr>
+            <td>
+              <div class="team-ms-player-cell">
+                <span class="team-ms-pos">${esc(p.position)}</span>
+                <span class="player-link ellipsis" onclick="openPlayer(${p.player_id})" title="${esc(p.player_name)}">${esc(p.player_name)}</span>
+              </div>
+            </td>
+            <td class="mono muted" style="text-align:center;">${p.g}</td>
+            <td class="team-ms-rate">${esc(p.avg)} / ${esc(p.ops)}</td>
+            ${batCols.map((c) => _renderSteppedBarCell((p.bars || {})[c.key], c.label)).join("")}
+          </tr>`).join("")
+      : `<tr><td colspan="${3 + batCols.length}" class="empty-state">현재 시즌 기록이 있는 타자가 없습니다.</td></tr>`;
+  }
+
+  const pitTitle = document.getElementById("dashTeamPitTitle");
+  const pitMeta = document.getElementById("dashTeamPitMeta");
+  const pitHead = document.getElementById("dashTeamPitHead");
+  const pitBody = document.getElementById("dashTeamPitBody");
+  if (pitTitle) pitTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 투수`;
+  if (pitMeta) pitMeta.textContent = `${seasonTxt} · 투수 ${pitchers.length}명 · 구간 전환 막대`;
+  if (pitHead) {
+    pitHead.innerHTML = `
+      <tr>
+        <th style="width:155px;">선수</th>
+        <th style="width:52px;text-align:center;">G(GS)</th>
+        <th style="width:56px;">ERA</th>
+        ${pitCols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
+      </tr>`;
+  }
+  if (pitBody) {
+    pitBody.innerHTML = pitchers.length
+      ? pitchers.map((p) => {
+          const posCls = p.position === "SP" ? " pos-sp" : p.position === "CL" ? " pos-cl" : "";
+          return `
+          <tr>
+            <td>
+              <div class="team-ms-player-cell">
+                <span class="team-ms-pos${posCls}">${esc(p.position)}</span>
+                <span class="player-link ellipsis" onclick="openPlayer(${p.player_id})" title="${esc(p.player_name)}">${esc(p.player_name)}</span>
+              </div>
+            </td>
+            <td class="mono muted" style="text-align:center;">${p.g}${p.gs ? `(${p.gs})` : ""}</td>
+            <td class="team-ms-rate">${esc(p.era)}</td>
+            ${pitCols.map((c) => _renderSteppedBarCell((p.bars || {})[c.key], c.label)).join("")}
+          </tr>`;
+        }).join("")
+      : `<tr><td colspan="${3 + pitCols.length}" class="empty-state">현재 시즌 기록이 있는 투수가 없습니다.</td></tr>`;
+  }
+}
+
 async function loadDashboard() {
   const st = state.status;
   if (!st || !st.active_save) return;
@@ -499,11 +620,14 @@ async function loadDashboard() {
   // Season-End / Initial Export Reminder Banner
   renderExportBanner(st);
 
-  const [uni, hist, hl] = await Promise.all([
+  const [uni, hist, hl, teamSeason] = await Promise.all([
     api("/api/milestones/unified" + activeScopeParams({ limit: 40 })),
     api("/api/milestones/unified" + activeScopeParams({ scope: "history", limit: 60 })),
     api("/api/dashboard/highlights" + activeScopeParams()),
+    api("/api/dashboard/team-season-milestones" + activeScopeParams()),
   ]);
+
+  renderTeamSeasonMilestones(teamSeason);
 
   const raceEl = document.getElementById("dashUnifiedRace");
   const raceList = hl.race_cards || [];

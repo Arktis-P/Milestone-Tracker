@@ -3,6 +3,7 @@ import io
 import json
 import re
 import threading
+from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -2327,23 +2328,329 @@ def api_dashboard_highlights(
             s["player_name"] = loc_p(s["player_name"])
             s["team_name"] = loc_t(s["team_name"])
 
-    # Unified combined race list (career + major season, deduped, sorted by progress & urgency)
-    combined = []
+    # Prioritize career milestone cards first (up to 9); only pad remaining slots with major season cards if needed
+    career_cards = []
     seen_c = set()
-    for item in imminent_career + major_season:
+    for item in imminent_career:
+        k = (item["player_id"], item["label"])
+        if k not in seen_c:
+            seen_c.add(k)
+            career_cards.append(item)
+    career_cards.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+
+    season_fallback = []
+    for item in major_season:
         k = (item["player_id"], item["label"])
         if k not in seen_c:
             seen_c.add(k)
             if "scope" not in item:
                 item["scope"] = "season"
-            combined.append(item)
-    combined.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+            season_fallback.append(item)
+    season_fallback.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+
+    race_cards = (career_cards[:9] + season_fallback[: max(0, 9 - len(career_cards[:9]))])[:9]
 
     return {
         "imminent_career": imminent_career,
         "major_season": major_season,
-        "race_cards": combined[:9],
+        "race_cards": race_cards,
         "active_streaks": active_streaks,
+    }
+
+
+def _compute_step_milestone_bar(
+    val: float,
+    cmp_val: int,
+    rules_list: List[tuple],
+    display_val: str,
+) -> Optional[Dict[str, Any]]:
+    """
+    Computes stepped progress for a cumulative season milestone stat.
+    Example: thresholds [150, 200, 250, 300]
+      - val=120 -> floor=0, ceil=150, pct=80.0, achieved=None, target=150
+      - val=165 -> floor=150, ceil=200, pct=30.0, achieved=150, target=200
+      - val=310 -> floor=300, ceil=300, pct=100.0, achieved=300, target=300, maxed=True
+    """
+    if not rules_list:
+        return None
+    achieved = [r for r in rules_list if cmp_val >= r[0]]
+    next_rule = next((r for r in rules_list if cmp_val < r[0]), None)
+
+    if not achieved:
+        t_val, t_tier, t_lbl = next_rule
+        pct = round(min(100.0, max(0.0, (val / max(1, t_val)) * 100.0)), 1)
+        return {
+            "value": val,
+            "display": display_val,
+            "floor": 0,
+            "target": t_val,
+            "target_tier": t_tier,
+            "target_label": t_lbl,
+            "achieved": None,
+            "achieved_tier": None,
+            "achieved_count": 0,
+            "pct": pct,
+            "maxed": False,
+        }
+
+    last_val, last_tier, last_lbl = achieved[-1]
+    if next_rule is None:
+        return {
+            "value": val,
+            "display": display_val,
+            "floor": last_val,
+            "target": last_val,
+            "target_tier": last_tier,
+            "target_label": last_lbl,
+            "achieved": last_val,
+            "achieved_tier": last_tier,
+            "achieved_count": len(achieved),
+            "pct": 100.0,
+            "maxed": True,
+        }
+
+    t_val, t_tier, t_lbl = next_rule
+    span = max(1, t_val - last_val)
+    pct = round(min(100.0, max(0.0, ((val - last_val) / span) * 100.0)), 1)
+    return {
+        "value": val,
+        "display": display_val,
+        "floor": last_val,
+        "target": t_val,
+        "target_tier": t_tier,
+        "target_label": t_lbl,
+        "achieved": last_val,
+        "achieved_tier": last_tier,
+        "achieved_count": len(achieved),
+        "pct": pct,
+        "maxed": False,
+    }
+
+
+@app.get("/api/dashboard/team-season-milestones")
+def api_dashboard_team_season_milestones(
+    league_id: Optional[int] = None,
+    team_id: Optional[int] = None,
+):
+    """
+    Returns all active players on our team (`team_id` or `saves.focus_team_id`) with their
+    current-season cumulative stats and stepped milestone bar metadata (split into batters & pitchers).
+    """
+    active = _require_active_save()
+    sid = active["id"]
+    target_tid = team_id or active.get("focus_team_id")
+
+    bat_stat_defs = [
+        {"key": "h", "label": "안타"},
+        {"key": "hr", "label": "홈런"},
+        {"key": "rbi", "label": "타점"},
+        {"key": "r", "label": "득점"},
+        {"key": "sb", "label": "도루"},
+        {"key": "bb", "label": "볼넷"},
+    ]
+    pit_stat_defs = [
+        {"key": "w", "label": "승"},
+        {"key": "ip", "label": "이닝"},
+        {"key": "k", "label": "탈삼진"},
+        {"key": "sv", "label": "세이브"},
+        {"key": "hld", "label": "홀드"},
+    ]
+
+    if not target_tid:
+        return {
+            "has_team": False,
+            "team_id": None,
+            "team_name": "",
+            "season": None,
+            "bat_cols": bat_stat_defs,
+            "pit_cols": pit_stat_defs,
+            "batters": [],
+            "pitchers": [],
+        }
+
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn)
+        trow = conn.execute(
+            "SELECT team_id, league_id, name FROM teams WHERE save_id = ? AND team_id = ?",
+            (sid, target_tid),
+        ).fetchone()
+        team_name = loc_t(trow["name"]) if trow else ""
+        team_lid = trow["league_id"] if (trow and trow["league_id"]) else league_id
+
+        if team_lid:
+            srow = conn.execute(
+                "SELECT MAX(season) AS ms FROM games WHERE save_id = ? AND league_id = ? AND is_postseason = 0",
+                (sid, team_lid),
+            ).fetchone()
+        else:
+            srow = conn.execute(
+                "SELECT MAX(season) AS ms FROM games WHERE save_id = ? AND is_postseason = 0",
+                (sid,),
+            ).fetchone()
+        if not srow or not srow["ms"]:
+            srow = conn.execute("SELECT MAX(season) AS ms FROM games WHERE save_id = ?", (sid,)).fetchone()
+        cur_season = int(srow["ms"]) if (srow and srow["ms"]) else 2026
+
+        # Load enabled season cumulative milestone rules grouped by (stat_type, stat_key)
+        rules_map: Dict[tuple, List[tuple]] = defaultdict(list)
+        for r in conn.execute(
+            """SELECT stat_type, stat_key, threshold, tier, label
+               FROM milestone_rules
+               WHERE enabled = 1 AND scope = 'season'
+               ORDER BY threshold ASC"""
+        ):
+            rules_map[(r["stat_type"], r["stat_key"])].append(
+                (int(r["threshold"]), r["tier"] or "common", r["label"] or "")
+            )
+
+        active_bat_cols = [c for c in bat_stat_defs if rules_map.get(("batting", c["key"]))]
+        active_pit_cols = [c for c in pit_stat_defs if rules_map.get(("pitching", c["key"]))]
+        if not active_bat_cols:
+            active_bat_cols = bat_stat_defs
+        if not active_pit_cols:
+            active_pit_cols = pit_stat_defs
+
+        pitcher_pos = {"SP", "RP", "CL", "P", "LHP", "RHP"}
+
+        # Batters currently on target_tid with current-season appearances
+        bat_rows = conn.execute(
+            """SELECT p.player_id, p.name, p.position,
+                      SUM(psb.g) AS g, SUM(psb.ab) AS ab, SUM(psb.h) AS h,
+                      SUM(psb.doubles) AS doubles, SUM(psb.triples) AS triples,
+                      SUM(psb.hr) AS hr, SUM(psb.rbi) AS rbi, SUM(psb.r) AS r,
+                      SUM(psb.sb) AS sb, SUM(psb.bb) AS bb,
+                      SUM(psb.hbp) AS hbp, SUM(psb.sf) AS sf
+               FROM players p
+               JOIN player_season_batting psb
+                 ON psb.save_id = p.save_id AND psb.player_id = p.player_id AND psb.season = ?
+               WHERE p.save_id = ? AND p.current_team_id = ? AND COALESCE(p.is_retired, 0) = 0
+               GROUP BY p.player_id""",
+            (cur_season, sid, target_tid),
+        ).fetchall()
+
+        batters = []
+        for r in bat_rows:
+            pos = (r["position"] or "").upper()
+            ab = int(r["ab"] or 0)
+            g = int(r["g"] or 0)
+            if pos in pitcher_pos and ab < 10:
+                continue
+            h = int(r["h"] or 0)
+            d2 = int(r["doubles"] or 0)
+            d3 = int(r["triples"] or 0)
+            hr = int(r["hr"] or 0)
+            rbi = int(r["rbi"] or 0)
+            runs = int(r["r"] or 0)
+            sb = int(r["sb"] or 0)
+            bb = int(r["bb"] or 0)
+            hbp = int(r["hbp"] or 0)
+            sf = int(r["sf"] or 0)
+            pa = ab + bb + hbp + sf
+            if g <= 0 and pa <= 0:
+                continue
+
+            avg = (h / ab) if ab > 0 else 0.0
+            obp_den = ab + bb + hbp + sf
+            obp = ((h + bb + hbp) / obp_den) if obp_den > 0 else 0.0
+            tb = h + d2 + 2 * d3 + 3 * hr
+            slg = (tb / ab) if ab > 0 else 0.0
+            ops = obp + slg
+
+            vals = {"h": h, "hr": hr, "rbi": rbi, "r": runs, "sb": sb, "bb": bb}
+            bars = {}
+            for col in active_bat_cols:
+                k = col["key"]
+                v = vals[k]
+                bars[k] = _compute_step_milestone_bar(
+                    float(v), v, rules_map.get(("batting", k), []), str(v)
+                )
+
+            batters.append({
+                "player_id": int(r["player_id"]),
+                "player_name": loc_p(r["name"], int(r["player_id"])),
+                "position": r["position"] or "-",
+                "g": g,
+                "pa": pa,
+                "avg": f"{avg:.3f}".lstrip("0") if ab > 0 else ".000",
+                "ops": f"{ops:.3f}" if ab > 0 else ".000",
+                "bars": bars,
+            })
+
+        batters.sort(key=lambda x: (-x["pa"], -x["g"], -(x["bars"].get("h", {}) or {}).get("value", 0)))
+
+        # Pitchers currently on target_tid with current-season appearances
+        pit_rows = conn.execute(
+            """SELECT p.player_id, p.name, p.position,
+                      SUM(psp.g) AS g, SUM(psp.gs) AS gs, SUM(psp.w) AS w, SUM(psp.l) AS l,
+                      SUM(psp.sv) AS sv, SUM(psp.hld) AS hld,
+                      SUM(psp.outs) AS outs, SUM(psp.er) AS er, SUM(psp.k) AS k
+               FROM players p
+               JOIN player_season_pitching psp
+                 ON psp.save_id = p.save_id AND psp.player_id = p.player_id AND psp.season = ?
+               WHERE p.save_id = ? AND p.current_team_id = ? AND COALESCE(p.is_retired, 0) = 0
+               GROUP BY p.player_id""",
+            (cur_season, sid, target_tid),
+        ).fetchall()
+
+        pitchers = []
+        for r in pit_rows:
+            pos = (r["position"] or "").upper()
+            outs = int(r["outs"] or 0)
+            g = int(r["g"] or 0)
+            gs = int(r["gs"] or 0)
+            if pos not in pitcher_pos and outs < 9:
+                continue
+            if g <= 0 and outs <= 0:
+                continue
+            w = int(r["w"] or 0)
+            l = int(r["l"] or 0)
+            sv = int(r["sv"] or 0)
+            hld = int(r["hld"] or 0)
+            k = int(r["k"] or 0)
+            er = int(r["er"] or 0)
+            ip_float = outs / 3.0
+            ip_whole = outs // 3
+            ip_rem = outs % 3
+            ip_disp = f"{ip_whole}.{ip_rem}"
+            era = (er * 27.0 / outs) if outs > 0 else 0.0
+            role = "SP" if (gs >= max(1, (g + 1) // 2)) else ("CL" if sv >= 5 and gs == 0 else "RP")
+
+            bars = {}
+            for col in active_pit_cols:
+                ck = col["key"]
+                if ck == "ip":
+                    bars[ck] = _compute_step_milestone_bar(
+                        ip_float, ip_whole, rules_map.get(("pitching", "ip"), []), ip_disp
+                    )
+                else:
+                    v = {"w": w, "k": k, "sv": sv, "hld": hld}[ck]
+                    bars[ck] = _compute_step_milestone_bar(
+                        float(v), v, rules_map.get(("pitching", ck), []), str(v)
+                    )
+
+            pitchers.append({
+                "player_id": int(r["player_id"]),
+                "player_name": loc_p(r["name"], int(r["player_id"])),
+                "position": role,
+                "g": g,
+                "gs": gs,
+                "outs": outs,
+                "wl": f"{w}-{l}",
+                "era": f"{era:.2f}" if outs > 0 else "-",
+                "bars": bars,
+            })
+
+        pitchers.sort(key=lambda x: (-x["outs"], -x["gs"], -x["g"]))
+
+    return {
+        "has_team": True,
+        "team_id": int(target_tid),
+        "team_name": team_name,
+        "season": cur_season,
+        "bat_cols": active_bat_cols,
+        "pit_cols": active_pit_cols,
+        "batters": batters,
+        "pitchers": pitchers,
     }
 
 

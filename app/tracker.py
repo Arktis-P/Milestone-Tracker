@@ -14,7 +14,7 @@ from .config import APP_DATA_DIR, DEFAULT_OOTP_SAVES_DIR
 from .database import get_conn
 from .localization import CURATED_TEAMS, contains_hangul, sync_localization_from_db
 from .parsers.box_score import ParsedBoxScore, parse_box_score_file
-from .parsers.event_details import is_fluff_event
+from .parsers.event_details import is_fluff_event, parse_signing_event, parse_trade_events
 from .parsers.exports import parse_batting_export, parse_pitching_export, parse_roster_names
 from .parsers.game_log import extract_milestone_play_context, parse_game_log_summary
 from .parsers.messages import (
@@ -751,6 +751,7 @@ def rollback_save_to_date(
                 save_id,
             ),
         )
+        reconcile_player_teams(conn, save_id)
 
     # Recompute all milestones & game feats cleanly from remaining games
     milestones_total = recalculate_milestones(save_id)
@@ -783,6 +784,222 @@ def clear_rollback_cutoff(save_id: int) -> Dict[str, Any]:
             (save_id,),
         )
     return {"save_id": save_id, "cleared": True}
+
+
+def reconcile_player_teams(conn: sqlite3.Connection, save_id: int) -> int:
+    """
+    Reconciles each player's `current_team_id` (and `league_id`) chronologically across:
+      1. Latest box-score appearance (`game_batting` / `game_pitching`)
+      2. Newer export season stats (`export_season_batting` / `export_season_pitching`) when
+         the export has strictly more games in the latest season than box scores
+      3. Confirmed trade & FA/waiver signing news (`league_events`) whose `event_date` is on
+         or after the player's latest box-score/export date.
+    Never clears a player's team on release/DFA (released players keep their most recent team).
+    Returns the number of player rows updated.
+    """
+    team_league: Dict[int, int] = {}
+    team_name_to_id: Dict[str, int] = {}
+    known_teams: Dict[str, str] = {}
+    for r in conn.execute("SELECT team_id, league_id, name FROM teams WHERE save_id = ? AND team_id > 0", (save_id,)):
+        tid = int(r["team_id"])
+        lid = r["league_id"]
+        nm = (r["name"] or "").strip()
+        if lid is not None:
+            team_league[tid] = int(lid)
+        if nm:
+            team_name_to_id[nm.lower()] = tid
+            known_teams[nm.lower()] = nm
+
+    if not team_league:
+        return 0
+
+    # Also map localized Korean team names -> canonical team name/id so Korean trade news matches reliably
+    for r in conn.execute("SELECT english_name, korean_name FROM localization_names WHERE entity_type = 'team'"):
+        en = (r["english_name"] or "").strip()
+        ko = (r["korean_name"] or "").strip()
+        if en.lower() in team_name_to_id and ko:
+            tid = team_name_to_id[en.lower()]
+            team_name_to_id[ko.lower()] = tid
+            known_teams[ko.lower()] = en
+
+    # Current players state & name lookup (EN + localized KO)
+    cur_players: Dict[int, Tuple[Optional[int], Optional[int], str, str]] = {}
+    player_name_to_id: Dict[str, int] = {}
+    for r in conn.execute(
+        "SELECT player_id, current_team_id, league_id, name, position FROM players WHERE save_id = ?",
+        (save_id,),
+    ):
+        pid = int(r["player_id"])
+        nm = (r["name"] or "").strip()
+        cur_players[pid] = (r["current_team_id"], r["league_id"], nm, r["position"] or "")
+        if nm:
+            player_name_to_id[nm.lower()] = pid
+
+    if not cur_players:
+        return 0
+
+    for r in conn.execute("SELECT english_name, korean_name FROM localization_names WHERE entity_type = 'player'"):
+        en = (r["english_name"] or "").strip()
+        ko = (r["korean_name"] or "").strip()
+        pid = player_name_to_id.get(en.lower())
+        if pid is not None and ko and ko.lower() not in player_name_to_id:
+            player_name_to_id[ko.lower()] = pid
+
+    # 1. Latest box-score appearance per player: pid -> (game_date, game_id, team_id, league_id)
+    best: Dict[int, Tuple[str, int, int, int]] = {}
+    for tbl in ("game_batting", "game_pitching"):
+        for r in conn.execute(
+            f"""SELECT player_id, game_date, game_id, team_id, league_id
+                FROM {tbl}
+                WHERE save_id = ?""",
+            (save_id,),
+        ):
+            pid = int(r["player_id"])
+            tid = int(r["team_id"])
+            if tid not in team_league:
+                continue
+            dt = r["game_date"] or ""
+            gid = int(r["game_id"])
+            lid = int(r["league_id"]) if r["league_id"] is not None else team_league[tid]
+            prev = best.get(pid)
+            if prev is None or (dt, gid) > (prev[0], prev[1]):
+                best[pid] = (dt, gid, tid, lid)
+
+    # 2. Export season stats (only when latest season export has strictly more games than box scores,
+    #    proving the player appeared for a newer team after our latest box score)
+    latest_box_season_by_lid: Dict[int, int] = {}
+    latest_box_date_by_lid: Dict[int, str] = {}
+    for r in conn.execute(
+        "SELECT league_id, MAX(season) AS ms, MAX(game_date) AS mdt FROM games WHERE save_id = ? GROUP BY league_id",
+        (save_id,),
+    ):
+        if r["league_id"] is not None:
+            lid = int(r["league_id"])
+            if r["ms"]:
+                latest_box_season_by_lid[lid] = int(r["ms"])
+            if r["mdt"]:
+                latest_box_date_by_lid[lid] = r["mdt"]
+
+    box_g_bat: Dict[Tuple[int, int, int], int] = {
+        (int(r["player_id"]), int(r["league_id"]), int(r["season"])): int(r["g"] or 0)
+        for r in conn.execute(
+            "SELECT player_id, league_id, season, g FROM player_season_batting WHERE save_id = ?",
+            (save_id,),
+        )
+    }
+    box_g_pit: Dict[Tuple[int, int, int], int] = {
+        (int(r["player_id"]), int(r["league_id"]), int(r["season"])): int(r["g"] or 0)
+        for r in conn.execute(
+            "SELECT player_id, league_id, season, g FROM player_season_pitching WHERE save_id = ?",
+            (save_id,),
+        )
+    }
+
+    for exp_tbl, box_g_map in (
+        ("export_season_batting", box_g_bat),
+        ("export_season_pitching", box_g_pit),
+    ):
+        for r in conn.execute(
+            f"""SELECT player_id, league_id, season, team_id, g
+                FROM {exp_tbl}
+                WHERE save_id = ? AND team_id > 0""",
+            (save_id,),
+        ):
+            pid = int(r["player_id"])
+            if pid not in cur_players:
+                continue
+            lid = int(r["league_id"])
+            yr = int(r["season"])
+            tid = int(r["team_id"])
+            if tid not in team_league:
+                continue
+            min_yr = latest_box_season_by_lid.get(lid, 0)
+            if yr < min_yr:
+                continue
+            exp_g = int(r["g"] or 0)
+            bg = box_g_map.get((pid, lid, yr), 0)
+            if exp_g > bg:
+                eff_dt = latest_box_date_by_lid.get(lid, f"{yr}-12-31")
+                prev = best.get(pid)
+                if prev is None or eff_dt >= prev[0]:
+                    best[pid] = (eff_dt, 999_999_999, tid, team_league[tid])
+
+    # 3. Confirmed trade & FA/waiver signing news (chronological)
+    def _id_p(name: str, _pid: Optional[int] = None) -> str:
+        return name
+
+    def _id_t(name: Optional[str]) -> str:
+        return name or ""
+
+    ev_rows = conn.execute(
+        """SELECT e.message_id, e.event_type, e.title, e.body, e.event_date, e.season,
+                  e.primary_player_id, e.primary_team_id,
+                  t.name AS team_name, p.name AS player_name, p.position AS player_pos, p.is_retired
+           FROM league_events e
+           LEFT JOIN teams t ON t.save_id = e.save_id AND t.team_id = e.primary_team_id
+           LEFT JOIN players p ON p.save_id = e.save_id AND p.player_id = e.primary_player_id
+           WHERE e.save_id = ? AND e.event_type IN ('trade', 'signing') AND e.event_date IS NOT NULL
+           ORDER BY e.event_date ASC, e.message_id ASC""",
+        (save_id,),
+    ).fetchall()
+
+    # Track latest confirmed transaction per player: pid -> (event_date, message_id, dest_team_id, league_id)
+    latest_tx: Dict[int, Tuple[str, int, int, int]] = {}
+    for er in ev_rows:
+        et = er["event_type"]
+        dt = (er["event_date"] or "").strip()
+        if not dt or is_fluff_event(er["title"] or "", er["body"] or "", et):
+            continue
+        mid = int(er["message_id"])
+        ev_dict = dict(er)
+
+        if et == "signing":
+            pid = er["primary_player_id"]
+            tid = er["primary_team_id"]
+            if pid is None or tid is None:
+                continue
+            pid_i, tid_i = int(pid), int(tid)
+            if pid_i not in cur_players or tid_i not in team_league:
+                continue
+            parsed = parse_signing_event(ev_dict, _id_p, _id_t, default_date=dt)
+            if parsed:
+                prev_tx = latest_tx.get(pid_i)
+                if prev_tx is None or (dt, mid) >= (prev_tx[0], prev_tx[1]):
+                    latest_tx[pid_i] = (dt, mid, tid_i, team_league[tid_i])
+
+        elif et == "trade":
+            recs = parse_trade_events(ev_dict, known_teams, player_name_to_id, _id_p, _id_t, default_date=dt)
+            for rec in recs:
+                pid = rec.get("player_id")
+                dest_en = (rec.get("dest_team_en") or "").strip()
+                if pid is None or not dest_en:
+                    continue
+                pid_i = int(pid)
+                dest_tid = team_name_to_id.get(dest_en.lower())
+                if pid_i not in cur_players or dest_tid is None or dest_tid not in team_league:
+                    continue
+                prev_tx = latest_tx.get(pid_i)
+                if prev_tx is None or (dt, mid) >= (prev_tx[0], prev_tx[1]):
+                    latest_tx[pid_i] = (dt, mid, dest_tid, team_league[dest_tid])
+
+    # Apply transaction if its date is on or after the player's latest box-score/export date
+    for pid, (tx_dt, tx_mid, tx_tid, tx_lid) in latest_tx.items():
+        prev = best.get(pid)
+        if prev is None or tx_dt >= prev[0]:
+            best[pid] = (tx_dt, tx_mid, tx_tid, tx_lid)
+
+    updates = []
+    for pid, (_, _, new_tid, new_lid) in best.items():
+        cur_tid, cur_lid, _, _ = cur_players[pid]
+        if cur_tid != new_tid or cur_lid != new_lid:
+            updates.append((new_tid, new_lid, save_id, pid))
+
+    if updates:
+        conn.executemany(
+            "UPDATE players SET current_team_id = ?, league_id = ? WHERE save_id = ? AND player_id = ?",
+            updates,
+        )
+    return len(updates)
 
 
 def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]:
@@ -1407,6 +1624,10 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                         "UPDATE special_feats SET player_name = ? WHERE save_id = ? AND player_id = ? AND player_name = ?",
                         (full, save_id, ar["player_id"], cur_nm),
                     )
+
+    # Reconcile player current_team_id chronologically across box scores, exports, and trade/FA news
+    with get_conn() as conn:
+        reconcile_player_teams(conn, save_id)
 
     # Recompute milestones (career, season, and rule-based game feats) + sync localization
     new_milestones = recalculate_milestones(save_id)
@@ -3792,6 +4013,7 @@ def import_and_verify_exports(save_id: int, force_full: bool = False) -> Dict[st
             "INSERT INTO app_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             (meta_key, expected_meta),
         )
+        reconcile_player_teams(conn, save_id)
         sync_localization_from_db(conn)
 
     updated_seasons = sorted(
