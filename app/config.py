@@ -1,7 +1,31 @@
+import os
+import sys
 from pathlib import Path
 
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+
+if IS_FROZEN:
+    INSTALL_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", INSTALL_DIR)).resolve()
+else:
+    INSTALL_DIR = Path(__file__).resolve().parent.parent
+    BUNDLE_DIR = INSTALL_DIR
+
+_ENV_DATA_DIR = os.environ.get("OOTP_TRACKER_DATA_DIR", "").strip()
+if _ENV_DATA_DIR:
+    USER_ROOT_DIR = Path(_ENV_DATA_DIR).expanduser().resolve()
+elif IS_FROZEN:
+    _local_appdata = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    USER_ROOT_DIR = _local_appdata / "MilestoneTracker"
+else:
+    USER_ROOT_DIR = INSTALL_DIR
+
 DEFAULT_OOTP_SAVES_DIR = Path.home() / "Documents" / "Out of the Park Developments" / "OOTP Baseball 27" / "saved_games"
-APP_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+APP_DATA_DIR = USER_ROOT_DIR / "data"
+BACKUP_DIR = USER_ROOT_DIR / "backup"
+BUNDLED_DATA_DIR = BUNDLE_DIR / "data"
+WEB_DIR = BUNDLE_DIR / "web"
+ASSETS_DIR = BUNDLE_DIR / "assets"
 DB_PATH = APP_DATA_DIR / "milestone_tracker.db"
 
 # Bump this when the curated default preset changes so existing DBs cleanly adopt the new preset once.

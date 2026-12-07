@@ -62,7 +62,7 @@ from .updater import (
 )
 from .watcher import SaveWatcher
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+from .config import WEB_DIR
 
 app = FastAPI(title="OOTP 27 Milestone Tracker")
 

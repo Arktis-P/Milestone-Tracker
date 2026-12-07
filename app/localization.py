@@ -2,16 +2,42 @@ import csv
 import io
 import json
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from .config import APP_DATA_DIR
+from .config import APP_DATA_DIR, BUNDLED_DATA_DIR
 
 CURATED_JSON_PATH = APP_DATA_DIR / "curated_localization.json"
 UNLOCALIZED_JSON_PATH = APP_DATA_DIR / "unlocalized_names.json"
 UNLOCALIZED_CSV_PATH = APP_DATA_DIR / "unlocalized_names.csv"
 OOTP_REF_DIR = APP_DATA_DIR / "ootp_ref"
+BUNDLED_OOTP_REF_DIR = BUNDLED_DATA_DIR / "ootp_ref"
+
+
+def _ensure_curated_seeded() -> None:
+    """In frozen/AppData installs, copy bundled curated_localization.json on first run."""
+    if CURATED_JSON_PATH.exists():
+        return
+    bundled = BUNDLED_DATA_DIR / "curated_localization.json"
+    if bundled.exists() and bundled.resolve() != CURATED_JSON_PATH.resolve():
+        try:
+            CURATED_JSON_PATH.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(bundled, CURATED_JSON_PATH)
+        except Exception:
+            pass
+
+
+def _resolve_ootp_ref_file(filename: str) -> Path:
+    """Prefer user-overridden ref file in APP_DATA_DIR, else fall back to bundled ref file."""
+    user_path = OOTP_REF_DIR / filename
+    if user_path.exists():
+        return user_path
+    return BUNDLED_OOTP_REF_DIR / filename
+
+
+_ensure_curated_seeded()
 _CURATED_CACHE: Optional[Dict[str, Dict[str, str]]] = None
 _CURATED_RAW_CACHE: Optional[Dict[str, Dict[str, str]]] = None
 _OOTP_INJURIES_CACHE: Optional[Dict[str, Any]] = None
@@ -26,7 +52,7 @@ def _load_ootp_injuries() -> Dict[str, Any]:
     global _OOTP_INJURIES_CACHE, _OOTP_INJURY_TERMS_SORTED, _OOTP_OFF_FIELD_SORTED
     if _OOTP_INJURIES_CACHE is not None:
         return _OOTP_INJURIES_CACHE
-    path = OOTP_REF_DIR / "injuries_kr.json"
+    path = _resolve_ootp_ref_file("injuries_kr.json")
     data: Dict[str, Any] = {"diagnosis": {}, "phrase": {}, "off_field": {}}
     if path.exists():
         try:
@@ -107,7 +133,7 @@ def _load_ootp_nicknames() -> Dict[str, str]:
     global _OOTP_NICKNAMES_CACHE
     if _OOTP_NICKNAMES_CACHE is not None:
         return _OOTP_NICKNAMES_CACHE
-    path = OOTP_REF_DIR / "team_nicknames_kr.json"
+    path = _resolve_ootp_ref_file("team_nicknames_kr.json")
     data: Dict[str, str] = {}
     if path.exists():
         try:
@@ -122,7 +148,7 @@ def _load_ootp_names() -> Dict[str, Dict[str, str]]:
     global _OOTP_NAMES_CACHE
     if _OOTP_NAMES_CACHE is not None:
         return _OOTP_NAMES_CACHE
-    path = OOTP_REF_DIR / "names_kr.json"
+    path = _resolve_ootp_ref_file("names_kr.json")
     data: Dict[str, Dict[str, str]] = {"first": {}, "last": {}}
     if path.exists():
         try:

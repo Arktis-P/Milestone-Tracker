@@ -42,39 +42,29 @@
 
 ## 설치 및 실행 방법
 
-### 1. 요구 사항
+### 방법 A. 일반 사용자 (Python 설치 불필요 · 권장)
 
-- **OS**: Windows 10 / 11 (64-bit)
-- **Python**: Python 3.10 이상 (`python` / `pythonw` PATH 등록 권장)
-- **필수 패키지**: `fastapi`, `uvicorn`, `watchdog` (`requirements.txt`)
-- **데스크톱 창 실행(권장)**: `PyQt6`, `PyQt6-WebEngine`
+1. GitHub Releases에서 **`Milestone-Tracker-Setup.exe`** 파일을 내려받아 실행합니다.
+2. 설치 마법사 안내에 따라 설치하면 바탕화면과 시작 메뉴에 **`Milestone Tracker`** 아이콘이 생성됩니다. (관리자 권한 불필요)
+3. **`Milestone Tracker`**를 실행하면 콘솔창 없이 스플래시 화면을 거쳐 데스크톱 앱이 바로 열립니다.
+   - 사용자 DB(`milestone_tracker.db`)와 백업은 `%LOCALAPPDATA%\MilestoneTracker\`에 분리 보관되어, 새 버전으로 업데이트하거나 재설치해도 데이터가 안전하게 유지됩니다.
 
-### 2. 최초 설치
+### 방법 B. 개발자 / 소스 코드로 직접 실행
+
+- **요구 사항**: Windows 10/11 (64-bit), Python 3.10+
 
 ```powershell
 git clone https://github.com/Arktis-P/Milestone-Tracker.git
 cd Milestone-Tracker
 
-# 필수 패키지 설치
+# 필수 패키지 및 데스크톱 앱 엔진 설치
 pip install -r requirements.txt
-
-# 데스크톱 앱 창으로 실행하려면 PyQt6-WebEngine 함께 설치
 pip install PyQt6 PyQt6-WebEngine
 ```
 
-### 3. 실행 방법
-
-- **권장 (콘솔창 없이 실행)**: 프로젝트 폴더의 **`Milestone Tracker.exe`** 더블클릭
-  - 로딩 스플래시 화면이 표시된 뒤 데스크톱 앱 창이 자동으로 열립니다.
-- **터미널 / 배치 파일로 실행**:
-  ```powershell
-  # 데스크톱 앱 창 실행 (PyQt6-WebEngine)
-  python run.py
-
-  # 기본 웹 브라우저에서 열기
-  python run.py --browser
-  ```
-  또는 `start_tracker.bat` 더블클릭
+- **실행**:
+  - 프로젝트 폴더의 **`Milestone Tracker.exe`** 더블클릭 (콘솔창 없이 스플래시 → 앱 실행)
+  - 또는 터미널 실행: `python run.py` (데스크톱 창) / `python run.py --browser` (웹 브라우저)
 
 > **Tip**: 실행 후 상단 바에서 **세이브(`.lg`) → 리그 → 내 팀**을 선택하고, 조회 범위(`내 팀` / `리그 전체`)와 테마(`다크` / `라이트`)를 취향에 맞게 전환할 수 있습니다.
 
@@ -214,30 +204,30 @@ OOTP가 생성한 전체 리그 뉴스와 이벤트 원문을 분류별로 검�
 ### 빌드 명령어
 
 ```cmd
-:: 기본 빌드 (BUILD 번호 자동 +1: 예 0.1.0.1 → 0.1.0.2)
+:: 1) Python 미설치 PC용 설치 파일 빌드 (release\Milestone-Tracker-Setup.exe)
+build-installer.cmd          :: BUILD 번호 자동 +1 (예: 0.1.0.1 → 0.1.0.2)
+build-installer.cmd --patch  :: PATCH +1 (예: 0.1.0.2 → 0.1.1.1)
+build-installer.cmd --minor  :: MINOR +1 (예: 0.1.1.1 → 0.2.0.1)
+build-installer.cmd --major  :: MAJOR +1 (예: 0.2.0.1 → 1.0.0.1)
+
+:: 2) 개발 환경용 경량 네이티브 런처만 빌드 (Milestone Tracker.exe)
 build-windows.cmd
-
-:: 기능/패치/메이저 버전 올리기
-build-windows.cmd --patch   :: 예: 0.1.0.2 → 0.1.1.1
-build-windows.cmd --minor   :: 예: 0.1.1.1 → 0.2.0.1
-build-windows.cmd --major   :: 예: 0.2.0.1 → 1.0.0.1
-
-:: 버전 증가 없이 재빌드
-build-windows.cmd --no-bump
 ```
 
 ### 버전 규칙
 
-- 버전 형식은 **`MAJOR.MINOR.PATCH.BUILD`** (`VERSION` 파일 기준)이며, `build-windows.cmd`를 실행할 때마다 빌드 숫자가 자동으로 증가합니다.
-- 새 버전은 앱 내부(`VERSION`, 스플래시 화면, 사이드바/설정 버전 표시, `/api/health`)와 `Milestone Tracker.exe`의 파일 속성 메타데이터(`FileVersion`, `ProductVersion`)에만 반영되며, **외부 실행 파일명은 항상 `Milestone Tracker.exe`로 고정**됩니다.
-- 빌드 게이트는 `버전 증가 → 문법 검사 → 단위 테스트 & 런처 스모크 테스트 → 네이티브 EXE 컴파일 → EXE 셀프 테스트`의 5단계를 자동으로 검증합니다.
+- 버전 형식은 **`MAJOR.MINOR.PATCH.BUILD`** (`VERSION` 파일 기준)이며, 빌드 스크립트를 실행할 때마다 빌드 숫자가 자동으로 증가합니다.
+- 새 버전은 앱 내부(`VERSION`, 스플래시 화면, 사이드바/설정 버전 표시, `/api/health`)와 EXE/Setup 파일의 속성 메타데이터(`FileVersion`, `ProductVersion`)에만 반영되며, **외부 실행 파일명은 항상 `Milestone Tracker.exe`, 설치 파일명은 `Milestone-Tracker-Setup.exe`로 고정**됩니다.
+- `build-installer.cmd`는 `버전 증가 → 단위 테스트 → PyInstaller 독립 번들 빌드 → 번들 EXE 스모크 테스트 → Inno Setup 설치 파일 생성`의 5단계를 자동으로 검증합니다.
 
 ---
 
 ## 데이터 보존 및 문제 해결
 
-- **사용자 데이터 위치**: 모든 추적 기록은 `data/milestone_tracker.db`에 저장되며, 업데이트 전 백업은 `backup/` 폴더에 보관됩니다.
+- **사용자 데이터 위치**:
+  - 설치판(`Setup.exe` 설치): `%LOCALAPPDATA%\MilestoneTracker\data\milestone_tracker.db` (백업: `%LOCALAPPDATA%\MilestoneTracker\backup\`)
+  - 소스 직접 실행: 프로젝트 폴더 내 `data\milestone_tracker.db` (백업: `backup\`)
 - **실행 로그 확인**:
-  - 런처 실행 문제: `data/launcher.log`
-  - 백엔드/동기화 로그: `data/tracker.log`
+  - 백엔드/앱 로그: `data\tracker.log` (설치판은 `%LOCALAPPDATA%\MilestoneTracker\data\tracker.log`)
+  - 개발 런처 로그: `data\launcher.log`
 - **세이브가 꼬였을 때**: OOTP 크래시로 세이브 날짜가 과거로 돌아갔다면 **`설정 → 세이브 · 리그 · 팀 관리 → 크래시 · 롤백 시점 복구`**에서 `world.dat` 저장일 기준으로 DB를 안전하게 정리할 수 있습니다.

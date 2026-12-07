@@ -94,6 +94,48 @@ def sync_launcher_metadata(version_tuple: Tuple[int, int, int, int], root: Path 
         if new_text != text:
             rc_path.write_text(new_text, encoding="utf-8")
 
+    installer_dir = root / "tools" / "installer"
+    if installer_dir.exists():
+        # PyInstaller Windows version resource file
+        pyi_ver = f"""# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers=({ver_comma}),
+    prodvers=({ver_comma}),
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo(
+      [
+        StringTable(
+          '040904B0',
+          [
+            StringStruct('CompanyName', 'Arktis-P'),
+            StringStruct('FileDescription', 'OOTP 27 Milestone Tracker'),
+            StringStruct('FileVersion', '{ver_dot}'),
+            StringStruct('InternalName', 'Milestone Tracker'),
+            StringStruct('OriginalFilename', 'Milestone Tracker.exe'),
+            StringStruct('ProductName', 'OOTP 27 Milestone Tracker'),
+            StringStruct('ProductVersion', '{ver_dot}')
+          ]
+        )
+      ]
+    ),
+    VarFileInfo([VarStruct('Translation', [1033, 1200])])
+  ]
+)
+"""
+        (installer_dir / "version_info.txt").write_text(pyi_ver, encoding="utf-8")
+        (installer_dir / "version.iss").write_text(
+            f'#define MyAppVersion "{ver_dot}"\n',
+            encoding="utf-8",
+        )
+
 
 def bump_version_file(part: str = "build", root: Path = ROOT_DIR, sync: bool = True) -> Tuple[str, str]:
     vf = root / "VERSION"

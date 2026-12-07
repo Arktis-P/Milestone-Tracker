@@ -93,6 +93,7 @@ CREATE TABLE IF NOT EXISTS games (
     potg_player_id INTEGER,
     potg_name TEXT,
     box_file TEXT,
+    is_postseason INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (save_id, game_id),
     FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
 );

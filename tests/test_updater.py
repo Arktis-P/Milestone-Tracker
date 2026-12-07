@@ -207,6 +207,18 @@ class TestUpdaterLogic(unittest.TestCase):
             # Pre-update backup file should exist in backup/
             self.assertTrue(Path(res["backup_path"]).exists())
 
+    def test_find_setup_installer_asset(self):
+        rel = {
+            "assets": [
+                {"name": "README.txt", "browser_download_url": "https://example.com/README.txt"},
+                {"name": "Milestone-Tracker-Setup.exe", "browser_download_url": "https://example.com/Setup.exe"},
+            ]
+        }
+        asset = updater._find_setup_installer_asset(rel)
+        self.assertIsNotNone(asset)
+        self.assertEqual(asset["name"], "Milestone-Tracker-Setup.exe")
+        self.assertIsNone(updater._find_setup_installer_asset({"assets": [{"name": "source.zip"}]}))
+
 
 if __name__ == "__main__":
     unittest.main()

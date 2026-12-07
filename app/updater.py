@@ -18,12 +18,20 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from .config import (
+    APP_DATA_DIR,
+    BACKUP_DIR as CONFIG_BACKUP_DIR,
+    BUNDLE_DIR,
+    INSTALL_DIR,
+    IS_FROZEN,
+)
+
 logger = logging.getLogger("tracker.updater")
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+ROOT_DIR = BUNDLE_DIR
 VERSION_FILE = ROOT_DIR / "VERSION"
-DATA_DIR = ROOT_DIR / "data"
-BACKUP_DIR = ROOT_DIR / "backup"
+DATA_DIR = APP_DATA_DIR
+BACKUP_DIR = CONFIG_BACKUP_DIR
 
 GITHUB_OWNER = "Arktis-P"
 GITHUB_REPO = "Milestone-Tracker"
@@ -443,7 +451,14 @@ def check_for_updates(force: bool = False, root: Path = ROOT_DIR) -> Dict[str, A
                 if not release:
                     status["error"] = git_remote.get("error")
 
-        if not is_git and not release:
+        if IS_FROZEN and not is_git:
+            if not release:
+                status["can_auto_update"] = False
+                status["cannot_update_reason"] = "GitHub 릴리즈 정보를 불러올 수 없습니다."
+            elif status["update_available"] and not _find_setup_installer_asset(release):
+                status["can_auto_update"] = False
+                status["cannot_update_reason"] = "최신 릴리즈에 Windows 설치 파일(Setup.exe)이 첨부되어 있지 않습니다."
+        elif not is_git and not release:
             status["can_auto_update"] = False
             status["cannot_update_reason"] = "Git 저장소가 아니며 GitHub 릴리즈 정보를 불러올 수 없습니다."
         elif is_git and git_info["branch"] and git_info["branch"] != TARGET_BRANCH:
@@ -472,27 +487,29 @@ def _backup_user_databases(root: Path = ROOT_DIR) -> Tuple[Optional[Path], Dict[
     Create a permanent pre-update DB backup in backup/ and temporary snapshots
     of runtime DB files so git checkout/merge can never overwrite user data.
     """
-    backup_dir = root / "backup"
+    data_dir = APP_DATA_DIR if (IS_FROZEN and root == ROOT_DIR) else (root / "data")
+    backup_dir = CONFIG_BACKUP_DIR if (IS_FROZEN and root == ROOT_DIR) else (root / "backup")
     backup_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
 
-    db_path = root / "data" / "milestone_tracker.db"
+    db_path = data_dir / "milestone_tracker.db"
     perm_backup: Optional[Path] = None
     if db_path.exists():
         perm_backup = backup_dir / f"pre_update_{ts}_milestone_tracker.db"
         shutil.copy2(db_path, perm_backup)
 
-    temp_dir = Path(tempfile.mkdtemp(prefix="ootp_update_preserve_"))
     snapshots: Dict[str, Path] = {}
-    for rel in RUNTIME_DATA_PRESERVE:
-        src = root / rel
-        if src.exists() and src.is_file():
-            dst = temp_dir / rel.replace("/", "__")
-            try:
-                shutil.copy2(src, dst)
-                snapshots[rel] = dst
-            except OSError:
-                pass
+    if not (IS_FROZEN and root == ROOT_DIR):
+        temp_dir = Path(tempfile.mkdtemp(prefix="ootp_update_preserve_"))
+        for rel in RUNTIME_DATA_PRESERVE:
+            src = root / rel
+            if src.exists() and src.is_file():
+                dst = temp_dir / rel.replace("/", "__")
+                try:
+                    shutil.copy2(src, dst)
+                    snapshots[rel] = dst
+                except OSError:
+                    pass
     return perm_backup, snapshots
 
 
@@ -602,6 +619,94 @@ def _apply_zip_release_update(release: Dict[str, Any], root: Path = ROOT_DIR) ->
         return False, f"릴리즈 패키지 적용 실패: {exc}"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _find_setup_installer_asset(release: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Find a Windows Setup .exe asset in a GitHub release payload."""
+    assets = release.get("assets") or []
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").lower()
+        if name.endswith(".exe") and ("setup" in name or "installer" in name):
+            return asset
+    return None
+
+
+def _download_release_asset(asset: Dict[str, Any], dest_path: Path) -> None:
+    """Download a GitHub release asset (supports both public and token-authenticated private repos)."""
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+    if token and asset.get("url"):
+        url = str(asset["url"])
+        headers = {
+            "Accept": "application/octet-stream",
+            "User-Agent": "OOTP27-Milestone-Tracker",
+            "Authorization": f"Bearer {token}",
+        }
+    else:
+        url = str(asset.get("browser_download_url") or asset.get("url") or "")
+        headers = {
+            "Accept": "application/octet-stream",
+            "User-Agent": "OOTP27-Milestone-Tracker",
+        }
+    if not url:
+        raise RuntimeError("릴리즈 설치 파일 다운로드 URL을 찾을 수 없습니다.")
+
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        with open(dest_path, "wb") as out_f:
+            shutil.copyfileobj(resp, out_f)
+
+
+def _spawn_installer_update_helper(
+    parent_pid: int,
+    installer_path: Path,
+    install_dir: Path,
+    exe_name: str = "Milestone Tracker.exe",
+) -> None:
+    """Spawn a detached .cmd script that waits for exit, runs Inno Setup silently, and relaunches."""
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    cmd_path = Path(tempfile.gettempdir()) / f"ootp_tracker_update_{ts}.cmd"
+    exe_path = install_dir / exe_name
+    script = (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        ":waitloop\r\n"
+        f'tasklist /FI "PID eq {parent_pid}" 2>NUL | find /I "{parent_pid}" >NUL\r\n'
+        "if not errorlevel 1 (\r\n"
+        "  timeout /t 1 /nobreak >NUL\r\n"
+        "  goto waitloop\r\n"
+        ")\r\n"
+        "timeout /t 1 /nobreak >NUL\r\n"
+        f'"{installer_path}" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS /FORCECLOSEAPPLICATIONS /DIR="{install_dir}"\r\n'
+        f'if exist "{exe_path}" start "" "{exe_path}"\r\n'
+        f'del /q "{installer_path}" 2>NUL\r\n'
+        'del /q "%~f0" 2>NUL\r\n'
+    )
+    cmd_path.write_text(script, encoding="mbcs", errors="replace")
+    subprocess.Popen(
+        ["cmd.exe", "/c", str(cmd_path)],
+        cwd=str(tempfile.gettempdir()),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=_detached_flags(),
+        close_fds=True,
+    )
+
+
+def _trigger_shutdown_after_delay(delay_seconds: float = 0.7) -> None:
+    def _shutdown() -> None:
+        time.sleep(delay_seconds)
+        try:
+            if _shutdown_hook is not None:
+                _shutdown_hook()
+        except Exception as exc:
+            logger.error("Shutdown hook error during restart: %s", exc)
+        time.sleep(3.5)
+        os._exit(0)
+
+    threading.Thread(target=_shutdown, daemon=True, name="updater-restart").start()
 
 
 def build_relaunch_command(root: Path = ROOT_DIR) -> List[str]:
@@ -760,6 +865,47 @@ def apply_update_and_restart(root: Path = ROOT_DIR, restart: bool = True) -> Dic
         req_hash_before = _file_sha256(req_path)
 
         _set_apply_state("updating", "최신 버전 내려받는 중...")
+        if IS_FROZEN and not _is_git_repo(root):
+            release = _fetch_latest_github_release()
+            asset = _find_setup_installer_asset(release) if release else None
+            if not release or not asset:
+                msg = "최신 릴리즈에서 Windows 설치 파일(Setup.exe)을 찾을 수 없습니다."
+                _set_apply_state("error", msg, error=msg)
+                return {"ok": False, "restarting": False, "message": msg, "apply_state": get_apply_state()}
+
+            dl_dir = Path(tempfile.mkdtemp(prefix="ootp_tracker_setup_"))
+            installer_path = dl_dir / str(asset.get("name") or "Milestone-Tracker-Setup.exe")
+            _download_release_asset(asset, installer_path)
+
+            new_version = str(release.get("tag_name") or "").lstrip("v") or status.get("latest_version", "")
+            _cached_check = None
+            _cached_check_ts = 0.0
+
+            if restart:
+                _set_apply_state("restarting", "설치 패키지를 적용하고 앱을 재시작하는 중입니다...")
+                _spawn_installer_update_helper(
+                    parent_pid=os.getpid(),
+                    installer_path=installer_path,
+                    install_dir=INSTALL_DIR,
+                )
+                _trigger_shutdown_after_delay(delay_seconds=0.7)
+            else:
+                _set_apply_state("idle", "설치 파일 다운로드가 완료되었습니다.")
+
+            return {
+                "ok": True,
+                "updated": True,
+                "restarting": restart,
+                "previous_version": prev_version,
+                "new_version": new_version,
+                "previous_commit": "",
+                "new_commit": "",
+                "backup_path": str(perm_backup) if perm_backup else "",
+                "detail": f"Installer downloaded: {installer_path.name}",
+                "message": "최신 설치 파일을 적용하고 앱을 재시작합니다." if restart else "설치 파일 다운로드 완료.",
+                "apply_state": get_apply_state(),
+            }
+
         if _is_git_repo(root):
             ok, detail = _apply_git_update(root)
         else:
