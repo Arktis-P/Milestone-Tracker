@@ -502,11 +502,13 @@ function _renderSteppedBarCell(bar, statLabel) {
   return `
     <td>
       <div class="ms-bar-cell${isZero ? " is-zero" : ""}" title="${esc(tooltip)}">
-        <div class="ms-bar-top">
-          <span class="ms-bar-left"><span class="ms-bar-val">${esc(bar.display)}</span>${chipHtml}</span>
-          <span class="ms-bar-target">${esc(targetTxt)}</span>
+        <div class="ms-bar-track">
+          <div class="${fillCls}" style="width:${pct}%"></div>
+          <div class="ms-bar-overlay">
+            <span class="ms-bar-left"><span class="ms-bar-val">${esc(bar.display)}</span>${chipHtml}</span>
+            <span class="ms-bar-target">${esc(targetTxt)}</span>
+          </div>
         </div>
-        <div class="ms-bar-track"><div class="${fillCls}" style="width:${pct}%"></div></div>
       </div>
     </td>`;
 }
@@ -639,6 +641,7 @@ async function loadDashboard() {
     raceEl.innerHTML = raceList.length
       ? raceList.map((x) => {
           const tagCls = x.scope === "career" ? "tag-gold" : "tag-accent";
+          const pct = Math.max(0, Math.min(100, Number(x.progress_pct || 0)));
           return `
         <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
@@ -650,12 +653,14 @@ async function loadDashboard() {
           </div>
           <div class="race-tag-row">
             <span class="tag ${tagCls}">${esc(x.label)}</span>
-            <span class="mono muted">${Math.round(x.progress_pct)}%</span>
-          </div>
-          <div class="prog-wrap"><div class="prog-fill ${x.progress_pct >= 95 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
-          <div class="race-foot">
-            <span class="mono">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</span>
             <span class="race-eta">${esc(x.pace_text || "")}</span>
+          </div>
+          <div class="race-prog-wrap">
+            <div class="race-prog-fill ${pct >= 95 ? "high" : ""}" style="width:${pct}%"></div>
+            <div class="race-prog-overlay">
+              <span class="race-prog-val">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</span>
+              <span class="race-prog-pct">${Math.round(pct)}%</span>
+            </div>
           </div>
         </div>`;
         }).join("")
@@ -668,6 +673,7 @@ async function loadDashboard() {
     streakEl.innerHTML = streakList.length
       ? streakList.map((x) => {
           const tagCls = x.subject === "pitching" ? "tag-accent" : "tag-green";
+          const pct = Math.max(0, Math.min(100, Number(x.progress_pct || 0)));
           return `
         <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
@@ -679,12 +685,14 @@ async function loadDashboard() {
           </div>
           <div class="race-tag-row">
             <span class="tag ${tagCls}">${esc(x.label)}</span>
-            <span class="mono muted">${Math.round(x.progress_pct)}%</span>
-          </div>
-          <div class="prog-wrap"><div class="prog-fill ${x.progress_pct >= 85 ? "high" : ""}" style="width:${x.progress_pct}%"></div></div>
-          <div class="race-foot">
-            <span class="mono" title="${esc(x.target_label)}">${esc((x.target_label || "").replace(/^다음 목표\s*/, "목표 "))}</span>
             <span class="race-eta">${esc(x.last_date || "")}</span>
+          </div>
+          <div class="race-prog-wrap" title="${esc(x.target_label)}">
+            <div class="race-prog-fill ${pct >= 85 ? "high" : ""}" style="width:${pct}%"></div>
+            <div class="race-prog-overlay">
+              <span class="race-prog-val">${esc((x.target_label || "").replace(/^다음 목표\s*/, "목표 "))}</span>
+              <span class="race-prog-pct">${Math.round(pct)}%</span>
+            </div>
           </div>
         </div>`;
         }).join("")
