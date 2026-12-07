@@ -2565,6 +2565,11 @@ def api_dashboard_team_season_milestones(
                     float(v), v, rules_map.get(("batting", k), []), str(v)
                 )
 
+            non_max = [b for b in bars.values() if b and not b["maxed"] and b["value"] > 0]
+            max_pct = max((b["pct"] for b in non_max), default=-1.0)
+            near_cnt = sum(1 for b in non_max if b["pct"] >= 80.0)
+            ach_cnt = sum(int(b.get("achieved_count", 0)) for b in bars.values() if b)
+
             batters.append({
                 "player_id": int(r["player_id"]),
                 "player_name": loc_p(r["name"], int(r["player_id"])),
@@ -2572,11 +2577,15 @@ def api_dashboard_team_season_milestones(
                 "g": g,
                 "pa": pa,
                 "avg": f"{avg:.3f}".lstrip("0") if ab > 0 else ".000",
-                "ops": f"{ops:.3f}" if ab > 0 else ".000",
+                "obp": f"{obp:.3f}".lstrip("0") if obp_den > 0 else ".000",
+                "ops": f"{ops:.3f}".lstrip("0") if (ab > 0 or obp_den > 0) else ".000",
+                "max_pct": max_pct,
+                "near_cnt": near_cnt,
+                "ach_cnt": ach_cnt,
                 "bars": bars,
             })
 
-        batters.sort(key=lambda x: (-x["pa"], -x["g"], -(x["bars"].get("h", {}) or {}).get("value", 0)))
+        batters.sort(key=lambda x: (-x["max_pct"], -x["near_cnt"], -x["ach_cnt"], -x["pa"], -x["g"]))
 
         # Pitchers currently on target_tid with current-season appearances
         pit_rows = conn.execute(
@@ -2628,6 +2637,11 @@ def api_dashboard_team_season_milestones(
                         float(v), v, rules_map.get(("pitching", ck), []), str(v)
                     )
 
+            non_max = [b for b in bars.values() if b and not b["maxed"] and b["value"] > 0]
+            max_pct = max((b["pct"] for b in non_max), default=-1.0)
+            near_cnt = sum(1 for b in non_max if b["pct"] >= 80.0)
+            ach_cnt = sum(int(b.get("achieved_count", 0)) for b in bars.values() if b)
+
             pitchers.append({
                 "player_id": int(r["player_id"]),
                 "player_name": loc_p(r["name"], int(r["player_id"])),
@@ -2637,10 +2651,13 @@ def api_dashboard_team_season_milestones(
                 "outs": outs,
                 "wl": f"{w}-{l}",
                 "era": f"{era:.2f}" if outs > 0 else "-",
+                "max_pct": max_pct,
+                "near_cnt": near_cnt,
+                "ach_cnt": ach_cnt,
                 "bars": bars,
             })
 
-        pitchers.sort(key=lambda x: (-x["outs"], -x["gs"], -x["g"]))
+        pitchers.sort(key=lambda x: (-x["max_pct"], -x["near_cnt"], -x["ach_cnt"], -x["outs"], -x["gs"], -x["g"]))
 
     return {
         "has_team": True,

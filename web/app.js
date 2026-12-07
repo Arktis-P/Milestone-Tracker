@@ -540,13 +540,15 @@ function renderTeamSeasonMilestones(data) {
   const batHead = document.getElementById("dashTeamBatHead");
   const batBody = document.getElementById("dashTeamBatBody");
   if (batTitle) batTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 타자`;
-  if (batMeta) batMeta.textContent = `${seasonTxt} · 타자 ${batters.length}명 · 구간 전환 막대`;
+  if (batMeta) batMeta.textContent = `${seasonTxt} · 타자 ${batters.length}명 · 임박 마일스톤 순`;
   if (batHead) {
     batHead.innerHTML = `
       <tr>
-        <th style="width:155px;">선수</th>
-        <th style="width:40px;text-align:center;">G</th>
-        <th style="width:94px;">AVG / OPS</th>
+        <th style="width:142px;">선수</th>
+        <th style="width:36px;text-align:center;">G</th>
+        <th style="width:46px;text-align:right;">AVG</th>
+        <th style="width:46px;text-align:right;">OBP</th>
+        <th style="width:48px;text-align:right;">OPS</th>
         ${batCols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
       </tr>`;
   }
@@ -561,10 +563,12 @@ function renderTeamSeasonMilestones(data) {
               </div>
             </td>
             <td class="mono muted" style="text-align:center;">${p.g}</td>
-            <td class="team-ms-rate">${esc(p.avg)} / ${esc(p.ops)}</td>
+            <td class="team-ms-rate" style="text-align:right;">${esc(p.avg)}</td>
+            <td class="team-ms-rate" style="text-align:right;">${esc(p.obp || ".000")}</td>
+            <td class="team-ms-rate" style="text-align:right;">${esc(p.ops)}</td>
             ${batCols.map((c) => _renderSteppedBarCell((p.bars || {})[c.key], c.label)).join("")}
           </tr>`).join("")
-      : `<tr><td colspan="${3 + batCols.length}" class="empty-state">현재 시즌 기록이 있는 타자가 없습니다.</td></tr>`;
+      : `<tr><td colspan="${5 + batCols.length}" class="empty-state">현재 시즌 기록이 있는 타자가 없습니다.</td></tr>`;
   }
 
   const pitTitle = document.getElementById("dashTeamPitTitle");
@@ -572,7 +576,7 @@ function renderTeamSeasonMilestones(data) {
   const pitHead = document.getElementById("dashTeamPitHead");
   const pitBody = document.getElementById("dashTeamPitBody");
   if (pitTitle) pitTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 투수`;
-  if (pitMeta) pitMeta.textContent = `${seasonTxt} · 투수 ${pitchers.length}명 · 구간 전환 막대`;
+  if (pitMeta) pitMeta.textContent = `${seasonTxt} · 투수 ${pitchers.length}명 · 임박 마일스톤 순`;
   if (pitHead) {
     pitHead.innerHTML = `
       <tr>
