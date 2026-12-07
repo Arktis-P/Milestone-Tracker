@@ -2592,7 +2592,8 @@ def api_dashboard_team_season_milestones(
             """SELECT p.player_id, p.name, p.position,
                       SUM(psp.g) AS g, SUM(psp.gs) AS gs, SUM(psp.w) AS w, SUM(psp.l) AS l,
                       SUM(psp.sv) AS sv, SUM(psp.hld) AS hld,
-                      SUM(psp.outs) AS outs, SUM(psp.er) AS er, SUM(psp.k) AS k
+                      SUM(psp.outs) AS outs, SUM(psp.h) AS h, SUM(psp.bb) AS bb,
+                      SUM(psp.er) AS er, SUM(psp.k) AS k
                FROM players p
                JOIN player_season_pitching psp
                  ON psp.save_id = p.save_id AND psp.player_id = p.player_id AND psp.season = ?
@@ -2617,11 +2618,14 @@ def api_dashboard_team_season_milestones(
             hld = int(r["hld"] or 0)
             k = int(r["k"] or 0)
             er = int(r["er"] or 0)
+            ph = int(r["h"] or 0)
+            pbb = int(r["bb"] or 0)
             ip_float = outs / 3.0
             ip_whole = outs // 3
             ip_rem = outs % 3
             ip_disp = f"{ip_whole}.{ip_rem}"
             era = (er * 27.0 / outs) if outs > 0 else 0.0
+            whip = ((ph + pbb) * 3.0 / outs) if outs > 0 else 0.0
             role = "SP" if (gs >= max(1, (g + 1) // 2)) else ("CL" if sv >= 5 and gs == 0 else "RP")
 
             bars = {}
@@ -2651,6 +2655,7 @@ def api_dashboard_team_season_milestones(
                 "outs": outs,
                 "wl": f"{w}-{l}",
                 "era": f"{era:.2f}" if outs > 0 else "-",
+                "whip": f"{whip:.2f}" if outs > 0 else "-",
                 "max_pct": max_pct,
                 "near_cnt": near_cnt,
                 "ach_cnt": ach_cnt,

@@ -785,14 +785,34 @@ body {
 }
 
 .dash-grid.dash-grid-2 {
-  grid-template-columns: 1.55fr 1fr;
+  grid-template-columns: 1.22fr 1fr;
   align-items: stretch;
 }
 
 .dash-table-tall {
-  height: 410px;
-  min-height: 410px;
-  max-height: 410px;
+  height: 360px;
+  min-height: 320px;
+  max-height: 380px;
+}
+
+.dash-fixed-table {
+  table-layout: fixed;
+  width: 100%;
+}
+
+.dash-fixed-table td {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dash-fixed-table td.dash-tag-td .tag {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: inline-block;
+  vertical-align: middle;
 }
 
 /* Team Season Cumulative Milestone Progress (Batters & Pitchers stacked) */
@@ -834,11 +854,26 @@ body {
   vertical-align: middle;
 }
 
+.team-ms-player-td {
+  overflow: hidden;
+  padding-right: 4px !important;
+}
+
 .team-ms-player-cell {
   display: flex;
   align-items: center;
   gap: 5px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.team-ms-player-cell .player-link {
+  display: block;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .team-ms-pos {
@@ -867,6 +902,7 @@ body {
 
 .team-ms-rate {
   font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
   font-size: 11px;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -878,7 +914,27 @@ body {
 }
 
 .ms-bar-cell.is-zero {
-  opacity: 0.45;
+  opacity: 0.42;
+}
+
+.ms-bar-cell.is-imminent .ms-bar-track {
+  box-shadow: inset 0 0 0 1px var(--gold-border);
+}
+
+.ms-bar-cell.is-imminent .ms-bar-fill {
+  opacity: 0.56;
+}
+
+[data-theme="dark"] .ms-bar-cell.is-imminent .ms-bar-fill {
+  opacity: 0.64;
+}
+
+.ms-bar-cell.is-imminent .ms-bar-val {
+  color: var(--gold);
+}
+
+.ms-bar-cell.is-maxed .ms-bar-track {
+  box-shadow: inset 0 0 0 1px var(--gold-border);
 }
 
 .ms-bar-track {
@@ -1076,8 +1132,8 @@ body {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  flex-shrink: 0;
-  max-width: 78%;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .race-team {
@@ -1101,8 +1157,8 @@ body {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 3px;
-  margin-top: 2px;
+  gap: 6px;
+  margin-top: 3px;
   font-size: 9.5px;
   min-width: 0;
 }

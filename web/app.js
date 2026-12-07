@@ -488,6 +488,7 @@ function _renderSteppedBarCell(bar, statLabel) {
   }
   const isZero = !bar.value || bar.value <= 0;
   const pct = Math.max(0, Math.min(100, Number(bar.pct || 0)));
+  const isImminent = !bar.maxed && !isZero && pct >= 85;
   const chipHtml =
     bar.achieved !== null && bar.achieved !== undefined
       ? `<span class="ms-bar-chip tier-${esc(bar.achieved_tier || "common")}">${bar.achieved}✓</span>`
@@ -499,9 +500,10 @@ function _renderSteppedBarCell(bar, statLabel) {
       ? `${statLabel}: ${bar.display} (${bar.achieved} 달성 → 다음 목표 ${bar.target}, 구간 ${Math.round(pct)}%)`
       : `${statLabel}: ${bar.display} / 목표 ${bar.target} (${Math.round(pct)}%)`;
   const fillCls = `ms-bar-fill tier-${esc(bar.target_tier || "common")}${bar.maxed ? " is-maxed" : ""}`;
+  const cellCls = `ms-bar-cell${isZero ? " is-zero" : ""}${isImminent ? " is-imminent" : ""}${bar.maxed ? " is-maxed" : ""}`;
   return `
     <td>
-      <div class="ms-bar-cell${isZero ? " is-zero" : ""}" title="${esc(tooltip)}">
+      <div class="${cellCls}" title="${esc(tooltip)}">
         <div class="ms-bar-track">
           <div class="${fillCls}" style="width:${pct}%"></div>
           <div class="ms-bar-overlay">
@@ -537,20 +539,25 @@ function renderTeamSeasonMilestones(data) {
   const batters = data.batters || [];
   const pitchers = data.pitchers || [];
 
+  const batNearCnt = batters.filter((p) => Number(p.max_pct || 0) >= 85).length;
+  const pitNearCnt = pitchers.filter((p) => Number(p.max_pct || 0) >= 85).length;
+
   const batTitle = document.getElementById("dashTeamBatTitle");
   const batMeta = document.getElementById("dashTeamBatMeta");
   const batHead = document.getElementById("dashTeamBatHead");
   const batBody = document.getElementById("dashTeamBatBody");
   if (batTitle) batTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 타자`;
-  if (batMeta) batMeta.textContent = `${seasonTxt} · 타자 ${batters.length}명 · 임박 마일스톤 순`;
+  if (batMeta) {
+    batMeta.textContent = `${seasonTxt} · 타자 ${batters.length}명${batNearCnt ? ` · 임박(85%+) ${batNearCnt}명` : ""} · 임박 순`;
+  }
   if (batHead) {
     batHead.innerHTML = `
       <tr>
-        <th style="width:142px;">선수</th>
+        <th style="width:154px;">선수</th>
         <th style="width:36px;text-align:center;">G</th>
-        <th style="width:46px;text-align:right;">AVG</th>
-        <th style="width:46px;text-align:right;">OBP</th>
-        <th style="width:48px;text-align:right;">OPS</th>
+        <th style="width:45px;text-align:right;">AVG</th>
+        <th style="width:45px;text-align:right;">OBP</th>
+        <th style="width:47px;text-align:right;">OPS</th>
         ${batCols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
       </tr>`;
   }
@@ -558,7 +565,7 @@ function renderTeamSeasonMilestones(data) {
     batBody.innerHTML = batters.length
       ? batters.map((p) => `
           <tr>
-            <td>
+            <td class="team-ms-player-td">
               <div class="team-ms-player-cell">
                 <span class="team-ms-pos">${esc(p.position)}</span>
                 <span class="player-link ellipsis" onclick="openPlayer(${p.player_id})" title="${esc(p.player_name)}">${esc(p.player_name)}</span>
@@ -578,13 +585,16 @@ function renderTeamSeasonMilestones(data) {
   const pitHead = document.getElementById("dashTeamPitHead");
   const pitBody = document.getElementById("dashTeamPitBody");
   if (pitTitle) pitTitle.textContent = `${teamLabel}시즌 누적 마일스톤 · 투수`;
-  if (pitMeta) pitMeta.textContent = `${seasonTxt} · 투수 ${pitchers.length}명 · 임박 마일스톤 순`;
+  if (pitMeta) {
+    pitMeta.textContent = `${seasonTxt} · 투수 ${pitchers.length}명${pitNearCnt ? ` · 임박(85%+) ${pitNearCnt}명` : ""} · 임박 순`;
+  }
   if (pitHead) {
     pitHead.innerHTML = `
       <tr>
-        <th style="width:155px;">선수</th>
+        <th style="width:154px;">선수</th>
         <th style="width:52px;text-align:center;">G(GS)</th>
-        <th style="width:56px;">ERA</th>
+        <th style="width:46px;text-align:right;">ERA</th>
+        <th style="width:48px;text-align:right;">WHIP</th>
         ${pitCols.map((c) => `<th>${esc(c.label)}</th>`).join("")}
       </tr>`;
   }
@@ -594,18 +604,19 @@ function renderTeamSeasonMilestones(data) {
           const posCls = p.position === "SP" ? " pos-sp" : p.position === "CL" ? " pos-cl" : "";
           return `
           <tr>
-            <td>
+            <td class="team-ms-player-td">
               <div class="team-ms-player-cell">
                 <span class="team-ms-pos${posCls}">${esc(p.position)}</span>
                 <span class="player-link ellipsis" onclick="openPlayer(${p.player_id})" title="${esc(p.player_name)}">${esc(p.player_name)}</span>
               </div>
             </td>
             <td class="mono muted" style="text-align:center;">${p.g}${p.gs ? `(${p.gs})` : ""}</td>
-            <td class="team-ms-rate">${esc(p.era)}</td>
+            <td class="team-ms-rate" style="text-align:right;">${esc(p.era)}</td>
+            <td class="team-ms-rate" style="text-align:right;">${esc(p.whip || "-")}</td>
             ${pitCols.map((c) => _renderSteppedBarCell((p.bars || {})[c.key], c.label)).join("")}
           </tr>`;
         }).join("")
-      : `<tr><td colspan="${3 + pitCols.length}" class="empty-state">현재 시즌 기록이 있는 투수가 없습니다.</td></tr>`;
+      : `<tr><td colspan="${4 + pitCols.length}" class="empty-state">현재 시즌 기록이 있는 투수가 없습니다.</td></tr>`;
   }
 }
 
@@ -635,6 +646,7 @@ async function loadDashboard() {
 
   renderTeamSeasonMilestones(teamSeason);
 
+  const showTeamOnCard = state.scopeMode !== "team";
   const raceEl = document.getElementById("dashUnifiedRace");
   const raceList = hl.race_cards || [];
   if (raceEl) {
@@ -642,17 +654,20 @@ async function loadDashboard() {
       ? raceList.map((x) => {
           const tagCls = x.scope === "career" ? "tag-gold" : "tag-accent";
           const pct = Math.max(0, Math.min(100, Number(x.progress_pct || 0)));
+          const teamHtml = showTeamOnCard && x.team_name
+            ? `<span class="race-team">${esc(x.team_name)}</span>`
+            : "";
           return `
         <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
             <div class="race-who">
-              <span class="race-player">${esc(x.player_name)}</span>
-              <span class="race-team">${esc(x.team_name)}</span>
+              <span class="race-player" title="${esc(x.player_name)}">${esc(x.player_name)}</span>
+              ${teamHtml}
             </div>
             <span class="race-rem">-${x.remaining.toLocaleString()}</span>
           </div>
           <div class="race-tag-row">
-            <span class="tag ${tagCls}">${esc(x.label)}</span>
+            <span class="tag ${tagCls}" title="${esc(x.label)}">${esc(x.label)}</span>
             <span class="race-eta">${esc(x.pace_text || "")}</span>
           </div>
           <div class="race-prog-wrap">
@@ -674,17 +689,21 @@ async function loadDashboard() {
       ? streakList.map((x) => {
           const tagCls = x.subject === "pitching" ? "tag-accent" : "tag-green";
           const pct = Math.max(0, Math.min(100, Number(x.progress_pct || 0)));
+          const teamHtml = showTeamOnCard && x.team_name
+            ? `<span class="race-team">${esc(x.team_name)}</span>`
+            : "";
+          const shortLabel = (x.label || "").replace(/\s*진행\s*중$/, "");
           return `
         <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
             <div class="race-who">
-              <span class="race-player">${esc(x.player_name)}</span>
-              <span class="race-team">${esc(x.team_name)}</span>
+              <span class="race-player" title="${esc(x.player_name)}">${esc(x.player_name)}</span>
+              ${teamHtml}
             </div>
             <span class="race-rem">${x.remaining > 0 ? `-${x.remaining}` : "HOT"}</span>
           </div>
           <div class="race-tag-row">
-            <span class="tag ${tagCls}">${esc(x.label)}</span>
+            <span class="tag ${tagCls}" title="${esc(x.label)}">${esc(shortLabel)}</span>
             <span class="race-eta">${esc(x.last_date || "")}</span>
           </div>
           <div class="race-prog-wrap" title="${esc(x.target_label)}">
@@ -746,7 +765,7 @@ async function loadDashboard() {
         return `
       <tr class="row-tier-${esc(h.tier || "common")}">
         <td class="mono muted">${esc(h.date || "-")}</td>
-        <td><span class="tag ${historyLabelTagClass(h.label)}">${esc(h.label || "이력")}</span></td>
+        <td class="dash-tag-td"><span class="tag ${historyLabelTagClass(h.label)}" title="${esc(h.label || "이력")}">${esc(h.label || "이력")}</span></td>
         <td class="ellipsis" title="${esc(h.player_name || "")}">${whoHtml}</td>
         <td class="ellipsis muted" title="${esc(ctxText)}">${ctxHtml}</td>
       </tr>`;
