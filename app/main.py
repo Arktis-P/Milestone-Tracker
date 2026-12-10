@@ -646,10 +646,11 @@ def api_list_localization(
 
         # 3. Enrich with active-save context & compute global summary counts
         counts = {"player": 0, "team": 0}
-        src_counts = {"auto": 0, "curated": 0, "manual": 0, "mapped": 0, "all": 0}
+        src_counts = {"auto": 0, "curated": 0, "game": 0, "ootp_ref": 0, "manual": 0, "mapped": 0, "all": 0}
         active_unloc = 0
         q_low = (q or "").strip().lower()
         filtered: List[Dict[str, Any]] = []
+        mapped_sources = ("curated", "game", "ootp_ref")
 
         for d in merged.values():
             et = d["entity_type"]
@@ -665,8 +666,8 @@ def api_list_localization(
             if d["is_manual"]:
                 src_counts["manual"] += 1
                 src_counts["mapped"] += 1
-            elif d["source"] == "curated":
-                src_counts["curated"] += 1
+            elif d["source"] in mapped_sources:
+                src_counts[d["source"]] = src_counts.get(d["source"], 0) + 1
                 src_counts["mapped"] += 1
             else:
                 src_counts["auto"] += 1
@@ -688,7 +689,7 @@ def api_list_localization(
                 if d["is_manual"] or d["source"] != "curated":
                     continue
             elif source == "mapped":
-                if not d["is_manual"] and d["source"] != "curated":
+                if not d["is_manual"] and d["source"] not in mapped_sources:
                     continue
             if active_only and not d["in_active_save"]:
                 continue

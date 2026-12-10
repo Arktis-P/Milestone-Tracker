@@ -1423,7 +1423,7 @@ async function loadLocalizationTable() {
   if (btnPrev) btnPrev.disabled = state.locPage <= 1;
   if (btnNext) btnNext.disabled = state.locPage >= state.locTotalPages;
 
-  const originLabel = { kr: "한국어", jp: "일본어", western: "영문", team: "팀명", manual: "수동", game_kr: "게임 한글", unregistered: "미등록" };
+  const originLabel = { kr: "한국어", jp: "일본어", western: "영문", team: "팀명", manual: "수동", game: "게임 표기", game_kr: "게임 한글", ootp_ref: "OOTP 사전", unregistered: "미등록" };
   document.getElementById("locTableBody").innerHTML = items.length
     ? items.map((it, idx) => {
       const ctxParts = [];
@@ -1437,7 +1437,11 @@ async function loadLocalizationTable() {
         ? '<span class="tag tag-accent">수동 확정</span>'
         : (it.source === "curated"
           ? '<span class="tag tag-green">사전 등록</span>'
-          : '<span class="tag tag-gold">미등록</span>');
+          : (it.source === "game"
+            ? '<span class="tag tag-green">게임 표기</span>'
+            : (it.source === "ootp_ref"
+              ? '<span class="tag tag-green">OOTP 사전</span>'
+              : '<span class="tag tag-gold">미등록</span>')));
       const safeType = esc(it.entity_type);
       const safeEn = esc(it.english_name).replace(/'/g, "\\'");
       return `

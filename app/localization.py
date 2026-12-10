@@ -159,6 +159,17 @@ def _load_ootp_names() -> Dict[str, Dict[str, str]]:
     return data
 
 
+_RE_SINGLE_INITIAL = re.compile(r"^[A-Za-z]\.$")
+_RE_DOUBLE_INITIAL_DOT = re.compile(r"^[A-Za-z]\.[A-Za-z]\.$")
+_RE_DOUBLE_INITIAL_CAPS = re.compile(r"^[A-Z]{2}$")
+
+
+def _clean_player_name_for_lookup(name: str) -> str:
+    """Strips OOTP special markers like '^' and normalizes whitespace."""
+    cleaned = (name or "").replace("^", "")
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _localize_player_via_ootp_names(english_name: str) -> Optional[str]:
     """Translates an unregistered player name using OOTP 27's official names.xml KR dictionary."""
     names = _load_ootp_names()
@@ -166,7 +177,8 @@ def _localize_player_via_ootp_names(english_name: str) -> Optional[str]:
     last_map = names.get("last") or {}
     if not first_map or not last_map:
         return None
-    parts = english_name.strip().split()
+    cleaned = _clean_player_name_for_lookup(english_name)
+    parts = cleaned.split()
     if len(parts) < 2 or len(parts) > 4:
         return None
     suffix_ko = ""
@@ -175,9 +187,11 @@ def _localize_player_via_ootp_names(english_name: str) -> Optional[str]:
         suffix_ko = " 주니어" if suf.lower() == "jr" else (" 시니어" if suf.lower() == "sr" else f" {suf.upper()}")
     if len(parts) < 2:
         return None
-    first_en = parts[0].lower()
+
+    first_raw = parts[0]
+    first_en = first_raw.lower()
     last_en = " ".join(parts[1:]).lower()
-    ko_first = first_map.get(first_en)
+
     ko_last = last_map.get(last_en)
     if not ko_last and len(parts) == 3:
         # Handle 2-part surname or middle name (e.g. "De La Cruz" or "Jose Luis Acevedo")
@@ -185,7 +199,25 @@ def _localize_player_via_ootp_names(english_name: str) -> Optional[str]:
         ko_l2 = last_map.get(parts[2].lower())
         if ko_mid and ko_l2:
             ko_last = f"{ko_mid} {ko_l2}"
-    if ko_first and ko_last and contains_hangul(ko_first) and contains_hangul(ko_last):
+
+    if not ko_last or not contains_hangul(ko_last):
+        return None
+
+    # 1) Single-letter abbreviation (e.g. "K. Garwood", "A. Rodriguez"):
+    #    Never map "k." -> "케이."; preserve clean initial "K." + Korean surname.
+    if _RE_SINGLE_INITIAL.match(first_raw):
+        return f"{first_raw[0].upper()}. {ko_last}{suffix_ko}".strip()
+
+    # 2) Two-letter initial given names (e.g. "A.J. Block", "C.J. Graham", "AJ Colarusso", "LJ Mercurius"):
+    #    Preserve uppercase initials + Korean surname.
+    if _RE_DOUBLE_INITIAL_DOT.match(first_raw):
+        init_norm = f"{first_raw[0].upper()}.{first_raw[2].upper()}."
+        return f"{init_norm} {ko_last}{suffix_ko}".strip()
+    if _RE_DOUBLE_INITIAL_CAPS.match(first_raw):
+        return f"{first_raw} {ko_last}{suffix_ko}".strip()
+
+    ko_first = first_map.get(first_en)
+    if ko_first and contains_hangul(ko_first):
         return f"{ko_first} {ko_last}{suffix_ko}".strip()
     return None
 
@@ -744,17 +776,23 @@ def _try_japanese_player(english_name: str) -> Optional[str]:
 
 
 def _lookup_curated_key(d: Dict[str, str], low: str) -> Optional[str]:
-    if low in d:
-        return d[low]
-    # Defensive Jr/Sr period normalization (e.g. "ronald acuna jr" <-> "ronald acuna jr.")
-    if low.endswith(" jr") and (low + ".") in d:
-        return d[low + "."]
-    if low.endswith(" jr.") and low[:-1] in d:
-        return d[low[:-1]]
-    if low.endswith(" sr") and (low + ".") in d:
-        return d[low + "."]
-    if low.endswith(" sr.") and low[:-1] in d:
-        return d[low[:-1]]
+    candidates = [low]
+    if "^" in low:
+        clean = _clean_player_name_for_lookup(low)
+        if clean and clean not in candidates:
+            candidates.append(clean)
+    for cand in candidates:
+        if cand in d:
+            return d[cand]
+        # Defensive Jr/Sr period normalization (e.g. "ronald acuna jr" <-> "ronald acuna jr.")
+        if cand.endswith(" jr") and (cand + ".") in d:
+            return d[cand + "."]
+        if cand.endswith(" jr.") and cand[:-1] in d:
+            return d[cand[:-1]]
+        if cand.endswith(" sr") and (cand + ".") in d:
+            return d[cand + "."]
+        if cand.endswith(" sr.") and cand[:-1] in d:
+            return d[cand[:-1]]
     return None
 
 
