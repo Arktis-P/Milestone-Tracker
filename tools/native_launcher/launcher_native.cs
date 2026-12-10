@@ -8,8 +8,8 @@ using System.Runtime.InteropServices;
 [assembly: AssemblyDescription("OOTP 27 Milestone Tracker Console-less Launcher")]
 [assembly: AssemblyProduct("OOTP 27 Milestone Tracker")]
 [assembly: AssemblyCompany("Arktis-P")]
-[assembly: AssemblyVersion("0.1.0.3")]
-[assembly: AssemblyFileVersion("0.1.0.3")]
+[assembly: AssemblyVersion("0.1.0.4")]
+[assembly: AssemblyFileVersion("0.1.0.4")]
 
 internal static class LauncherProgram
 {
