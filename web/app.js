@@ -2929,6 +2929,21 @@ function buildSetupGuideHtml(data) {
         </div>
       </div>
     </div>
+
+    <div class="guide-card" data-guide-section="dashboard">
+      <div class="guide-card-head">
+        <span>3. 대시보드 활용 안내 (우리 팀 시즌 누적 마일스톤 · 레이스)</span>
+        <span class="tag tag-accent">주요 기능</span>
+      </div>
+      <div class="guide-card-body">
+        <div class="guide-steps-col">
+          ${_renderGuideStepRow(1, "상단 바에서 [내 팀] 선택", "상단 드롭다운에서 <b>내 팀</b>을 지정하면 대시보드 중앙에 우리 팀 타자·투수의 <b>시즌 누적 마일스톤 현황판</b>이 자동으로 표시됩니다.")}
+          ${_renderGuideStepRow(2, "단계형 프로그레스 바 읽는 법", "막대 안쪽에 <b>현재 수치 / 다음 목표</b>가 함께 표시되며, 이미 통과한 기준은 배지(<code>150✓</code>, <code>20✓</code> 등)로 표시됩니다. 막대에 마우스를 올리면 상세 달성·잔여 현황을 볼 수 있습니다.")}
+          ${_renderGuideStepRow(3, "임박 항목 강조 (85%+) & 자동 정렬", "다음 시즌 마일스톤까지 <b>85% 이상</b> 도달한 항목은 강조 표시되며, 달성이 가장 임박한 선수부터 위쪽에 자동 정렬됩니다. (트레이드·FA 이적 시 소속팀 자동 반영)")}
+          ${_renderGuideStepRow(4, "임박한 통산 레이스 & 연속 기록 (HOT STREAKS)", "상단 카드에서 통산 마일스톤 TOP 9의 페이스 기반 예상 달성일과 진행 중인 연속 안타·세이브·홀드 스트릭을 함께 추적할 수 있습니다.")}
+        </div>
+      </div>
+    </div>
   `;
 }
 
