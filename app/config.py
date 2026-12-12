@@ -35,6 +35,7 @@ DB_PATH = APP_DATA_DIR / "milestone_tracker.db"
 RULES_PRESET_VERSION = "v2_standard_2026"
 
 # Default milestone rules (editable in Settings -> 마일스톤 기준 · 표시)
+# Rule design guideline: docs/milestone-rules-guideline.md
 # Ordered strictly in user-specified display order (sort_order = (idx + 1) * 10).
 # Tuple format:
 #   (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key)
