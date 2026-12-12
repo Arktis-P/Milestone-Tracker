@@ -35,8 +35,14 @@ if exist "dist\Milestone Tracker" rmdir /s /q "dist\Milestone Tracker"
 if errorlevel 1 goto :failure
 
 echo [4/5] Running standalone EXE smoke test...
+set "SMOKE_DATA_DIR=%CD%\build\smoke_test_data"
+if exist "%SMOKE_DATA_DIR%" rmdir /s /q "%SMOKE_DATA_DIR%"
+set "OOTP_TRACKER_DATA_DIR=%SMOKE_DATA_DIR%"
 "dist\Milestone Tracker\Milestone Tracker.exe" --smoke-test
-if errorlevel 1 goto :failure
+set "SMOKE_RC=%ERRORLEVEL%"
+set "OOTP_TRACKER_DATA_DIR="
+if exist "%SMOKE_DATA_DIR%" rmdir /s /q "%SMOKE_DATA_DIR%"
+if not "%SMOKE_RC%"=="0" goto :failure
 
 echo [5/5] Compiling Windows Setup Installer (release\Milestone-Tracker-Setup.exe)...
 set "ISCC_EXE="

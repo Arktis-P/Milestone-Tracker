@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 IS_FROZEN = bool(getattr(sys, "frozen", False))
@@ -14,6 +15,8 @@ else:
 _ENV_DATA_DIR = os.environ.get("OOTP_TRACKER_DATA_DIR", "").strip()
 if _ENV_DATA_DIR:
     USER_ROOT_DIR = Path(_ENV_DATA_DIR).expanduser().resolve()
+elif "--smoke-test" in sys.argv:
+    USER_ROOT_DIR = Path(tempfile.gettempdir()) / "MilestoneTracker_smoke"
 elif IS_FROZEN:
     _local_appdata = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
     USER_ROOT_DIR = _local_appdata / "MilestoneTracker"

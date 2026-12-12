@@ -2,6 +2,7 @@ import argparse
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
@@ -28,13 +29,29 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w", encoding="utf-8")
 
-LOG_DIR = APP_DATA_DIR
-LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "tracker.log"
+def _resolve_log_setup(preferred_dir: Path) -> tuple[Path, Path, list[logging.Handler]]:
+    handlers: list[logging.Handler] = []
+    candidates = [preferred_dir, Path(tempfile.gettempdir()) / "MilestoneTracker"]
+    chosen_dir = preferred_dir
+    chosen_file = preferred_dir / "tracker.log"
+    for cand in candidates:
+        try:
+            cand.mkdir(parents=True, exist_ok=True)
+            log_file = cand / "tracker.log"
+            handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
+            chosen_dir = cand
+            chosen_file = log_file
+            break
+        except OSError:
+            continue
+    if _has_real_stdout:
+        handlers.append(logging.StreamHandler(sys.stdout))
+    if not handlers:
+        handlers.append(logging.NullHandler())
+    return chosen_dir, chosen_file, handlers
 
-_log_handlers: list[logging.Handler] = [logging.FileHandler(LOG_FILE, encoding="utf-8")]
-if _has_real_stdout:
-    _log_handlers.append(logging.StreamHandler(sys.stdout))
+
+LOG_DIR, LOG_FILE, _log_handlers = _resolve_log_setup(APP_DATA_DIR)
 
 logging.basicConfig(
     level=logging.INFO,
