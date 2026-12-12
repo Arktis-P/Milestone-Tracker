@@ -27,6 +27,16 @@ def _safe_int(val: str) -> int:
         return 0
 
 
+def _safe_float(val: str) -> Optional[float]:
+    s = val.strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
 RE_BAT_TEAM_MAP = re.compile(r"^//(\d+)\s*=>\s*.+\(.+=>\s*(\d+)\)\s*$")
 RE_PIT_TEAM_MAP = re.compile(r"^//.+=>\s*(\d+)\s*\(.+=>\s*(\d+)\)\s*$")
 _RE_HANGUL_ONLY = re.compile(r"^[가-힣]+$")
@@ -145,6 +155,8 @@ def parse_batting_export(
             hbp = _safe_int(tail[13])
             k = _safe_int(tail[14])
             sf = _safe_int(tail[16]) if len(tail) > 16 else 0
+            ibb = _safe_int(tail[18]) if len(tail) > 18 else 0
+            war = _safe_float(tail[21]) if len(tail) > 21 else None
 
             skey = (pid, league_id, year)
             srec = seasons.get(skey)
@@ -153,7 +165,8 @@ def parse_batting_export(
                     "team_id": team_id,
                     "g": g, "pa": pa, "ab": ab, "r": r, "h": h,
                     "doubles": d2, "triples": d3, "hr": hr,
-                    "rbi": rbi, "bb": bb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
+                    "rbi": rbi, "bb": bb, "ibb": ibb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
+                    "war": war,
                 }
             else:
                 srec["team_id"] = team_id
@@ -167,10 +180,13 @@ def parse_batting_export(
                 srec["hr"] += hr
                 srec["rbi"] += rbi
                 srec["bb"] += bb
+                srec["ibb"] += ibb
                 srec["hbp"] += hbp
                 srec["sf"] += sf
                 srec["k"] += k
                 srec["sb"] += sb
+                if war is not None:
+                    srec["war"] = round((srec["war"] or 0.0) + war, 2)
 
             if year < baseline_before_season:
                 bkey = (pid, league_id)
@@ -180,7 +196,8 @@ def parse_batting_export(
                         "max_season": year,
                         "g": g, "ab": ab, "r": r, "h": h,
                         "doubles": d2, "triples": d3, "hr": hr,
-                        "rbi": rbi, "bb": bb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
+                        "rbi": rbi, "bb": bb, "ibb": ibb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
+                        "war": war,
                     }
                 else:
                     if year > brec["max_season"]:
@@ -194,10 +211,13 @@ def parse_batting_export(
                     brec["hr"] += hr
                     brec["rbi"] += rbi
                     brec["bb"] += bb
+                    brec["ibb"] += ibb
                     brec["hbp"] += hbp
                     brec["sf"] += sf
                     brec["k"] += k
                     brec["sb"] += sb
+                    if war is not None:
+                        brec["war"] = round((brec["war"] or 0.0) + war, 2)
 
     return baselines, seasons, names
 
@@ -281,6 +301,7 @@ def parse_pitching_export(
             k = _safe_int(tail[11])
             hr = _safe_int(tail[17])
             hld = _safe_int(tail[32]) if len(tail) > 32 else 0
+            war = _safe_float(tail[39]) if len(tail) > 39 else None
 
             skey = (pid, league_id, year)
             srec = seasons.get(skey)
@@ -289,6 +310,7 @@ def parse_pitching_export(
                     "team_id": team_id,
                     "g": g, "gs": gs, "w": w, "l": l, "sv": sv, "hld": hld,
                     "outs": outs, "h": h, "r": r, "er": er, "bb": bb, "hbp": hbp, "k": k, "hr": hr,
+                    "war": war,
                 }
             else:
                 srec["team_id"] = team_id
@@ -306,6 +328,8 @@ def parse_pitching_export(
                 srec["hbp"] += hbp
                 srec["k"] += k
                 srec["hr"] += hr
+                if war is not None:
+                    srec["war"] = round((srec["war"] or 0.0) + war, 2)
 
             if year < baseline_before_season:
                 bkey = (pid, league_id)
@@ -315,6 +339,7 @@ def parse_pitching_export(
                         "max_season": year,
                         "g": g, "gs": gs, "w": w, "l": l, "sv": sv, "hld": hld,
                         "outs": outs, "h": h, "r": r, "er": er, "bb": bb, "k": k, "hr": hr,
+                        "war": war,
                     }
                 else:
                     if year > brec["max_season"]:
@@ -332,6 +357,8 @@ def parse_pitching_export(
                     brec["bb"] += bb
                     brec["k"] += k
                     brec["hr"] += hr
+                    if war is not None:
+                        brec["war"] = round((brec["war"] or 0.0) + war, 2)
 
     return baselines, seasons, names
 

@@ -458,6 +458,7 @@ async function refreshStatus(prefetchedStatus = null) {
   state.lastSyncSignature = `${lastSyncedIso || ""}|${c.games || 0}|${c.events || 0}|${c.milestones || 0}|${c.feats || 0}`;
   renderRollbackUI(st.rollback_status);
   renderExportBanner(st);
+  renderSabermetricsBanner(st);
   updateScopeUI();
 }
 
@@ -636,6 +637,7 @@ async function loadDashboard() {
 
   // Season-End / Initial Export Reminder Banner
   renderExportBanner(st);
+  renderSabermetricsBanner(st);
 
   const [uni, hist, hl, teamSeason] = await Promise.all([
     api("/api/milestones/unified" + activeScopeParams({ limit: 40 })),
@@ -966,22 +968,34 @@ async function openPlayer(playerId, opts = {}) {
       const kbb = bb > 0 ? k / bb : (k > 0 ? Infinity : null);
       return { era, whip, k9, kbb };
     };
-    const renderBatRow = (labelHtml, r, cls = "") => {
+    const fmtInt = (v) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : String(Math.round(v));
+    const fmtOne = (v) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : Number(v).toFixed(1);
+    const renderBatRow = (labelHtml, r, cls = "", includeAdv = true) => {
       const rt = calcBatRates(r);
       const obpTip = `HBP ${rt.hbp} · SF ${rt.sf}`;
-      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.ab ?? 0}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.doubles ?? 0}</td><td class="num">${r.triples ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.rbi ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num">${r.sb ?? 0}</td><td class="num">${fmtRate3(rt.avg)}</td><td class="num" title="${obpTip}">${fmtRate3(rt.obp)}</td><td class="num">${fmtRate3(rt.slg)}</td><td class="num"><b>${fmtRate3(rt.ops)}</b></td></tr>`;
+      const pfTip = r.park_pf ? `구장 PF ${Number(r.park_pf).toFixed(3)}` : "리그 기준";
+      const advCols = includeAdv
+        ? `<td class="num">${fmtRate3(r.woba)}</td><td class="num">${fmtOne(r.wrc)}</td><td class="num" title="${pfTip}"><b>${fmtInt(r.wrc_plus)}</b></td><td class="num">${fmtOne(r.war)}</td>`
+        : "";
+      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.ab ?? 0}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.doubles ?? 0}</td><td class="num">${r.triples ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.rbi ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num">${r.sb ?? 0}</td><td class="num">${fmtRate3(rt.avg)}</td><td class="num" title="${obpTip}">${fmtRate3(rt.obp)}</td><td class="num">${fmtRate3(rt.slg)}</td><td class="num"><b>${fmtRate3(rt.ops)}</b></td>${advCols}</tr>`;
     };
-    const renderPitRow = (labelHtml, r, cls = "") => {
+    const renderPitRow = (labelHtml, r, cls = "", includeAdv = true) => {
       const rt = calcPitRates(r);
-      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.gs ?? 0}</td><td class="num">${r.w ?? 0}</td><td class="num">${r.l ?? 0}</td><td class="num">${r.sv ?? 0}</td><td class="num">${formatIP(r.outs ?? 0)}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.er ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num"><b>${fmtRate2(rt.era)}</b></td><td class="num">${fmtRate2(rt.whip)}</td><td class="num">${fmtRate2(rt.k9)}</td><td class="num">${fmtRate2(rt.kbb)}</td></tr>`;
+      const pfTip = r.park_pf ? `구장 PF ${Number(r.park_pf).toFixed(3)}` : "리그 기준";
+      const advCols = includeAdv
+        ? `<td class="num">${fmtRate2(r.fip)}</td><td class="num" title="${pfTip}"><b>${fmtInt(r.era_minus)}</b></td><td class="num" title="${pfTip}">${fmtInt(r.fip_minus)}</td><td class="num">${fmtOne(r.war)}</td>`
+        : "";
+      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.gs ?? 0}</td><td class="num">${r.w ?? 0}</td><td class="num">${r.l ?? 0}</td><td class="num">${r.sv ?? 0}</td><td class="num">${formatIP(r.outs ?? 0)}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.er ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num"><b>${fmtRate2(rt.era)}</b></td><td class="num">${fmtRate2(rt.whip)}</td><td class="num">${fmtRate2(rt.k9)}</td><td class="num">${fmtRate2(rt.kbb)}</td>${advCols}</tr>`;
     };
     const sumObj = (rows, keys) => {
       const out = {};
       for (const k of keys) out[k] = rows.reduce((a, r) => a + (r[k] || 0), 0);
       return out;
     };
-    const BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th></tr></thead>`;
-    const PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th></tr></thead>`;
+    const BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th><th class="num">wOBA</th><th class="num">wRC</th><th class="num">wRC+</th><th class="num">WAR</th></tr></thead>`;
+    const PS_BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th></tr></thead>`;
+    const PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th><th class="num">FIP</th><th class="num">ERA-</th><th class="num">FIP-</th><th class="num">WAR</th></tr></thead>`;
+    const PS_PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th></tr></thead>`;
     const BAT_KEYS = ["g", "ab", "h", "doubles", "triples", "hr", "rbi", "r", "bb", "hbp", "sf", "k", "sb"];
     const PIT_KEYS = ["g", "gs", "w", "l", "sv", "outs", "h", "r", "er", "hr", "bb", "k"];
 
@@ -990,14 +1004,15 @@ async function openPlayer(playerId, opts = {}) {
       html += `<div class="detail-section"><h4>타격 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table">${BAT_THEAD}<tbody>`;
       for (const s of d.batting_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
-        html += renderBatRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls);
+        html += renderBatRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls, true);
       }
       if (!hasHistBat && baseBat) {
-        html += renderBatRow(`~${baseBat.max_season}`, baseBat, ' class="baseline-row"');
+        html += renderBatRow(`~${baseBat.max_season}`, baseBat, ' class="baseline-row"', true);
       }
       if (d.batting_seasons.length > 1 || (!hasHistBat && baseBat && d.batting_seasons.length)) {
         const rowsForSum = hasHistBat ? d.batting_seasons : [...d.batting_seasons, ...(baseBat ? [baseBat] : [])];
-        html += renderBatRow("<b>통산</b>", sumObj(rowsForSum, BAT_KEYS), ' class="total-row"');
+        const sumBat = { ...sumObj(rowsForSum, BAT_KEYS), ...(d.batting_career_adv || {}) };
+        html += renderBatRow("<b>통산</b>", sumBat, ' class="total-row"', true);
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1007,38 +1022,39 @@ async function openPlayer(playerId, opts = {}) {
       html += `<div class="detail-section"><h4>투구 기록 (${esc(p.league_abbr || "")})</h4><div class="table-scroll bordered"><table class="data-table">${PIT_THEAD}<tbody>`;
       for (const s of d.pitching_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
-        html += renderPitRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls);
+        html += renderPitRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls, true);
       }
       if (!hasHistPit && basePit) {
-        html += renderPitRow(`~${basePit.max_season}`, basePit, ' class="baseline-row"');
+        html += renderPitRow(`~${basePit.max_season}`, basePit, ' class="baseline-row"', true);
       }
       if (d.pitching_seasons.length > 1 || (!hasHistPit && basePit && d.pitching_seasons.length)) {
         const rowsForSum = hasHistPit ? d.pitching_seasons : [...d.pitching_seasons, ...(basePit ? [basePit] : [])];
-        html += renderPitRow("<b>통산</b>", sumObj(rowsForSum, PIT_KEYS), ' class="total-row"');
+        const sumPit = { ...sumObj(rowsForSum, PIT_KEYS), ...(d.pitching_career_adv || {}) };
+        html += renderPitRow("<b>통산</b>", sumPit, ' class="total-row"', true);
       }
       html += `</tbody></table></div></div>`;
     }
 
     if (d.ps_batting_seasons && d.ps_batting_seasons.length) {
       const psBat = d.ps_batting_seasons;
-      html += `<div class="detail-section"><h4>포스트시즌 타격 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${BAT_THEAD}<tbody>`;
+      html += `<div class="detail-section"><h4>포스트시즌 타격 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${PS_BAT_THEAD}<tbody>`;
       for (const s of psBat) {
-        html += renderBatRow(`<b>${s.season}</b>`, s);
+        html += renderBatRow(`<b>${s.season}</b>`, s, "", false);
       }
       if (psBat.length > 1) {
-        html += renderBatRow("<b>PS 통산</b>", sumObj(psBat, BAT_KEYS), ' class="total-row"');
+        html += renderBatRow("<b>PS 통산</b>", sumObj(psBat, BAT_KEYS), ' class="total-row"', false);
       }
       html += `</tbody></table></div></div>`;
     }
 
     if (d.ps_pitching_seasons && d.ps_pitching_seasons.length) {
       const psPit = d.ps_pitching_seasons;
-      html += `<div class="detail-section"><h4>포스트시즌 투구 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${PIT_THEAD}<tbody>`;
+      html += `<div class="detail-section"><h4>포스트시즌 투구 기록 (${esc(p.league_abbr || "")} PS)</h4><div class="table-scroll bordered"><table class="data-table">${PS_PIT_THEAD}<tbody>`;
       for (const s of psPit) {
-        html += renderPitRow(`<b>${s.season}</b>`, s);
+        html += renderPitRow(`<b>${s.season}</b>`, s, "", false);
       }
       if (psPit.length > 1) {
-        html += renderPitRow("<b>PS 통산</b>", sumObj(psPit, PIT_KEYS), ' class="total-row"');
+        html += renderPitRow("<b>PS 통산</b>", sumObj(psPit, PIT_KEYS), ' class="total-row"', false);
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1808,6 +1824,7 @@ function renderAlmanacCategory(cat) {
       { key: "title_sb", label: "도루왕" },
       { key: "title_obp", label: "출루왕" },
       { key: "title_ops", label: "OPS 1위" },
+      { key: "title_wrc_plus", label: "wRC+ 1위" },
     ];
     bodyEl.innerHTML = subleagues.map((sub) =>
       buildMatrixSection(`${sub} 타격 타이틀`, cols, (yr, key) => {
@@ -1830,6 +1847,8 @@ function renderAlmanacCategory(cat) {
       { key: "title_wpct", label: "승률왕" },
       { key: "title_ip", label: "최다이닝" },
       { key: "title_fip", label: "FIP 1위" },
+      { key: "title_era_minus", label: "ERA- 1위" },
+      { key: "title_fip_minus", label: "FIP- 1위" },
     ];
     bodyEl.innerHTML = subleagues.map((sub) =>
       buildMatrixSection(`${sub} 투구 타이틀`, cols, (yr, key) => {
@@ -2761,6 +2780,28 @@ document.getElementById("btnCloseBoxModal").addEventListener("click", closeBoxMo
 document.getElementById("boxScoreModal").addEventListener("click", (e) => {
   if (e.target.id === "boxScoreModal") closeBoxModal();
 });
+
+function renderSabermetricsBanner(st) {
+  const banner = document.getElementById("sabermetricsBanner");
+  if (!banner) return;
+  const sm = st && st.sabermetrics;
+  const saveId = st && st.active_save ? st.active_save.id : 0;
+  const dismissKey = `saber_banner_dismissed_${saveId}`;
+  if (!sm || !sm.notice || sessionStorage.getItem(dismissKey)) {
+    banner.classList.add("hidden");
+    banner.innerHTML = "";
+    return;
+  }
+  banner.innerHTML = `
+    <div class="banner-text">
+      <b>📊 고급 스탯 안내</b> — ${esc(sm.notice)}
+    </div>
+    <div class="banner-actions">
+      <button class="btn btn-secondary" onclick="sessionStorage.setItem('${dismissKey}','1'); document.getElementById('sabermetricsBanner').classList.add('hidden');">닫기</button>
+    </div>
+  `;
+  banner.classList.remove("hidden");
+}
 
 function renderExportBanner(st) {
   const banner = document.getElementById("seasonEndBanner");

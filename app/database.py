@@ -460,6 +460,48 @@ CREATE TABLE IF NOT EXISTS player_active_streaks (
     FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS season_park_factors (
+    save_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    park_name TEXT NOT NULL,
+    park_id INTEGER,
+    avg_pf REAL NOT NULL DEFAULT 1.0,
+    avg_l_pf REAL NOT NULL DEFAULT 1.0,
+    avg_r_pf REAL NOT NULL DEFAULT 1.0,
+    d_pf REAL NOT NULL DEFAULT 1.0,
+    t_pf REAL NOT NULL DEFAULT 1.0,
+    hr_pf REAL NOT NULL DEFAULT 1.0,
+    hr_r_pf REAL NOT NULL DEFAULT 1.0,
+    hr_l_pf REAL NOT NULL DEFAULT 1.0,
+    run_pf REAL NOT NULL DEFAULT 1.0,
+    source TEXT NOT NULL DEFAULT 'parks_dat',
+    updated_at TEXT,
+    PRIMARY KEY (save_id, season, park_name),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS league_season_context (
+    save_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    games_count INTEGER NOT NULL DEFAULT 0,
+    lg_pa INTEGER NOT NULL DEFAULT 0,
+    lg_r INTEGER NOT NULL DEFAULT 0,
+    lg_r_per_pa REAL NOT NULL DEFAULT 0.115,
+    lg_woba REAL NOT NULL DEFAULT 0.315,
+    woba_scale REAL NOT NULL DEFAULT 1.20,
+    lg_outs INTEGER NOT NULL DEFAULT 0,
+    lg_er INTEGER NOT NULL DEFAULT 0,
+    lg_era REAL NOT NULL DEFAULT 4.00,
+    fip_constant REAL NOT NULL DEFAULT 3.10,
+    lg_fip REAL NOT NULL DEFAULT 4.00,
+    pf_source TEXT NOT NULL DEFAULT 'none',
+    source TEXT NOT NULL DEFAULT 'box',
+    updated_at TEXT,
+    PRIMARY KEY (save_id, league_id, season),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_games_save_league_date ON games(save_id, league_id, game_date);
 CREATE INDEX IF NOT EXISTS idx_games_save_season ON games(save_id, league_id, season, is_postseason);
 CREATE INDEX IF NOT EXISTS idx_games_save_away ON games(save_id, away_team_id);
@@ -486,6 +528,8 @@ CREATE INDEX IF NOT EXISTS idx_milestones_save_league_team ON milestones_achieve
 CREATE INDEX IF NOT EXISTS idx_milestones_save_season_rule ON milestones_achieved(save_id, season, rule_id);
 CREATE INDEX IF NOT EXISTS idx_players_save_league_team ON players(save_id, league_id, current_team_id);
 CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
+CREATE INDEX IF NOT EXISTS idx_spf_save_season ON season_park_factors(save_id, season);
+CREATE INDEX IF NOT EXISTS idx_lsc_save_league_season ON league_season_context(save_id, league_id, season);
 """
 
 
@@ -555,6 +599,15 @@ def init_db(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, "games", "is_postseason", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "teams", "subleague", "TEXT")
         _ensure_column(conn, "historical_seasons_pitching", "hr", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "export_season_batting", "ibb", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "export_season_batting", "war", "REAL")
+        _ensure_column(conn, "historical_seasons_batting", "ibb", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "historical_seasons_batting", "war", "REAL")
+        _ensure_column(conn, "career_baseline_batting", "ibb", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "career_baseline_batting", "war", "REAL")
+        _ensure_column(conn, "export_season_pitching", "war", "REAL")
+        _ensure_column(conn, "historical_seasons_pitching", "war", "REAL")
+        _ensure_column(conn, "career_baseline_pitching", "war", "REAL")
         _ensure_column(conn, "localization_names", "source", "TEXT NOT NULL DEFAULT 'auto'")
         _ensure_column(conn, "localization_names", "first_seen_at", "TEXT")
         conn.execute("UPDATE localization_names SET source = 'manual' WHERE is_manual = 1 AND source != 'manual'")

@@ -32,6 +32,7 @@ hiddenimports = [
     "app.config",
     "app.database",
     "app.localization",
+    "app.sabermetrics",
     "app.tracker",
     "app.watcher",
     "app.updater",
@@ -41,6 +42,7 @@ hiddenimports = [
     "app.parsers.exports",
     "app.parsers.game_log",
     "app.parsers.messages",
+    "app.parsers.parks",
 ]
 
 excludes = [

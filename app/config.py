@@ -37,7 +37,9 @@ RULES_PRESET_VERSION = "v2_standard_2026"
 #   (stat_type, scope, stat_key, threshold, label, tier, countdown_start, group_key)
 # Notes on rate stats:
 #   - Batting rate keys: 'avg', 'obp', 'ops' -> threshold stored as int * 1000 (e.g., 300 = .300, 1000 = 1.000)
+#   - Batting index key: 'wrc_plus' -> threshold stored as int (e.g., 140 = wRC+ 140+, HIGHER is better)
 #   - Pitching rate keys: 'era', 'fip' -> threshold stored as int * 100 (e.g., 250 = 2.50, LOWER is better!)
+#   - Pitching index keys: 'era_minus', 'fip_minus' -> threshold stored as int (e.g., 70 = 70 이하, LOWER is better!)
 #   - Pitching innings key: 'ip' -> threshold in full innings (e.g., 200 = 200.0 IP = 600 outs)
 DEFAULT_MILESTONE_RULES = [
     # =========================================================================
@@ -121,6 +123,11 @@ DEFAULT_MILESTONE_RULES = [
     ("batting", "season", "ops", 1200, "시즌 OPS 1.200+", "legendary", None, "season_ops"),
     ("batting", "season", "ops", 1300, "시즌 OPS 1.300+", "legendary", None, "season_ops"),
 
+    ("batting", "season", "wrc_plus", 140, "시즌 wRC+ 140+", "common", None, "season_wrc_plus"),
+    ("batting", "season", "wrc_plus", 160, "시즌 wRC+ 160+", "rare", None, "season_wrc_plus"),
+    ("batting", "season", "wrc_plus", 180, "시즌 wRC+ 180+", "epic", None, "season_wrc_plus"),
+    ("batting", "season", "wrc_plus", 200, "시즌 wRC+ 200+", "legendary", None, "season_wrc_plus"),
+
     ("batting", "season", "h", 150, "시즌 150안타", "common", 135, None),
     ("batting", "season", "h", 200, "시즌 200안타", "epic", 180, None),
     ("batting", "season", "h", 250, "시즌 250안타", "legendary", 230, None),
@@ -183,6 +190,16 @@ DEFAULT_MILESTONE_RULES = [
     ("pitching", "season", "fip", 150, "시즌 FIP 1.50 이하", "legendary", None, "season_fip"),
     ("pitching", "season", "fip", 100, "시즌 FIP 1.00 이하", "legendary", None, "season_fip"),
 
+    ("pitching", "season", "era_minus", 80, "시즌 ERA- 80 이하", "common", None, "season_era_minus"),
+    ("pitching", "season", "era_minus", 70, "시즌 ERA- 70 이하", "rare", None, "season_era_minus"),
+    ("pitching", "season", "era_minus", 60, "시즌 ERA- 60 이하", "epic", None, "season_era_minus"),
+    ("pitching", "season", "era_minus", 50, "시즌 ERA- 50 이하", "legendary", None, "season_era_minus"),
+
+    ("pitching", "season", "fip_minus", 80, "시즌 FIP- 80 이하", "common", None, "season_fip_minus"),
+    ("pitching", "season", "fip_minus", 70, "시즌 FIP- 70 이하", "rare", None, "season_fip_minus"),
+    ("pitching", "season", "fip_minus", 60, "시즌 FIP- 60 이하", "epic", None, "season_fip_minus"),
+    ("pitching", "season", "fip_minus", 50, "시즌 FIP- 50 이하", "legendary", None, "season_fip_minus"),
+
     ("pitching", "season", "w", 10, "시즌 10승", "common", 8, None),
     ("pitching", "season", "w", 15, "시즌 15승", "rare", 13, None),
     ("pitching", "season", "w", 20, "시즌 20승", "epic", 17, None),
@@ -234,6 +251,7 @@ DEFAULT_MILESTONE_RULES = [
     ("batting", "season", "title_rbi", 1, "타점왕", "rare", None, None),
     ("batting", "season", "title_sb", 1, "도루왕", "rare", None, None),
     ("batting", "season", "title_ops", 1, "OPS 1위", "rare", None, None),
+    ("batting", "season", "title_wrc_plus", 1, "wRC+ 1위", "rare", None, None),
     ("batting", "season", "title_h", 1, "안타왕", "rare", None, None),
     ("batting", "season", "title_r", 1, "득점왕", "rare", None, None),
     ("batting", "season", "title_obp", 1, "출루왕", "rare", None, None),
@@ -243,6 +261,8 @@ DEFAULT_MILESTONE_RULES = [
 
     ("pitching", "season", "title_era", 1, "ERA 1위", "rare", None, None),
     ("pitching", "season", "title_fip", 1, "FIP 1위", "rare", None, None),
+    ("pitching", "season", "title_era_minus", 1, "ERA- 1위", "rare", None, None),
+    ("pitching", "season", "title_fip_minus", 1, "FIP- 1위", "rare", None, None),
     ("pitching", "season", "title_w", 1, "다승왕", "rare", None, None),
     ("pitching", "season", "title_k", 1, "탈삼진왕", "rare", None, None),
     ("pitching", "season", "title_sv", 1, "구원왕(세이브)", "rare", None, None),

@@ -38,9 +38,19 @@ from .parsers.event_details import (
     parse_signing_event,
     parse_trade_events,
 )
+from .sabermetrics import (
+    calc_batting_advanced,
+    calc_pitching_advanced,
+    compute_and_store_league_contexts,
+    get_sabermetrics_status,
+    get_single_player_park_factors,
+    load_league_contexts,
+    sync_season_park_factors,
+)
 from .tracker import (
     MLB_AL_TEAMS,
     MLB_NL_TEAMS,
+    backfill_export_war_and_ibb,
     clear_rollback_cutoff,
     discover_ootp_saves,
     get_active_save,
@@ -139,6 +149,13 @@ def on_startup() -> None:
     active = get_active_save()
     if active and Path(active["path"]).exists():
         watcher.start(Path(active["path"]))
+        # One-shot non-blocking WAR/IBB backfill from existing import_export files after app upgrade
+        _sid = active["id"]
+        threading.Thread(
+            target=lambda: backfill_export_war_and_ibb(_sid),
+            daemon=True,
+            name="startup-war-backfill",
+        ).start()
     # Kick off non-blocking startup update check against origin/main & GitHub Releases
     threading.Thread(
         target=lambda: check_for_updates(force=True),
@@ -1183,6 +1200,17 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
             except OSError:
                 export_files_present = False
 
+        # Auto-bootstrap league contexts & park factors once on existing saves after an app update
+        saber_status = get_sabermetrics_status(conn, sid)
+        if not saber_status["ready"]:
+            try:
+                sp = Path(active["path"]) if active.get("path") else None
+                sync_season_park_factors(conn, sid, sp)
+                compute_and_store_league_contexts(conn, sid)
+                saber_status = get_sabermetrics_status(conn, sid)
+            except Exception:
+                pass
+
         counts = {
             "games": conn.execute(f"SELECT COUNT(*) FROM games WHERE {g_where}", g_params).fetchone()[0],
             "teams": conn.execute(f"SELECT COUNT(*) FROM teams WHERE {t_where}", t_params).fetchone()[0],
@@ -1215,6 +1243,7 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
         "counts": counts,
         "settings": settings,
         "rollback_status": rollback_status,
+        "sabermetrics": saber_status,
     }
 
 
@@ -3390,26 +3419,32 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
                 (sid, player_id, target_lid),
             )
         ]
-        # Supplement hbp/sf from export_season_batting for earlier tracked seasons where box-score hbp/sf wasn't parsed yet
-        exp_bat_hbp_sf = {
-            r["season"]: (r["hbp"] or 0, r["sf"] or 0)
+        # Supplement hbp/sf/ibb/war from export_season_batting for tracked seasons
+        exp_bat_extra = {
+            r["season"]: (r["hbp"] or 0, r["sf"] or 0, r["ibb"] or 0, r["war"])
             for r in conn.execute(
-                """SELECT season, hbp, sf FROM export_season_batting
+                """SELECT season, hbp, sf, COALESCE(ibb, 0) AS ibb, war FROM export_season_batting
                    WHERE save_id = ? AND player_id = ? AND league_id = ?""",
                 (sid, player_id, target_lid),
             )
         }
         for s in bat_seasons:
-            if (s.get("hbp") or 0) == 0 and (s.get("sf") or 0) == 0 and s["season"] in exp_bat_hbp_sf:
-                ehbp, esf = exp_bat_hbp_sf[s["season"]]
-                s["hbp"] = ehbp
-                s["sf"] = esf
+            if s["season"] in exp_bat_extra:
+                ehbp, esf, eibb, ewar = exp_bat_extra[s["season"]]
+                if (s.get("hbp") or 0) == 0 and (s.get("sf") or 0) == 0:
+                    s["hbp"] = ehbp
+                    s["sf"] = esf
+                s["ibb"] = eibb
+                s["war"] = ewar
+            else:
+                s["ibb"] = 0
+                s["war"] = None
 
         tracked_bat_yrs = {s["season"] for s in bat_seasons}
         hist_bat_seasons = [
             {**dict(r), "source": "history"}
             for r in conn.execute(
-                """SELECT season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb
+                """SELECT season, g, ab, r, h, doubles, triples, hr, rbi, bb, COALESCE(ibb, 0) AS ibb, hbp, sf, k, sb, war
                    FROM historical_seasons_batting
                    WHERE save_id = ? AND player_id = ? AND league_id = ?
                    ORDER BY season DESC""",
@@ -3424,7 +3459,7 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             for r in conn.execute(
                 """SELECT gp.season, COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
                           SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.r) AS r,
-                          SUM(gp.er) AS er, SUM(gp.bb) AS bb, SUM(gp.k) AS k, SUM(gp.hr) AS hr
+                          SUM(gp.er) AS er, SUM(gp.bb) AS bb, SUM(gp.hbp) AS hbp, SUM(gp.k) AS k, SUM(gp.hr) AS hr
                    FROM game_pitching gp
                    JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
                    WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
@@ -3432,11 +3467,28 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
                 (sid, player_id, target_lid),
             )
         ]
+        exp_pit_extra = {
+            r["season"]: (r["hbp"] or 0, r["war"])
+            for r in conn.execute(
+                """SELECT season, hbp, war FROM export_season_pitching
+                   WHERE save_id = ? AND player_id = ? AND league_id = ?""",
+                (sid, player_id, target_lid),
+            )
+        }
+        for s in pit_seasons:
+            if s["season"] in exp_pit_extra:
+                ehbp, ewar = exp_pit_extra[s["season"]]
+                if (s.get("hbp") or 0) == 0:
+                    s["hbp"] = ehbp
+                s["war"] = ewar
+            else:
+                s["war"] = None
+
         tracked_pit_yrs = {s["season"] for s in pit_seasons}
         hist_pit_seasons = [
-            {**dict(r), "source": "history"}
+            {**dict(r), "source": "history", "hbp": 0}
             for r in conn.execute(
-                """SELECT season, g, gs, w, l, sv, outs, h, r, er, bb, k, hr
+                """SELECT season, g, gs, w, l, sv, outs, h, r, er, bb, k, hr, war
                    FROM historical_seasons_pitching
                    WHERE save_id = ? AND player_id = ? AND league_id = ?
                    ORDER BY season DESC""",
@@ -3445,6 +3497,82 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             if r["season"] not in tracked_pit_yrs
         ]
         pit_seasons = sorted(pit_seasons + hist_pit_seasons, key=lambda x: x["season"], reverse=True)
+
+        # Enrich batting & pitching seasons with league-adjusted sabermetrics (wOBA, wRC, wRC+, FIP, ERA-, FIP-)
+        league_contexts = load_league_contexts(conn, sid)
+        if not league_contexts and (bat_seasons or pit_seasons):
+            try:
+                sp = Path(active["path"]) if active.get("path") else None
+                sync_season_park_factors(conn, sid, sp)
+                compute_and_store_league_contexts(conn, sid)
+                league_contexts = load_league_contexts(conn, sid)
+            except Exception:
+                pass
+
+        bat_pfs = get_single_player_park_factors(conn, sid, player_id, target_lid, is_pitching=False)
+        pit_pfs = get_single_player_park_factors(conn, sid, player_id, target_lid, is_pitching=True)
+
+        bat_w_pa = 0
+        bat_w_woba = 0.0
+        bat_w_wrc = 0.0
+        bat_w_wrc_plus = 0.0
+        bat_war_sum = 0.0
+        bat_war_has = False
+        for s in bat_seasons:
+            ctx = league_contexts.get((target_lid, s["season"]))
+            pf = bat_pfs.get(s["season"], 1.0) if s["source"] == "tracked" else 1.0
+            adv = calc_batting_advanced(s, ctx, park_pf=pf)
+            s["woba"] = adv["woba"]
+            s["wrc"] = adv["wrc"]
+            s["wrc_plus"] = adv["wrc_plus"]
+            s["park_pf"] = adv["park_pf"]
+            pa = (s.get("ab") or 0) + (s.get("bb") or 0) + (s.get("hbp") or 0) + (s.get("sf") or 0)
+            if pa > 0 and adv["woba"] is not None and adv["wrc_plus"] is not None:
+                bat_w_pa += pa
+                bat_w_woba += adv["woba"] * pa
+                bat_w_wrc += adv["wrc"] or 0.0
+                bat_w_wrc_plus += adv["wrc_plus"] * pa
+            if s.get("war") is not None:
+                bat_war_sum += float(s["war"])
+                bat_war_has = True
+
+        batting_career_adv = {
+            "woba": round(bat_w_woba / bat_w_pa, 3) if bat_w_pa > 0 else None,
+            "wrc": round(bat_w_wrc, 1) if bat_w_pa > 0 else None,
+            "wrc_plus": round(bat_w_wrc_plus / bat_w_pa, 0) if bat_w_pa > 0 else None,
+            "war": round(bat_war_sum, 1) if bat_war_has else None,
+        }
+
+        pit_w_outs = 0
+        pit_w_fip = 0.0
+        pit_w_era_m = 0.0
+        pit_w_fip_m = 0.0
+        pit_war_sum = 0.0
+        pit_war_has = False
+        for s in pit_seasons:
+            ctx = league_contexts.get((target_lid, s["season"]))
+            pf = pit_pfs.get(s["season"], 1.0) if s["source"] == "tracked" else 1.0
+            adv = calc_pitching_advanced(s, ctx, park_pf=pf)
+            s["fip"] = adv["fip"]
+            s["era_minus"] = adv["era_minus"]
+            s["fip_minus"] = adv["fip_minus"]
+            s["park_pf"] = adv["park_pf"]
+            outs = s.get("outs") or 0
+            if outs > 0 and adv["fip"] is not None and adv["era_minus"] is not None and adv["fip_minus"] is not None:
+                pit_w_outs += outs
+                pit_w_fip += adv["fip"] * outs
+                pit_w_era_m += adv["era_minus"] * outs
+                pit_w_fip_m += adv["fip_minus"] * outs
+            if s.get("war") is not None:
+                pit_war_sum += float(s["war"])
+                pit_war_has = True
+
+        pitching_career_adv = {
+            "fip": round(pit_w_fip / pit_w_outs, 2) if pit_w_outs > 0 else None,
+            "era_minus": round(pit_w_era_m / pit_w_outs, 0) if pit_w_outs > 0 else None,
+            "fip_minus": round(pit_w_fip_m / pit_w_outs, 0) if pit_w_outs > 0 else None,
+            "war": round(pit_war_sum, 1) if pit_war_has else None,
+        }
         bat_baseline = [
             dict(r)
             for r in conn.execute(
@@ -3536,6 +3664,8 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
         "player": p_dict,
         "batting_seasons": bat_seasons,
         "pitching_seasons": pit_seasons,
+        "batting_career_adv": batting_career_adv,
+        "pitching_career_adv": pitching_career_adv,
         "ps_batting_seasons": ps_bat_seasons,
         "ps_pitching_seasons": ps_pit_seasons,
         "batting_baseline": bat_baseline,
