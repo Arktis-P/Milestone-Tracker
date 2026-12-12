@@ -2566,7 +2566,7 @@ def _evaluate_rate_and_team_milestones(
 
     # --- 3. Retired Career Rate Stats (MLB official: PA >= 3,000 / IP >= 1,000.0) ---
     bat_career_rate = (
-        [r for r in rules if r["stat_type"] == "batting" and r["scope"] == "career" and r["stat_key"] in ("avg", "obp", "ops")]
+        [r for r in rules if r["stat_type"] == "batting" and r["scope"] == "career" and r["stat_key"] in ("avg", "obp", "ops", "wrc_plus")]
         if target_seasons is None else []
     )
     if bat_career_rate:
@@ -2575,6 +2575,70 @@ def _evaluate_rate_and_team_milestones(
             by_key[r["stat_key"]].append(r)
         for k in by_key:
             by_key[k].sort(key=lambda x: x["threshold"], reverse=True)
+
+        # Precompute PA-weighted career wRC+ for retired batters when wrc_plus rules are active
+        retired_bat_wrc_plus: Dict[Tuple[int, int], int] = {}
+        if "wrc_plus" in by_key:
+            ret_bat_seasons: Dict[Tuple[int, int, int], dict] = {}
+            for srow in conn.execute(
+                """SELECT esb.player_id, esb.league_id, esb.season,
+                          esb.pa, esb.ab, esb.h, esb.doubles AS d2, esb.triples AS d3,
+                          esb.hr, esb.bb, COALESCE(esb.ibb, 0) AS ibb, esb.hbp, esb.sf
+                   FROM export_season_batting esb
+                   JOIN players p ON p.save_id = esb.save_id AND p.player_id = esb.player_id
+                   WHERE esb.save_id = ? AND p.is_retired = 1""",
+                (save_id,),
+            ):
+                ret_bat_seasons[(srow["player_id"], srow["league_id"], srow["season"])] = dict(srow)
+            for srow in conn.execute(
+                """SELECT gb.player_id, gb.league_id, gb.season,
+                          SUM(gb.ab) AS ab, SUM(gb.h) AS h, SUM(gb.doubles) AS d2, SUM(gb.triples) AS d3,
+                          SUM(gb.hr) AS hr, SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf
+                   FROM game_batting gb
+                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                   JOIN players p ON p.save_id = gb.save_id AND p.player_id = gb.player_id
+                   WHERE gb.save_id = ? AND p.is_retired = 1
+                   GROUP BY gb.player_id, gb.league_id, gb.season""",
+                (save_id,),
+            ):
+                k3 = (srow["player_id"], srow["league_id"], srow["season"])
+                if k3 not in ret_bat_seasons:
+                    d = dict(srow)
+                    d["pa"] = (d["ab"] or 0) + (d["bb"] or 0) + (d["hbp"] or 0) + (d["sf"] or 0)
+                    d["ibb"] = 0
+                    ret_bat_seasons[k3] = d
+
+            w_acc: Dict[Tuple[int, int], List[float]] = defaultdict(lambda: [0.0, 0.0])
+            for (pid, lid, season), sdict in ret_bat_seasons.items():
+                spa = sdict.get("pa") or ((sdict.get("ab") or 0) + (sdict.get("bb") or 0) + (sdict.get("hbp") or 0) + (sdict.get("sf") or 0))
+                if spa <= 0:
+                    continue
+                ctx = league_contexts.get((lid, season))
+                pf = _get_bat_pfs(lid, season).get(pid, 1.0)
+                adv = calc_batting_advanced(sdict, ctx, park_pf=pf)
+                if adv["wrc_plus"] is not None:
+                    w_acc[(pid, lid)][0] += adv["wrc_plus"] * spa
+                    w_acc[(pid, lid)][1] += spa
+
+            for cbrow in conn.execute(
+                """SELECT cb.player_id, cb.league_id, cb.ab, cb.h, cb.doubles AS d2, cb.triples AS d3,
+                          cb.hr, cb.bb, cb.hbp, cb.sf
+                   FROM career_baseline_batting cb
+                   JOIN players p ON p.save_id = cb.save_id AND p.player_id = cb.player_id
+                   WHERE cb.save_id = ? AND p.is_retired = 1""",
+                (save_id,),
+            ):
+                cb_pa = (cbrow["ab"] or 0) + (cbrow["bb"] or 0) + (cbrow["hbp"] or 0) + (cbrow["sf"] or 0)
+                if cb_pa <= 0:
+                    continue
+                adv = calc_batting_advanced(dict(cbrow), None, park_pf=1.0)
+                if adv["wrc_plus"] is not None:
+                    w_acc[(cbrow["player_id"], cbrow["league_id"])][0] += adv["wrc_plus"] * cb_pa
+                    w_acc[(cbrow["player_id"], cbrow["league_id"])][1] += cb_pa
+
+            for k2, (w_sum, pa_sum) in w_acc.items():
+                if pa_sum > 0:
+                    retired_bat_wrc_plus[k2] = int(round(w_sum / pa_sum))
 
         for row in conn.execute(
             """SELECT p.player_id, p.league_id, p.current_team_id, COALESCE(p.retired_date, MAX(gb.game_date), '은퇴') AS rdate,
@@ -2606,7 +2670,12 @@ def _evaluate_rate_and_team_milestones(
             metrics = {"avg": (int(round(avg_v * 1000)), f"통산 타율 {avg_v:.3f}"),
                        "obp": (int(round(obp_v * 1000)), f"통산 출루율 {obp_v:.3f}"),
                        "ops": (int(round(ops_v * 1000)), f"통산 OPS {ops_v:.3f}")}
+            wrc_p = retired_bat_wrc_plus.get((row["player_id"], row["league_id"]))
+            if wrc_p is not None:
+                metrics["wrc_plus"] = (wrc_p, f"통산 wRC+ {wrc_p}")
             for sk, grp_rules in by_key.items():
+                if sk not in metrics:
+                    continue
                 m_int, m_txt = metrics[sk]
                 for r in grp_rules:
                     if m_int >= r["threshold"]:
@@ -2618,7 +2687,7 @@ def _evaluate_rate_and_team_milestones(
                         break
 
     pit_career_rate = (
-        [r for r in rules if r["stat_type"] == "pitching" and r["scope"] == "career" and r["stat_key"] in ("era", "fip")]
+        [r for r in rules if r["stat_type"] == "pitching" and r["scope"] == "career" and r["stat_key"] in ("era", "fip", "era_minus", "fip_minus")]
         if target_seasons is None else []
     )
     if pit_career_rate:
@@ -2627,6 +2696,67 @@ def _evaluate_rate_and_team_milestones(
             by_key[r["stat_key"]].append(r)
         for k in by_key:
             by_key[k].sort(key=lambda x: x["threshold"])
+
+        # Precompute outs-weighted career ERA- / FIP- for retired pitchers when active
+        retired_pit_minus: Dict[Tuple[int, int], Tuple[int, int]] = {}
+        if "era_minus" in by_key or "fip_minus" in by_key:
+            ret_pit_seasons: Dict[Tuple[int, int, int], dict] = {}
+            for srow in conn.execute(
+                """SELECT esp.player_id, esp.league_id, esp.season,
+                          esp.outs, esp.er, esp.hr, esp.bb, esp.hbp, esp.k
+                   FROM export_season_pitching esp
+                   JOIN players p ON p.save_id = esp.save_id AND p.player_id = esp.player_id
+                   WHERE esp.save_id = ? AND p.is_retired = 1""",
+                (save_id,),
+            ):
+                ret_pit_seasons[(srow["player_id"], srow["league_id"], srow["season"])] = dict(srow)
+            for srow in conn.execute(
+                """SELECT gp.player_id, gp.league_id, gp.season,
+                          SUM(gp.outs) AS outs, SUM(gp.er) AS er, SUM(gp.hr) AS hr,
+                          SUM(gp.bb) AS bb, SUM(gp.hbp) AS hbp, SUM(gp.k) AS k
+                   FROM game_pitching gp
+                   JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                   JOIN players p ON p.save_id = gp.save_id AND p.player_id = gp.player_id
+                   WHERE gp.save_id = ? AND p.is_retired = 1
+                   GROUP BY gp.player_id, gp.league_id, gp.season""",
+                (save_id,),
+            ):
+                k3 = (srow["player_id"], srow["league_id"], srow["season"])
+                if k3 not in ret_pit_seasons:
+                    ret_pit_seasons[k3] = dict(srow)
+
+            p_acc: Dict[Tuple[int, int], List[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
+            for (pid, lid, season), sdict in ret_pit_seasons.items():
+                souts = sdict.get("outs") or 0
+                if souts <= 0:
+                    continue
+                ctx = league_contexts.get((lid, season))
+                pf = _get_pit_pfs(lid, season).get(pid, 1.0)
+                adv = calc_pitching_advanced(sdict, ctx, park_pf=pf)
+                if adv["era_minus"] is not None and adv["fip_minus"] is not None:
+                    p_acc[(pid, lid)][0] += adv["era_minus"] * souts
+                    p_acc[(pid, lid)][1] += adv["fip_minus"] * souts
+                    p_acc[(pid, lid)][2] += souts
+
+            for cprow in conn.execute(
+                """SELECT cp.player_id, cp.league_id, cp.outs, cp.er, cp.hr, cp.bb, 0 AS hbp, cp.k
+                   FROM career_baseline_pitching cp
+                   JOIN players p ON p.save_id = cp.save_id AND p.player_id = cp.player_id
+                   WHERE cp.save_id = ? AND p.is_retired = 1""",
+                (save_id,),
+            ):
+                cp_outs = cprow["outs"] or 0
+                if cp_outs <= 0:
+                    continue
+                adv = calc_pitching_advanced(dict(cprow), None, park_pf=1.0)
+                if adv["era_minus"] is not None and adv["fip_minus"] is not None:
+                    p_acc[(cprow["player_id"], cprow["league_id"])][0] += adv["era_minus"] * cp_outs
+                    p_acc[(cprow["player_id"], cprow["league_id"])][1] += adv["fip_minus"] * cp_outs
+                    p_acc[(cprow["player_id"], cprow["league_id"])][2] += cp_outs
+
+            for k2, (em_sum, fm_sum, outs_sum) in p_acc.items():
+                if outs_sum > 0:
+                    retired_pit_minus[k2] = (int(round(em_sum / outs_sum)), int(round(fm_sum / outs_sum)))
 
         for row in conn.execute(
             """SELECT p.player_id, p.league_id, p.current_team_id, COALESCE(p.retired_date, MAX(gp.game_date), '은퇴') AS rdate,
@@ -2654,7 +2784,13 @@ def _evaluate_rate_and_team_milestones(
             ip_str = f"{outs // 3}.{outs % 3}"
             metrics = {"era": (int(round(era_v * 100)), f"통산 ERA {era_v:.2f}"),
                        "fip": (int(round(fip_v * 100)), f"통산 FIP {fip_v:.2f}")}
+            pm = retired_pit_minus.get((row["player_id"], row["league_id"]))
+            if pm is not None:
+                metrics["era_minus"] = (pm[0], f"통산 ERA- {pm[0]}")
+                metrics["fip_minus"] = (pm[1], f"통산 FIP- {pm[1]}")
             for sk, grp_rules in by_key.items():
+                if sk not in metrics:
+                    continue
                 m_int, m_txt = metrics[sk]
                 for r in grp_rules:
                     if m_int <= r["threshold"]:

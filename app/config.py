@@ -131,6 +131,7 @@ DEFAULT_MILESTONE_RULES = [
     ("batting", "season", "wrc_plus", 160, "시즌 wRC+ 160+", "rare", None, "season_wrc_plus"),
     ("batting", "season", "wrc_plus", 180, "시즌 wRC+ 180+", "epic", None, "season_wrc_plus"),
     ("batting", "season", "wrc_plus", 200, "시즌 wRC+ 200+", "legendary", None, "season_wrc_plus"),
+    ("batting", "season", "wrc_plus", 220, "시즌 wRC+ 220+", "legendary", None, "season_wrc_plus"),
 
     ("batting", "season", "h", 150, "시즌 150안타", "common", 135, None),
     ("batting", "season", "h", 200, "시즌 200안타", "epic", 180, None),
@@ -198,11 +199,13 @@ DEFAULT_MILESTONE_RULES = [
     ("pitching", "season", "era_minus", 70, "시즌 ERA- 70 이하", "rare", None, "season_era_minus"),
     ("pitching", "season", "era_minus", 60, "시즌 ERA- 60 이하", "epic", None, "season_era_minus"),
     ("pitching", "season", "era_minus", 50, "시즌 ERA- 50 이하", "legendary", None, "season_era_minus"),
+    ("pitching", "season", "era_minus", 40, "시즌 ERA- 40 이하", "legendary", None, "season_era_minus"),
 
     ("pitching", "season", "fip_minus", 80, "시즌 FIP- 80 이하", "common", None, "season_fip_minus"),
     ("pitching", "season", "fip_minus", 70, "시즌 FIP- 70 이하", "rare", None, "season_fip_minus"),
     ("pitching", "season", "fip_minus", 60, "시즌 FIP- 60 이하", "epic", None, "season_fip_minus"),
     ("pitching", "season", "fip_minus", 50, "시즌 FIP- 50 이하", "legendary", None, "season_fip_minus"),
+    ("pitching", "season", "fip_minus", 40, "시즌 FIP- 40 이하", "legendary", None, "season_fip_minus"),
 
     ("pitching", "season", "w", 10, "시즌 10승", "common", 8, None),
     ("pitching", "season", "w", 15, "시즌 15승", "rare", 13, None),
@@ -320,6 +323,12 @@ DEFAULT_MILESTONE_RULES = [
     ("batting", "career", "ops", 1100, "통산 OPS 1.100+ (은퇴)", "legendary", None, "career_ops"),
     ("batting", "career", "ops", 1200, "통산 OPS 1.200+ (은퇴)", "legendary", None, "career_ops"),
 
+    ("batting", "career", "wrc_plus", 120, "통산 wRC+ 120+ (은퇴)", "common", None, "career_wrc_plus"),
+    ("batting", "career", "wrc_plus", 140, "통산 wRC+ 140+ (은퇴)", "rare", None, "career_wrc_plus"),
+    ("batting", "career", "wrc_plus", 160, "통산 wRC+ 160+ (은퇴)", "epic", None, "career_wrc_plus"),
+    ("batting", "career", "wrc_plus", 180, "통산 wRC+ 180+ (은퇴)", "legendary", None, "career_wrc_plus"),
+    ("batting", "career", "wrc_plus", 200, "통산 wRC+ 200+ (은퇴)", "legendary", None, "career_wrc_plus"),
+
     ("batting", "career", "h", 1000, "통산 1,000안타", "common", 950, None),
     ("batting", "career", "h", 1500, "통산 1,500안타", "common", 1450, None),
     ("batting", "career", "h", 2000, "통산 2,000안타", "rare", 1920, None),
@@ -404,6 +413,16 @@ DEFAULT_MILESTONE_RULES = [
     ("pitching", "career", "fip", 200, "통산 FIP 2.00 이하 (은퇴)", "legendary", None, "career_fip"),
     ("pitching", "career", "fip", 150, "통산 FIP 1.50 이하 (은퇴)", "legendary", None, "career_fip"),
     ("pitching", "career", "fip", 100, "통산 FIP 1.00 이하 (은퇴)", "legendary", None, "career_fip"),
+
+    ("pitching", "career", "era_minus", 80, "통산 ERA- 80 이하 (은퇴)", "rare", None, "career_era_minus"),
+    ("pitching", "career", "era_minus", 70, "통산 ERA- 70 이하 (은퇴)", "epic", None, "career_era_minus"),
+    ("pitching", "career", "era_minus", 60, "통산 ERA- 60 이하 (은퇴)", "legendary", None, "career_era_minus"),
+    ("pitching", "career", "era_minus", 50, "통산 ERA- 50 이하 (은퇴)", "legendary", None, "career_era_minus"),
+
+    ("pitching", "career", "fip_minus", 80, "통산 FIP- 80 이하 (은퇴)", "rare", None, "career_fip_minus"),
+    ("pitching", "career", "fip_minus", 70, "통산 FIP- 70 이하 (은퇴)", "epic", None, "career_fip_minus"),
+    ("pitching", "career", "fip_minus", 60, "통산 FIP- 60 이하 (은퇴)", "legendary", None, "career_fip_minus"),
+    ("pitching", "career", "fip_minus", 50, "통산 FIP- 50 이하 (은퇴)", "legendary", None, "career_fip_minus"),
 
     ("pitching", "career", "w", 100, "통산 100승", "common", 92, None),
     ("pitching", "career", "w", 150, "통산 150승", "rare", 142, None),

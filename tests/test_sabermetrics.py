@@ -248,6 +248,65 @@ class TestSabermetrics(unittest.TestCase):
                 self.assertAlmostEqual(e_bat["war"], 9.4, places=2)
                 self.assertAlmostEqual(h_pit["war"], -0.3, places=2)
 
+    def test_retired_career_sabermetric_milestones_and_top_tier_rules(self):
+        from app.tracker import _evaluate_rate_and_team_milestones
+
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "test.db"
+            init_db(db_path)
+            with get_conn(db_path) as conn:
+                # Verify new top-tier season rules and career retired rules exist
+                keys = {
+                    (r["stat_type"], r["scope"], r["stat_key"], r["threshold"])
+                    for r in conn.execute("SELECT stat_type, scope, stat_key, threshold FROM milestone_rules")
+                }
+                self.assertIn(("batting", "season", "wrc_plus", 220), keys)
+                self.assertIn(("pitching", "season", "era_minus", 40), keys)
+                self.assertIn(("pitching", "season", "fip_minus", 40), keys)
+                for th in (120, 140, 160, 180, 200):
+                    self.assertIn(("batting", "career", "wrc_plus", th), keys)
+                for th in (80, 70, 60, 50):
+                    self.assertIn(("pitching", "career", "era_minus", th), keys)
+                    self.assertIn(("pitching", "career", "fip_minus", th), keys)
+
+                sid = conn.execute("INSERT INTO saves (name, path, is_active) VALUES ('CareerTest.lg', 'C:/tmp', 1)").lastrowid
+                conn.execute("INSERT INTO leagues (save_id, league_id, name, abbr, tracked) VALUES (?, 203, 'MLB', 'MLB', 1)", (sid,))
+                conn.execute("INSERT INTO teams (save_id, team_id, league_id, name, abbr, subleague) VALUES (?, 1, 203, 'Test Team', 'TST', 'AL')", (sid,))
+                # Retired batter with elite career stats (PA = 3500)
+                conn.execute(
+                    "INSERT INTO players (save_id, player_id, league_id, name, position, current_team_id, is_retired, retired_date) VALUES (?, 101, 203, 'Legend Batter', 'RF', 1, 1, '2035-11-01')",
+                    (sid,),
+                )
+                conn.execute(
+                    """INSERT INTO career_baseline_batting
+                       (save_id, player_id, league_id, max_season, g, ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                       VALUES (?, 101, 203, 2034, 900, 2800, 700, 950, 200, 10, 320, 850, 650, 30, 20, 500, 20)""",
+                    (sid,),
+                )
+                # Retired pitcher with elite career stats (IP = 1200.0 -> 3600 outs, ERA = 2.00, very low FIP)
+                conn.execute(
+                    "INSERT INTO players (save_id, player_id, league_id, name, position, current_team_id, is_retired, retired_date) VALUES (?, 202, 203, 'Legend Pitcher', 'SP', 1, 1, '2035-11-01')",
+                    (sid,),
+                )
+                conn.execute(
+                    """INSERT INTO career_baseline_pitching
+                       (save_id, player_id, league_id, max_season, g, gs, w, l, sv, hld, outs, h, r, er, bb, k, hr)
+                       VALUES (?, 202, 203, 2034, 180, 180, 110, 30, 0, 0, 3600, 850, 290, 267, 220, 1600, 60)""",
+                    (sid,),
+                )
+
+                rules = [dict(r) for r in conn.execute("SELECT * FROM milestone_rules WHERE enabled = 1")]
+                achieved = _evaluate_rate_and_team_milestones(conn, sid, rules)
+                rule_by_id = {r["id"]: r for r in rules}
+                hit_map = {(rule_by_id[row[1]]["scope"], rule_by_id[row[1]]["stat_key"]): (rule_by_id[row[1]]["threshold"], row[9]) for row in achieved}
+
+                self.assertIn(("career", "wrc_plus"), hit_map)
+                self.assertGreaterEqual(hit_map[("career", "wrc_plus")][0], 160)
+                self.assertIn(("career", "era_minus"), hit_map)
+                self.assertLessEqual(hit_map[("career", "era_minus")][0], 60)
+                self.assertIn(("career", "fip_minus"), hit_map)
+                self.assertLessEqual(hit_map[("career", "fip_minus")][0], 60)
+
 
 if __name__ == "__main__":
     unittest.main()
