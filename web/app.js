@@ -25,6 +25,36 @@ const state = {
   selectedEventId: null,
   lastSyncSignature: "",
   expandedRuleGroups: new Set(),
+  orgLevel: "",
+  orgPos: "",
+  orgQuery: "",
+  orgOnly40Man: false,
+  orgOnlyProspects: false,
+  orgExcludeIL: false,
+  orgData: null,
+  orgFullData: null,
+  orgBoardShow: "all",
+  orgBoardSort: "depth",
+  orgBoardLevels: new Set(),
+  orgBoardShowSecondary: false,
+  orgBoardExcludeIL: false,
+  orgBoardFavFirst: true,
+  orgBoardQuery: "",
+  orgSelectedPlayerId: null,
+  minorStatsMode: "stats_file",
+  orgStatRole: "bat",
+  orgContractLevel: "",
+  orgContractFilter: "all",
+  orgContractPos: "",
+  orgContractQuery: "",
+  gmBoards: [],
+  gmActiveBoardId: null,
+  gmActiveSlot: { pos_box: "LF", slot_key: "starter" },
+  gmPickerScope: "pos",
+  gmPickerSort: "ovr",
+  gmPickerUnassignedOnly: false,
+  gmPickerQuery: "",
+  gmNameFormMode: null,
 };
 
 const SCOPE_LABELS = {
@@ -170,7 +200,10 @@ function enhanceSelect(sel) {
 
 document.addEventListener("click", () => closeAllCustomSelects());
 document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") closeAllCustomSelects();
+  if (e.key === "Escape") {
+    closeAllCustomSelects();
+    if (state.orgSelectedPlayerId) closeOrgInspector();
+  }
 });
 
 /* ---------- Theme (Persisted in both localStorage & SQLite) ---------- */
@@ -214,8 +247,26 @@ async function initSettingsAndTheme() {
     const chk = document.getElementById("useKoreanNamesCheck");
     if (chk) chk.checked = state.useKorean;
     document.getElementById("metaLang").textContent = state.useKorean ? "한글" : "영문";
+    applyMinorStatsModeUI(s.minor_stats_mode || "stats_file");
   } catch (e) {
     applyTheme(localTheme || "light", false);
+    applyMinorStatsModeUI("stats_file");
+  }
+}
+
+function applyMinorStatsModeUI(mode) {
+  const m = mode === "live_boxscore" ? "live_boxscore" : "stats_file";
+  state.minorStatsMode = m;
+  document.querySelectorAll('input[name="minorStatsMode"]').forEach((r) => {
+    r.checked = r.value === m;
+  });
+  const notice = document.getElementById("minorLiveBoxNotice");
+  if (notice) notice.classList.toggle("hidden", m !== "live_boxscore");
+  const meta = document.getElementById("settingsMinorStatsMeta");
+  if (meta) {
+    meta.textContent = m === "live_boxscore"
+      ? "활성: 매 경기 박스스코어 실시간 반영"
+      : "기본: CSV / 스탯 파일 갱신 시";
   }
 }
 
@@ -925,6 +976,42 @@ async function openPlayer(playerId, opts = {}) {
     const baseBat = d.batting_baseline[0];
     const basePit = d.pitching_baseline[0];
 
+    let orgStripHtml = "";
+    if (d.org_profile) {
+      const op = d.org_profile;
+      const stags = [];
+      if (op.is_dfa) stags.push(`<span class="ostag ostag-dfa">DFA ${op.dfa_days_left}일</span>`);
+      if (op.is_waivers) stags.push(`<span class="ostag ostag-wav">웨이버 ${op.waivers_days_left}일</span>`);
+      if (op.is_il60) stags.push(`<span class="ostag ostag-il">IL-60${op.injury_days_left ? ` (${op.injury_days_left}일)` : ""}</span>`);
+      else if (op.is_il) stags.push(`<span class="ostag ostag-il">IL${op.injury_days_left ? ` (${op.injury_days_left}일)` : ""}</span>`);
+      if (op.is_40man) stags.push(`<span class="ostag ostag-40">40인</span>`);
+      if (op.is_rule5_eligible) stags.push(`<span class="ostag ostag-r5">R5 대상</span>`);
+
+      const secTxt = (op.secondary_positions && op.secondary_positions.length)
+        ? ` <span class="muted">(${esc(op.secondary_positions.join("/"))})</span>`
+        : "";
+      const salTxt = _formatSalary(op.contract_salary, op.is_major_contract);
+      const faTxt = op.fa_years_left === 0
+        ? `<span style="color:var(--red); font-weight:700;">시즌 후 FA</span>`
+        : `FA ${op.fa_years_left}년`;
+      const optTxt = (op.is_40man || op.level_code === "MLB") ? `옵션 ${op.options_left}` : "";
+      const draftTxt = op.draft_year > 0
+        ? `드래프트 '${String(op.draft_year).slice(-2)} ${op.draft_round}R #${op.draft_pick}`
+        : "";
+
+      const pieces = [
+        `<span class="lvl-badge ${_levelBadgeClass(op.level_code)}">${esc(op.level_code)}</span>`,
+        `<span><b>${op.age}세</b> · ${esc(op.bats)}/${esc(op.throws)} · ${esc(op.pos_label)}${secTxt}</span>`,
+        `<span class="rat-pair" title="OVR / POT (20-80)"><span class="rat-pill ${_ratingClass(op.ovr)}">${op.ovr || "-"}</span><span class="rat-sep">/</span><span class="rat-pill ${_ratingClass(op.pot)}">${op.pot || "-"}</span></span>`,
+        stags.length ? `<span class="org-status-tags">${stags.join("")}</span>` : "",
+        optTxt ? `<span class="mono">${optTxt}</span>` : "",
+        `<span class="mono">${esc(salTxt)} · ${faTxt}</span>`,
+        draftTxt ? `<span class="muted mono">${esc(draftTxt)}</span>` : "",
+      ].filter(Boolean);
+
+      orgStripHtml = `<div class="player-org-strip">${pieces.join('<span class="org-strip-sep">|</span>')}</div>`;
+    }
+
     let html = `
       <div class="player-hero">
         <div>
@@ -937,6 +1024,7 @@ async function openPlayer(playerId, opts = {}) {
         </div>
         <span class="mono muted">#${p.player_id}</span>
       </div>
+      ${orgStripHtml}
     `;
 
     const fmtRate3 = (v) => {
@@ -970,32 +1058,46 @@ async function openPlayer(playerId, opts = {}) {
     };
     const fmtInt = (v) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : String(Math.round(v));
     const fmtOne = (v) => (v === null || v === undefined || Number.isNaN(v)) ? "-" : Number(v).toFixed(1);
-    const renderBatRow = (labelHtml, r, cls = "", includeAdv = true) => {
+    const fmtTeamCell = (r, isSplit = false, isTotalOrBase = false) => {
+      if (isTotalOrBase) return `<td class="team-col muted">-</td>`;
+      const fullName = r.team_name || r.team_abbr || "-";
+      const abbr = r.team_abbr || fullName;
+      if (isSplit) {
+        return `<td class="team-col split-team-cell mono" title="${esc(fullName)}"><span class="split-branch">└</span>${esc(abbr)}</td>`;
+      }
+      if (r.is_multi_team) {
+        return `<td class="team-col multi-team-text" title="해당 시즌 전체 합계">시즌 종합</td>`;
+      }
+      return `<td class="team-col mono" title="${esc(fullName)}">${esc(abbr)}</td>`;
+    };
+    const renderBatRow = (labelHtml, r, cls = "", includeAdv = true, teamCellHtml = null) => {
       const rt = calcBatRates(r);
       const obpTip = `HBP ${rt.hbp} · SF ${rt.sf}`;
       const pfTip = r.park_pf ? `구장 PF ${Number(r.park_pf).toFixed(3)}` : "리그 기준";
       const advCols = includeAdv
         ? `<td class="num">${fmtRate3(r.woba)}</td><td class="num">${fmtOne(r.wrc)}</td><td class="num" title="${pfTip}"><b>${fmtInt(r.wrc_plus)}</b></td><td class="num">${fmtOne(r.war)}</td>`
         : "";
-      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.ab ?? 0}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.doubles ?? 0}</td><td class="num">${r.triples ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.rbi ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num">${r.sb ?? 0}</td><td class="num">${fmtRate3(rt.avg)}</td><td class="num" title="${obpTip}">${fmtRate3(rt.obp)}</td><td class="num">${fmtRate3(rt.slg)}</td><td class="num"><b>${fmtRate3(rt.ops)}</b></td>${advCols}</tr>`;
+      const tCol = teamCellHtml !== null ? teamCellHtml : fmtTeamCell(r);
+      return `<tr${cls}><td class="mono">${labelHtml}</td>${tCol}<td class="num">${r.g ?? 0}</td><td class="num">${r.ab ?? 0}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.doubles ?? 0}</td><td class="num">${r.triples ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.rbi ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num">${r.sb ?? 0}</td><td class="num">${fmtRate3(rt.avg)}</td><td class="num" title="${obpTip}">${fmtRate3(rt.obp)}</td><td class="num">${fmtRate3(rt.slg)}</td><td class="num"><b>${fmtRate3(rt.ops)}</b></td>${advCols}</tr>`;
     };
-    const renderPitRow = (labelHtml, r, cls = "", includeAdv = true) => {
+    const renderPitRow = (labelHtml, r, cls = "", includeAdv = true, teamCellHtml = null) => {
       const rt = calcPitRates(r);
       const pfTip = r.park_pf ? `구장 PF ${Number(r.park_pf).toFixed(3)}` : "리그 기준";
       const advCols = includeAdv
         ? `<td class="num">${fmtRate2(r.fip)}</td><td class="num" title="${pfTip}"><b>${fmtInt(r.era_minus)}</b></td><td class="num" title="${pfTip}">${fmtInt(r.fip_minus)}</td><td class="num">${fmtOne(r.war)}</td>`
         : "";
-      return `<tr${cls}><td class="mono">${labelHtml}</td><td class="num">${r.g ?? 0}</td><td class="num">${r.gs ?? 0}</td><td class="num">${r.w ?? 0}</td><td class="num">${r.l ?? 0}</td><td class="num">${r.sv ?? 0}</td><td class="num">${formatIP(r.outs ?? 0)}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.er ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num"><b>${fmtRate2(rt.era)}</b></td><td class="num">${fmtRate2(rt.whip)}</td><td class="num">${fmtRate2(rt.k9)}</td><td class="num">${fmtRate2(rt.kbb)}</td>${advCols}</tr>`;
+      const tCol = teamCellHtml !== null ? teamCellHtml : fmtTeamCell(r);
+      return `<tr${cls}><td class="mono">${labelHtml}</td>${tCol}<td class="num">${r.g ?? 0}</td><td class="num">${r.gs ?? 0}</td><td class="num">${r.w ?? 0}</td><td class="num">${r.l ?? 0}</td><td class="num">${r.sv ?? 0}</td><td class="num">${formatIP(r.outs ?? 0)}</td><td class="num">${r.h ?? 0}</td><td class="num">${r.r ?? 0}</td><td class="num">${r.er ?? 0}</td><td class="num">${r.hr ?? 0}</td><td class="num">${r.bb ?? 0}</td><td class="num">${r.k ?? 0}</td><td class="num"><b>${fmtRate2(rt.era)}</b></td><td class="num">${fmtRate2(rt.whip)}</td><td class="num">${fmtRate2(rt.k9)}</td><td class="num">${fmtRate2(rt.kbb)}</td>${advCols}</tr>`;
     };
     const sumObj = (rows, keys) => {
       const out = {};
       for (const k of keys) out[k] = rows.reduce((a, r) => a + (r[k] || 0), 0);
       return out;
     };
-    const BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th><th class="num">wOBA</th><th class="num">wRC</th><th class="num">wRC+</th><th class="num">WAR</th></tr></thead>`;
-    const PS_BAT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th></tr></thead>`;
-    const PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th><th class="num">FIP</th><th class="num">ERA-</th><th class="num">FIP-</th><th class="num">WAR</th></tr></thead>`;
-    const PS_PIT_THEAD = `<thead><tr><th>시즌</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th></tr></thead>`;
+    const BAT_THEAD = `<thead><tr><th>시즌</th><th>팀</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th><th class="num">wOBA</th><th class="num">wRC</th><th class="num">wRC+</th><th class="num">WAR</th></tr></thead>`;
+    const PS_BAT_THEAD = `<thead><tr><th>시즌</th><th>팀</th><th class="num">G</th><th class="num">AB</th><th class="num">H</th><th class="num">2B</th><th class="num">3B</th><th class="num">HR</th><th class="num">RBI</th><th class="num">R</th><th class="num">BB</th><th class="num">K</th><th class="num">SB</th><th class="num">AVG</th><th class="num">OBP</th><th class="num">SLG</th><th class="num">OPS</th></tr></thead>`;
+    const PIT_THEAD = `<thead><tr><th>시즌</th><th>팀</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th><th class="num">FIP</th><th class="num">ERA-</th><th class="num">FIP-</th><th class="num">WAR</th></tr></thead>`;
+    const PS_PIT_THEAD = `<thead><tr><th>시즌</th><th>팀</th><th class="num">G</th><th class="num">GS</th><th class="num">W</th><th class="num">L</th><th class="num">SV</th><th class="num">IP</th><th class="num">H</th><th class="num">R</th><th class="num">ER</th><th class="num">HR</th><th class="num">BB</th><th class="num">K</th><th class="num">ERA</th><th class="num">WHIP</th><th class="num">K/9</th><th class="num">K/BB</th></tr></thead>`;
     const BAT_KEYS = ["g", "ab", "h", "doubles", "triples", "hr", "rbi", "r", "bb", "hbp", "sf", "k", "sb"];
     const PIT_KEYS = ["g", "gs", "w", "l", "sv", "outs", "h", "r", "er", "hr", "bb", "k"];
 
@@ -1005,14 +1107,19 @@ async function openPlayer(playerId, opts = {}) {
       for (const s of d.batting_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
         html += renderBatRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls, true);
+        if (s.team_splits && s.team_splits.length >= 2) {
+          for (const sp of s.team_splits) {
+            html += renderBatRow("", sp, ' class="split-team-row"', true, fmtTeamCell(sp, true));
+          }
+        }
       }
       if (!hasHistBat && baseBat) {
-        html += renderBatRow(`~${baseBat.max_season}`, baseBat, ' class="baseline-row"', true);
+        html += renderBatRow(`~${baseBat.max_season}`, baseBat, ' class="baseline-row"', true, fmtTeamCell(baseBat, false, true));
       }
       if (d.batting_seasons.length > 1 || (!hasHistBat && baseBat && d.batting_seasons.length)) {
         const rowsForSum = hasHistBat ? d.batting_seasons : [...d.batting_seasons, ...(baseBat ? [baseBat] : [])];
         const sumBat = { ...sumObj(rowsForSum, BAT_KEYS), ...(d.batting_career_adv || {}) };
-        html += renderBatRow("<b>통산</b>", sumBat, ' class="total-row"', true);
+        html += renderBatRow("<b>통산</b>", sumBat, ' class="total-row"', true, fmtTeamCell(sumBat, false, true));
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1023,14 +1130,19 @@ async function openPlayer(playerId, opts = {}) {
       for (const s of d.pitching_seasons) {
         const cls = s.source === "history" ? ' class="hist-row"' : "";
         html += renderPitRow(s.source === "history" ? s.season : `<b>${s.season}</b>`, s, cls, true);
+        if (s.team_splits && s.team_splits.length >= 2) {
+          for (const sp of s.team_splits) {
+            html += renderPitRow("", sp, ' class="split-team-row"', true, fmtTeamCell(sp, true));
+          }
+        }
       }
       if (!hasHistPit && basePit) {
-        html += renderPitRow(`~${basePit.max_season}`, basePit, ' class="baseline-row"', true);
+        html += renderPitRow(`~${basePit.max_season}`, basePit, ' class="baseline-row"', true, fmtTeamCell(basePit, false, true));
       }
       if (d.pitching_seasons.length > 1 || (!hasHistPit && basePit && d.pitching_seasons.length)) {
         const rowsForSum = hasHistPit ? d.pitching_seasons : [...d.pitching_seasons, ...(basePit ? [basePit] : [])];
         const sumPit = { ...sumObj(rowsForSum, PIT_KEYS), ...(d.pitching_career_adv || {}) };
-        html += renderPitRow("<b>통산</b>", sumPit, ' class="total-row"', true);
+        html += renderPitRow("<b>통산</b>", sumPit, ' class="total-row"', true, fmtTeamCell(sumPit, false, true));
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1042,7 +1154,7 @@ async function openPlayer(playerId, opts = {}) {
         html += renderBatRow(`<b>${s.season}</b>`, s, "", false);
       }
       if (psBat.length > 1) {
-        html += renderBatRow("<b>PS 통산</b>", sumObj(psBat, BAT_KEYS), ' class="total-row"', false);
+        html += renderBatRow("<b>PS 통산</b>", sumObj(psBat, BAT_KEYS), ' class="total-row"', false, fmtTeamCell({}, false, true));
       }
       html += `</tbody></table></div></div>`;
     }
@@ -1054,7 +1166,7 @@ async function openPlayer(playerId, opts = {}) {
         html += renderPitRow(`<b>${s.season}</b>`, s, "", false);
       }
       if (psPit.length > 1) {
-        html += renderPitRow("<b>PS 통산</b>", sumObj(psPit, PIT_KEYS), ' class="total-row"', false);
+        html += renderPitRow("<b>PS 통산</b>", sumObj(psPit, PIT_KEYS), ' class="total-row"', false, fmtTeamCell({}, false, true));
       }
       html += `</tbody></table></div></div>`;
     }
@@ -2058,6 +2170,7 @@ function renderAlmanacCategory(cat) {
 
 async function loadCurrentTab() {
   if (state.activeTab === "dashboard") await loadDashboard();
+  else if (state.activeTab === "org") await loadOrgRoster();
   else if (state.activeTab === "milestones") await loadMilestones();
   else if (state.activeTab === "players") await loadPlayers();
   else if (state.activeTab === "almanac") await loadAlmanac();
@@ -2939,7 +3052,7 @@ function buildSetupGuideHtml(data) {
         <div class="guide-two-col">
           <div class="guide-steps-col">
             ${_renderGuideStepRow(1, "GAME → Game Settings 이동", "상단 <b>GAME</b> 메뉴 맨 아래의 <code>Game Settings</code>를 열어 <b>AUTO-SAVE &amp; LOG SETTINGS</b>로 이동합니다.")}
-            ${_renderGuideStepRow(2, "Save Box Scores → <code>All Major Leagues</code>", "<b>필수.</b> 경기 결과·통산/시즌 마일스톤 및 진기록 집계의 핵심입니다.")}
+            ${_renderGuideStepRow(2, "Save Box Scores → <code>All Major Leagues</code>", "<b>필수.</b> 경기 결과·통산/시즌 마일스톤 및 진기록 집계의 핵심입니다.<br/><span class='muted'>※ 마이너리그 성적을 매 경기 실시간 추적하려면 최소 <code>Human Organizations</code> (최고 <code>All Leagues</code>)으로 변경하세요.</span>")}
             ${_renderGuideStepRow(3, "Save Game Logs → <code>All Major Leagues</code>", "<b>권장.</b> 마일스톤 달성 순간의 이닝·상대 투수·타구 상황을 추출합니다.")}
             ${_renderGuideStepRow(4, "Keep news / injury / transaction logs", "<code>From last 2 years</code> 이상 유지. 수상·트레이드·FA·부상·은퇴 연대기에 사용됩니다.")}
           </div>
@@ -2982,6 +3095,20 @@ function buildSetupGuideHtml(data) {
           ${_renderGuideStepRow(2, "단계형 프로그레스 바 읽는 법", "막대 안쪽에 <b>현재 수치 / 다음 목표</b>가 함께 표시되며, 이미 통과한 기준은 배지(<code>150✓</code>, <code>20✓</code> 등)로 표시됩니다. 막대에 마우스를 올리면 상세 달성·잔여 현황을 볼 수 있습니다.")}
           ${_renderGuideStepRow(3, "임박 항목 강조 (85%+) & 자동 정렬", "다음 시즌 마일스톤까지 <b>85% 이상</b> 도달한 항목은 강조 표시되며, 달성이 가장 임박한 선수부터 위쪽에 자동 정렬됩니다. (트레이드·FA 이적 시 소속팀 자동 반영)")}
           ${_renderGuideStepRow(4, "임박한 통산 레이스 & 연속 기록 (HOT STREAKS)", "상단 카드에서 통산 마일스톤 TOP 9의 페이스 기반 예상 달성일과 진행 중인 연속 안타·세이브·홀드 스트릭을 함께 추적할 수 있습니다.")}
+        </div>
+      </div>
+    </div>
+
+    <div class="guide-card" data-guide-section="org-farm">
+      <div class="guide-card-head">
+        <span>4. 구단 뎁스 · 마이너리그 팜 관리 (CSV &amp; 실시간 박스스코어)</span>
+        <span class="tag tag-neutral">프론트 오피스</span>
+      </div>
+      <div class="guide-card-body">
+        <div class="guide-steps-col">
+          ${_renderGuideStepRow(1, "기본 방식: CSV / 스탯 파일 갱신 (권장)", "OOTP에서 <code>Game Settings → Database → Export Data to CSV Files</code> 실행 후 <b>[구단 뎁스 · 팜 → CSV 로스터 갱신]</b>을 누르면 MLB·산하 마이너 전체 로스터, 시즌 성적, 성장 스냅샷이 한 번에 반영됩니다.")}
+          ${_renderGuideStepRow(2, "선택 방식: 매 경기 마이너 성적 실시간 업데이트", "<b>설정 → 세이브 · 리그 · 팀 관리 → 마이너리그 성적 업데이트 방식</b>에서 <b>매 경기 박스스코어 실시간 업데이트</b>를 켜면 동기화 시 내 구단 산하 마이너 경기 성적이 자동 누적됩니다.")}
+          ${_renderGuideStepRow(3, "실시간 모드 사용 시 OOTP 저장 옵션 필수 변경", "OOTP <code>GAME → Game Settings → Save Box Scores from...</code> 옵션을 <b>최소 <code>Human Organizations</code></b> (내 구단 산하 마이너만 저장 · 용량 효율적), <b>최고 <code>All Leagues</code></b> (모든 리그 저장)으로 설정하세요.")}
         </div>
       </div>
     </div>
@@ -3548,6 +3675,2284 @@ function startAutoRefreshLoop() {
     }
   }, 10000);
 }
+
+/* ---------- 7. Front Office: GM Depth Board (Step 2) & Org Roster (Step 1) ---------- */
+const BOARD_POS_CONFIG = [
+  { key: "LF", label: "좌익수", sub: "LF", thinThreshold: 2, isPitcher: false },
+  { key: "CF", label: "중견수", sub: "CF", thinThreshold: 2, isPitcher: false },
+  { key: "RF", label: "우익수", sub: "RF", thinThreshold: 2, isPitcher: false },
+  { key: "3B", label: "3루수", sub: "3B", thinThreshold: 2, isPitcher: false },
+  { key: "SS", label: "유격수", sub: "SS", thinThreshold: 2, isPitcher: false },
+  { key: "2B", label: "2루수", sub: "2B", thinThreshold: 2, isPitcher: false },
+  { key: "1B", label: "1루수", sub: "1B", thinThreshold: 2, isPitcher: false },
+  { key: "SP", label: "선발 로테이션", sub: "SP", thinThreshold: 5, isPitcher: true },
+  { key: "C",  label: "포수", sub: "C", thinThreshold: 2, isPitcher: false },
+  { key: "RP", label: "불펜", sub: "RP/CL", thinThreshold: 6, isPitcher: true },
+];
+
+const LEVEL_ORDER = ["MLB", "AAA", "AA", "A+", "A", "R", "INT"];
+
+function _levelBadgeClass(lvl) {
+  if (!lvl) return "lvl-ALL";
+  const u = String(lvl).toUpperCase();
+  if (u === "MLB") return "lvl-MLB";
+  if (u === "AAA") return "lvl-AAA";
+  if (u === "AA") return "lvl-AA";
+  if (u === "A+") return "lvl-Aplus";
+  if (u === "A") return "lvl-A";
+  if (u === "R") return "lvl-R";
+  return "lvl-INT";
+}
+
+function _magnetLevelClass(lvl) {
+  const u = String(lvl || "").toUpperCase();
+  if (u === "A+") return "mlvl-Aplus";
+  if (["MLB", "AAA", "AA", "A", "R", "INT"].includes(u)) return "mlvl-" + u;
+  return "mlvl-INT";
+}
+
+function _ratingClass(val) {
+  const n = Number(val) || 0;
+  if (n >= 70) return "rat-elite";
+  if (n >= 60) return "rat-plus";
+  if (n >= 50) return "rat-avg";
+  if (n >= 40) return "rat-fringe";
+  return "rat-low";
+}
+
+function _ratingColor(val) {
+  const n = Number(val) || 0;
+  if (n >= 70) return "#1f6feb";
+  if (n >= 60) return "#238636";
+  if (n >= 50) return "#9e6a03";
+  if (n >= 40) return "#b85d19";
+  return "#6b7280";
+}
+
+function _formatSalary(sal, isMajor) {
+  const n = Number(sal) || 0;
+  if (!n) return isMajor ? "최저연봉" : "마이너";
+  if (n >= 1000000) return "$" + (n / 1000000).toFixed(n >= 10000000 ? 1 : 2) + "M";
+  if (n >= 1000) return "$" + Math.round(n / 1000) + "K";
+  return "$" + n;
+}
+
+function _boardPosKey(p) {
+  const pl = String(p.pos_label || "").toUpperCase();
+  if (pl === "SP") return "SP";
+  if (pl === "RP" || pl === "CL" || pl === "P") return p.role === 11 ? "SP" : "RP";
+  if (["C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"].includes(pl)) return pl;
+  if (p.position === 1) return p.role === 11 ? "SP" : "RP";
+  return "DH";
+}
+
+function _depthCompositeScore(p, prospectsMode) {
+  const ovr = Number(p.ovr) || 20;
+  const pot = Number(p.pot) || 20;
+  const rank = Number(p.level_rank) || 6;
+  const ilPen = p.is_il ? -5 : 0;
+  if (prospectsMode) {
+    return pot * 1.15 + ovr * 0.55 + (7 - rank) * 4.5 + ilPen;
+  }
+  const activeBonus = (p.level_code === "MLB" && p.is_active) ? 28 : 0;
+  return activeBonus + (7 - rank) * 11 + ovr * 1.15 + pot * 0.38 + ilPen;
+}
+
+function _compareBoardPlayers(a, b, sortBy, prospectsMode, favFirst = true) {
+  if (favFirst) {
+    const favDiff = (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0);
+    if (favDiff !== 0) return favDiff;
+  }
+  if (sortBy === "ovr") {
+    return (b.ovr - a.ovr) || (b.pot - a.pot) || (a.level_rank - b.level_rank) || (a.age - b.age);
+  }
+  if (sortBy === "pot") {
+    return (b.pot - a.pot) || (b.ovr - a.ovr) || (a.age - b.age) || (a.level_rank - b.level_rank);
+  }
+  if (sortBy === "level") {
+    const actDiff = (b.level_code === "MLB" && b.is_active ? 1 : 0) - (a.level_code === "MLB" && a.is_active ? 1 : 0);
+    return (a.level_rank - b.level_rank) || actDiff || (b.ovr - a.ovr) || (b.pot - a.pot);
+  }
+  if (sortBy === "age") {
+    return ((a.age || 99) - (b.age || 99)) || (b.pot - a.pot) || (b.ovr - a.ovr);
+  }
+  // default: depth composite
+  const sd = _depthCompositeScore(b, prospectsMode) - _depthCompositeScore(a, prospectsMode);
+  if (Math.abs(sd) > 0.01) return sd;
+  return (b.ovr - a.ovr) || (b.pot - a.pot) || (a.level_rank - b.level_rank);
+}
+
+async function toggleOrgFavorite(playerId, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const data = state.orgFullData;
+  if (!data || !data.players) return;
+  const p = data.players.find((x) => x.player_id === playerId);
+  if (!p) return;
+
+  const prev = !!p.is_favorite;
+  const next = !prev;
+  p.is_favorite = next;
+  data.favorite_count = data.players.filter((x) => x.is_favorite).length;
+
+  renderDepthBoard();
+  renderGmBoard();
+  renderOrgRosterTable();
+  renderOrgContractsTable();
+  if (state.orgSelectedPlayerId === playerId) {
+    openOrgInspector(playerId);
+  }
+
+  try {
+    const res = await api(
+      "/api/org/favorites/toggle" +
+        qParams({
+          player_id: playerId,
+          team_id: state.focusTeamId || "",
+          is_favorite: next ? "true" : "false",
+        }),
+      { method: "POST" }
+    );
+    p.is_favorite = !!res.is_favorite;
+    data.favorite_count = Number(res.favorite_count || 0);
+  } catch (err) {
+    p.is_favorite = prev;
+    data.favorite_count = data.players.filter((x) => x.is_favorite).length;
+    renderDepthBoard();
+    renderOrgRosterTable();
+    renderOrgContractsTable();
+    if (state.orgSelectedPlayerId === playerId) {
+      openOrgInspector(playerId);
+    }
+    showToast(`즐겨찾기 저장 실패: ${err.message || err}`, 3000);
+  }
+}
+
+async function loadOrgRoster() {
+  const teamId = state.focusTeamId || "";
+  const [data, gmRes] = await Promise.all([
+    api("/api/org/roster" + qParams({ team_id: teamId })),
+    api("/api/org/gm-boards" + qParams({ team_id: teamId })).catch(() => ({ boards: [] })),
+  ]);
+  state.orgFullData = data;
+  state.orgData = data;
+  state.gmBoards = (gmRes && gmRes.boards) ? gmRes.boards : [];
+  if (!state.gmBoards.some((b) => b.id === state.gmActiveBoardId)) {
+    state.gmActiveBoardId = state.gmBoards.length ? state.gmBoards[0].id : null;
+  }
+  renderOrgViews();
+}
+
+function renderOrgViews() {
+  const data = state.orgFullData;
+  const metaEl = document.getElementById("orgImportMeta");
+  const navCnt = document.getElementById("navCntOrg");
+  const globalEmpty = document.getElementById("orgGlobalEmpty");
+  const globalEmptyBody = document.getElementById("orgGlobalEmptyBody");
+  const boardSub = document.getElementById("subtab-org-board");
+  const gmBoardSub = document.getElementById("subtab-org-gmboard");
+  const contractsSub = document.getElementById("subtab-org-contracts");
+  const rosterSub = document.getElementById("subtab-org-roster");
+
+  if (!state.focusTeamId && !(data && data.org_team_id)) {
+    if (metaEl) metaEl.textContent = "상단 바에서 '내 팀'을 먼저 선택하세요";
+    if (globalEmpty) globalEmpty.style.display = "block";
+    if (boardSub) boardSub.style.display = "none";
+    if (gmBoardSub) gmBoardSub.style.display = "none";
+    if (contractsSub) contractsSub.style.display = "none";
+    if (rosterSub) rosterSub.style.display = "none";
+    if (globalEmptyBody) {
+      globalEmptyBody.innerHTML = `상단 바에서 <b>내 팀</b>을 선택하면 구단 뎁스 보드 및 산하 마이너리그 전체 로스터를 확인할 수 있습니다.`;
+    }
+    return;
+  }
+
+  if (!data || !data.imported) {
+    if (metaEl) metaEl.textContent = "CSV 로스터 미불러옴";
+    if (navCnt) navCnt.textContent = "-";
+    if (globalEmpty) globalEmpty.style.display = "block";
+    if (boardSub) boardSub.style.display = "none";
+    if (gmBoardSub) gmBoardSub.style.display = "none";
+    if (contractsSub) contractsSub.style.display = "none";
+    if (rosterSub) rosterSub.style.display = "none";
+    if (globalEmptyBody) {
+      globalEmptyBody.innerHTML = `
+        <div style="margin-bottom:10px; font-weight:600; color:var(--text);">아직 구단 CSV 로스터를 불러오지 않았습니다.</div>
+        <div style="margin-bottom:14px; font-size:12px; color:var(--text-muted);">
+          OOTP 27에서 <b>Game Settings → Database → Export Data to CSV Files</b>를 실행한 뒤<br/>
+          우측 상단의 <b>CSV 로스터 갱신</b> 버튼을 누르면 GM 뎁스 보드와 마이너리그 전체 로스터가 즉시 표시됩니다.
+        </div>
+        <button class="btn btn-primary" onclick="importOrgCsv()">지금 CSV 로스터 불러오기</button>
+      `;
+    }
+    return;
+  }
+
+  if (globalEmpty) globalEmpty.style.display = "none";
+  if (boardSub) boardSub.style.display = "";
+  if (gmBoardSub) gmBoardSub.style.display = "";
+  if (contractsSub) contractsSub.style.display = "";
+  if (rosterSub) rosterSub.style.display = "";
+
+  const m = data.meta || {};
+  const totalOrg = data.total_org_players || 0;
+  if (navCnt) navCnt.textContent = String(totalOrg);
+  if (metaEl) {
+    metaEl.textContent = `기준일: ${m.as_of_date || "-"} · 산하 ${m.affiliate_count || 0}개 팀 · 전체 ${totalOrg}명 (갱신: ${(m.imported_at || "").replace("T", " ").slice(0, 16)})`;
+  }
+
+  renderDepthBoard();
+  renderGmBoard();
+  renderOrgRosterTable();
+  renderOrgContractsTable();
+
+  if (state.orgSelectedPlayerId) {
+    const stillExists = (data.players || []).some((p) => p.player_id === state.orgSelectedPlayerId);
+    if (stillExists) openOrgInspector(state.orgSelectedPlayerId);
+    else closeOrgInspector();
+  }
+}
+
+function _formatAvg3(v) {
+  const n = Number(v || 0);
+  const s = n.toFixed(3);
+  return s.startsWith("0.") ? s.slice(1) : s;
+}
+
+function _formatCompactStatHtml(p) {
+  const st = p.season_stat;
+  if (!st) return `<span class="muted">-</span>`;
+  const yrShort = st.season_year ? `'${String(st.season_year).slice(-2)}` : "";
+  const liveDot = st.source === "live_boxscore"
+    ? `<span class="stat-inline-live" title="매 경기 박스스코어 실시간 반영"></span>`
+    : "";
+  if (st.stat_type === "pitching") {
+    return `<span class="stat-inline" title="${st.season_year} ${st.level_code} (${st.source === "live_boxscore" ? "실시간 박스스코어" : "CSV 스탯"}): ${st.g}G ${st.ip_display}IP ${st.w}-${st.l} ${st.sv}SV ERA ${Number(st.era).toFixed(2)} WHIP ${Number(st.whip).toFixed(2)} K/9 ${Number(st.k9).toFixed(1)}">${liveDot}<span class="stat-inline-yr">${yrShort}</span>${Number(st.era).toFixed(2)} <span class="muted">(${st.ip_display}IP)</span></span>`;
+  }
+  return `<span class="stat-inline" title="${st.season_year} ${st.level_code} (${st.source === "live_boxscore" ? "실시간 박스스코어" : "CSV 스탯"}): ${st.g}G ${st.pa}PA ${_formatAvg3(st.avg)}/${_formatAvg3(st.obp)}/${_formatAvg3(st.slg)} OPS ${_formatAvg3(st.ops)} ${st.hr}HR ${st.sb}SB">${liveDot}<span class="stat-inline-yr">${yrShort}</span>${_formatAvg3(st.ops)} <span class="muted">(${st.hr}HR)</span></span>`;
+}
+
+function _formatCompactStatText(p) {
+  const st = p.season_stat;
+  if (!st) return "";
+  const yr = st.season_year ? `'${String(st.season_year).slice(-2)} ` : "";
+  if (st.stat_type === "pitching") {
+    return `${yr}ERA ${Number(st.era).toFixed(2)} · ${st.ip_display}IP · ${st.w}-${st.l}`;
+  }
+  return `${yr}${_formatAvg3(st.avg)} / OPS ${_formatAvg3(st.ops)} · ${st.hr}HR`;
+}
+
+function _formatDeltaHtml(delta) {
+  if (delta === null || delta === undefined || delta === 0) return "";
+  if (delta > 0) return `<span class="delta-up">▲+${delta}</span>`;
+  return `<span class="delta-down">▼${delta}</span>`;
+}
+
+function _renderMagnetTag(p, isGhost = false) {
+  const selectedCls = state.orgSelectedPlayerId === p.player_id ? " selected" : "";
+  const ghostCls = isGhost ? " magnet-ghost" : "";
+  const favCls = p.is_favorite ? " magnet-fav" : "";
+  const handTxt = p.position === 1
+    ? (p.throws === "L" ? "LHP" : "RHP")
+    : `${p.bats || "R"}`;
+
+  const minis = [];
+  if (isGhost) {
+    minis.push(`<span class="magnet-mini magnet-mini-pos" title="주 포지션">주:${esc(p.pos_label)}</span>`);
+  }
+  if (p.is_dfa) minis.push(`<span class="magnet-mini magnet-mini-dfa" title="DFA 잔여 ${p.dfa_days_left}일">DFA</span>`);
+  else if (p.is_il60) minis.push(`<span class="magnet-mini magnet-mini-il" title="60일 부상자 명단">IL60</span>`);
+  else if (p.is_il) minis.push(`<span class="magnet-mini magnet-mini-il" title="부상자 명단${p.injury_days_left ? ` (${p.injury_days_left}일)` : ""}">IL</span>`);
+  if (p.is_rule5_eligible && minis.length < 2) {
+    minis.push(`<span class="magnet-mini magnet-mini-r5" title="룰5 드래프트 대상">R5</span>`);
+  } else if (p.is_40man && p.level_code !== "MLB" && minis.length < 2) {
+    minis.push(`<span class="magnet-mini magnet-mini-40" title="40인 로스터 등록">40</span>`);
+  }
+
+  let deltaChip = "";
+  if (p.ovr_delta && p.ovr_delta >= 2) {
+    deltaChip = `<span class="mtag-delta up" title="직전 스냅샷 대비 OVR +${p.ovr_delta}">▲</span>`;
+  } else if (p.ovr_delta && p.ovr_delta <= -2) {
+    deltaChip = `<span class="mtag-delta down" title="직전 스냅샷 대비 OVR ${p.ovr_delta}">▼</span>`;
+  }
+
+  const statTxt = _formatCompactStatText(p);
+  const tipParts = [
+    `${p.is_favorite ? "★ " : ""}${p.name} (${p.raw_name})`,
+    `${p.level_code} · ${p.team_name || ""}`,
+    `${p.pos_label}${p.secondary_positions && p.secondary_positions.length ? ` (${p.secondary_positions.join("/")})` : ""} · ${p.age || "-"}세 · ${p.bats}/${p.throws}`,
+    `OVR ${p.ovr} / POT ${p.pot}`,
+  ];
+  if (statTxt) tipParts.push(statTxt);
+
+  return `
+    <button type="button" class="magnet-tag ${_magnetLevelClass(p.level_code)}${selectedCls}${ghostCls}${favCls}"
+            data-pid="${p.player_id}" title="${esc(tipParts.join(" | "))}">
+      <span class="magnet-left">
+        <span class="magnet-star${p.is_favorite ? " active" : ""}" data-fav-pid="${p.player_id}" title="${p.is_favorite ? "즐겨찾기 해제" : "즐겨찾기 등록"}">${p.is_favorite ? "★" : "☆"}</span>
+        <span class="magnet-lvl ${_levelBadgeClass(p.level_code)}">${esc(p.level_code)}</span>
+        <span class="magnet-hand">${esc(handTxt)}</span>
+        <span class="magnet-name">${esc(p.name)}</span>
+        <span class="magnet-age">${p.age || ""}</span>
+      </span>
+      <span class="magnet-right">
+        ${deltaChip}
+        ${minis.join("")}
+        <span class="magnet-rat">
+          <span class="magnet-rat-v ${_ratingClass(p.ovr)}">${p.ovr || "-"}</span>
+          <span class="magnet-rat-sep">/</span>
+          <span class="magnet-rat-v ${_ratingClass(p.pot)}">${p.pot || "-"}</span>
+        </span>
+      </span>
+    </button>
+  `;
+}
+
+function renderDepthBoard() {
+  const data = state.orgFullData;
+  if (!data || !data.imported) return;
+  const allPlayers = data.players || [];
+
+  // Render Level Multi-Toggle Chips
+  const lvlChipsEl = document.getElementById("boardLevelChips");
+  if (lvlChipsEl) {
+    const counts = data.level_counts || {};
+    const activeSet = state.orgBoardLevels;
+    const chips = [
+      `<button type="button" class="chip ${activeSet.size === 0 ? "active" : ""}" data-blvl="">전체</button>`,
+    ];
+    for (const lvl of LEVEL_ORDER) {
+      const cnt = counts[lvl] || 0;
+      if (cnt === 0) continue;
+      const isActive = activeSet.has(lvl);
+      chips.push(
+        `<button type="button" class="chip ${isActive ? "active" : ""}" data-blvl="${esc(lvl)}">${esc(lvl)}<span class="chip-cnt">${cnt}</span></button>`
+      );
+    }
+    lvlChipsEl.innerHTML = chips.join("");
+    lvlChipsEl.querySelectorAll(".chip").forEach((c) => {
+      c.addEventListener("click", () => {
+        const lv = c.dataset.blvl || "";
+        if (!lv) {
+          state.orgBoardLevels.clear();
+        } else if (state.orgBoardLevels.has(lv)) {
+          state.orgBoardLevels.delete(lv);
+        } else {
+          state.orgBoardLevels.add(lv);
+        }
+        renderDepthBoard();
+      });
+    });
+  }
+
+  // Filter players for board
+  const qNorm = (state.orgBoardQuery || "").trim().toLowerCase();
+  const showMode = state.orgBoardShow || "all";
+  const sortBy = state.orgBoardSort || "depth";
+  const prospectsMode = showMode === "prospects";
+  const favFirst = state.orgBoardFavFirst !== false;
+
+  const filtered = allPlayers.filter((p) => {
+    if (showMode === "favorites" && !p.is_favorite) return false;
+    if (showMode === "prospects" && !p.is_prospect) return false;
+    if (showMode === "40man" && !p.is_40man) return false;
+    if (showMode === "callup" && p.level_code !== "AAA" && p.level_code !== "AA") return false;
+    if (showMode === "mlb_ready" && !["MLB", "AAA", "AA"].includes(p.level_code)) return false;
+    if (state.orgBoardLevels.size > 0 && !state.orgBoardLevels.has(p.level_code)) return false;
+    if (state.orgBoardExcludeIL && p.is_il) return false;
+    if (qNorm) {
+      const hay = `${p.name} ${p.raw_name} ${p.pos_label} ${(p.secondary_positions || []).join(" ")} ${p.level_code}`.toLowerCase();
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+
+  const summaryEl = document.getElementById("boardSummaryMeta");
+  if (summaryEl) {
+    const favCnt = allPlayers.filter((p) => p.is_favorite).length;
+    summaryEl.textContent = `표시 ${filtered.length}명 / 전체 ${allPlayers.length}명${favCnt ? ` · ★${favCnt}` : ""}`;
+  }
+
+  // Group primary positions
+  const primaryMap = {};
+  for (const cfg of BOARD_POS_CONFIG) primaryMap[cfg.key] = [];
+  primaryMap["DH"] = [];
+
+  for (const p of filtered) {
+    const k = _boardPosKey(p);
+    if (!primaryMap[k]) primaryMap[k] = [];
+    primaryMap[k].push(p);
+  }
+
+  // Render each of the 10 field position boxes
+  for (const cfg of BOARD_POS_CONFIG) {
+    const box = document.querySelector(`.depth-pos-box[data-pos-box="${cfg.key}"]`);
+    if (!box) continue;
+
+    const primaries = (primaryMap[cfg.key] || []).slice().sort((a, b) =>
+      _compareBoardPlayers(a, b, sortBy, prospectsMode, favFirst)
+    );
+
+    let ghosts = [];
+    if (state.orgBoardShowSecondary && !cfg.isPitcher) {
+      ghosts = filtered
+        .filter((p) => _boardPosKey(p) !== cfg.key && (p.secondary_positions || []).includes(cfg.key))
+        .sort((a, b) => _compareBoardPlayers(a, b, sortBy, prospectsMode, favFirst));
+    }
+
+    const isThin = !qNorm && showMode === "all" && state.orgBoardLevels.size === 0 && primaries.length <= cfg.thinThreshold;
+    box.classList.toggle("depth-thin", isThin);
+
+    const listParts = [];
+    if (primaries.length) {
+      listParts.push(primaries.map((p) => _renderMagnetTag(p, false)).join(""));
+    } else if (!ghosts.length) {
+      listParts.push(`<div class="depth-pos-empty">해당 선수 없음</div>`);
+    }
+
+    if (ghosts.length) {
+      listParts.push(`<div class="magnet-ghost-divider">부포지션 가능 (${ghosts.length})</div>`);
+      listParts.push(ghosts.map((p) => _renderMagnetTag(p, true)).join(""));
+    }
+
+    box.innerHTML = `
+      <div class="depth-pos-head">
+        <div class="depth-pos-title">
+          <span class="depth-pos-name">${esc(cfg.label)}</span>
+          <span class="depth-pos-code">${esc(cfg.sub)}</span>
+        </div>
+        <div class="depth-pos-meta">
+          ${isThin ? `<span class="depth-thin-badge" title="조직 내 주 포지션 뎁스가 얇습니다">뎁스 주의</span>` : ""}
+          <span class="depth-pos-cnt">${primaries.length}${ghosts.length ? `+${ghosts.length}` : ""}</span>
+        </div>
+      </div>
+      <div class="depth-pos-list">${listParts.join("")}</div>
+    `;
+  }
+
+  // Render optional DH strip if DH primary players exist
+  const dhStrip = document.getElementById("depthDhStrip");
+  if (dhStrip) {
+    const dhs = (primaryMap["DH"] || []).slice().sort((a, b) =>
+      _compareBoardPlayers(a, b, sortBy, prospectsMode, favFirst)
+    );
+    if (dhs.length) {
+      dhStrip.classList.remove("hidden");
+      dhStrip.innerHTML = `
+        <span class="depth-dh-label">지명타자 (DH · ${dhs.length})</span>
+        <div class="depth-dh-items">${dhs.map((p) => _renderMagnetTag(p, false)).join("")}</div>
+      `;
+    } else {
+      dhStrip.classList.add("hidden");
+      dhStrip.innerHTML = "";
+    }
+  }
+
+  // Bind click events on star icons and magnet tags
+  document.querySelectorAll("#subtab-org-board .magnet-star").forEach((starEl) => {
+    starEl.addEventListener("click", (ev) => {
+      const pid = Number(starEl.dataset.favPid);
+      if (pid) toggleOrgFavorite(pid, ev);
+    });
+  });
+  document.querySelectorAll("#subtab-org-board .magnet-tag").forEach((tag) => {
+    tag.addEventListener("click", () => {
+      const pid = Number(tag.dataset.pid);
+      if (pid) openOrgInspector(pid);
+    });
+  });
+
+  // Keep right inspector in sync (show selected player or clean empty prompt)
+  if (state.orgSelectedPlayerId && allPlayers.some((x) => x.player_id === state.orgSelectedPlayerId)) {
+    openOrgInspector(state.orgSelectedPlayerId);
+  } else {
+    renderOrgInspectorEmpty();
+  }
+}
+
+function _renderMiniFieldSvg(primaryPos, secondaryPositions) {
+  const prim = String(primaryPos || "").toUpperCase();
+  const secs = new Set((secondaryPositions || []).map((s) => String(s || "").toUpperCase()));
+  const isPitcherPrim = prim === "SP" || prim === "RP" || prim === "CL" || prim === "P";
+  const isPitcherSec = secs.has("SP") || secs.has("RP") || secs.has("CL") || secs.has("P");
+
+  const nodes = [
+    { key: "LF", label: "LF", x: 34, y: 40 },
+    { key: "CF", label: "CF", x: 90, y: 22 },
+    { key: "RF", label: "RF", x: 146, y: 40 },
+    { key: "3B", label: "3B", x: 44, y: 86 },
+    { key: "SS", label: "SS", x: 67, y: 65 },
+    { key: "2B", label: "2B", x: 113, y: 65 },
+    { key: "1B", label: "1B", x: 136, y: 86 },
+    { key: "P",  label: isPitcherPrim ? prim : "P", x: 90, y: 90 },
+    { key: "C",  label: "C",  x: 90, y: 129 },
+  ];
+
+  const nodeMarkup = nodes.map((n) => {
+    const isPrim = n.key === "P" ? isPitcherPrim : prim === n.key;
+    const isSec = !isPrim && (n.key === "P" ? isPitcherSec : secs.has(n.key));
+    const cls = isPrim ? "mf-node mf-primary" : (isSec ? "mf-node mf-secondary" : "mf-node mf-idle");
+    const r = isPrim ? 12.5 : (isSec ? 10.5 : 8.5);
+    return `
+      <g class="${cls}">
+        ${isPrim ? `<circle class="mf-halo" cx="${n.x}" cy="${n.y}" r="${r + 3.5}" />` : ""}
+        <circle class="mf-dot" cx="${n.x}" cy="${n.y}" r="${r}" />
+        <text class="mf-lbl" x="${n.x}" y="${n.y + 0.5}" text-anchor="middle" dominant-baseline="central">${esc(n.label)}</text>
+      </g>
+    `;
+  }).join("");
+
+  const hasDhPrim = prim === "DH";
+  const hasDhSec = !hasDhPrim && secs.has("DH");
+  const dhMarkup = (hasDhPrim || hasDhSec)
+    ? `<g class="mf-node ${hasDhPrim ? "mf-primary" : "mf-secondary"}">
+         <rect class="mf-dot" x="10" y="119" width="28" height="17" rx="4" />
+         <text class="mf-lbl" x="24" y="128" text-anchor="middle" dominant-baseline="central">DH</text>
+       </g>`
+    : "";
+
+  return `
+    <svg class="insp-mini-field-svg" viewBox="0 0 180 148" aria-label="수비 포지션 도식">
+      <!-- Outfield arc -->
+      <path class="mf-grass" d="M 90 138 L 12 64 A 96 86 0 0 1 168 64 Z" />
+      <!-- Infield diamond -->
+      <polygon class="mf-infield" points="90,54 134,94 90,134 46,94" />
+      <!-- Foul lines -->
+      <line class="mf-line" x1="90" y1="136" x2="14" y2="65" />
+      <line class="mf-line" x1="90" y1="136" x2="166" y2="65" />
+      <!-- Base paths -->
+      <polygon class="mf-basepath" points="90,58 128,94 90,130 52,94" />
+      ${nodeMarkup}
+      ${dhMarkup}
+    </svg>
+  `;
+}
+
+function _renderRatingRingSvg(label, value, delta) {
+  const num = Number(value) || 0;
+  const pct = num > 0 ? Math.max(8, Math.min(100, Math.round(((num - 20) / 60) * 100))) : 0;
+  const radius = 21;
+  const circ = 2 * Math.PI * radius;
+  const dashOffset = circ * (1 - pct / 100);
+  const color = _ratingColor(num);
+  return `
+    <div class="insp-ring-item">
+      <div class="insp-ring-wrap">
+        <svg class="insp-ring-svg" viewBox="0 0 54 54" aria-hidden="true">
+          <circle class="insp-ring-bg" cx="27" cy="27" r="${radius}" />
+          <circle class="insp-ring-fg" cx="27" cy="27" r="${radius}"
+            stroke="${color}"
+            stroke-dasharray="${circ.toFixed(1)}"
+            stroke-dashoffset="${dashOffset.toFixed(1)}" />
+        </svg>
+        <span class="insp-ring-val" style="color:${color};">${num || "-"}</span>
+      </div>
+      <div class="insp-ring-meta">
+        <span class="insp-ring-label">${esc(label)}</span>
+        ${delta ? `<span class="insp-ring-delta">${_formatDeltaHtml(delta)}</span>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderOrgInspectorEmpty() {
+  state.orgSelectedPlayerId = null;
+  const drawer = document.getElementById("orgInspectorDrawer");
+  const lvlEl = document.getElementById("inspLevelBadge");
+  const nameEl = document.getElementById("inspPlayerName");
+  const subEl = document.getElementById("inspPlayerSub");
+  const vitalsEl = document.getElementById("inspPlayerVitals");
+  const bodyEl = document.getElementById("orgInspectorBody");
+  const favBtn = document.getElementById("btnInspFavorite");
+  const closeBtn = document.getElementById("btnCloseInspector");
+  const footEl = document.getElementById("orgInspectorFoot");
+
+  if (drawer) drawer.dataset.level = "";
+  if (lvlEl) { lvlEl.className = "lvl-badge hidden"; lvlEl.textContent = ""; }
+  if (nameEl) nameEl.textContent = "선수 선택";
+  if (subEl) subEl.textContent = "보드에서 선수를 클릭하세요";
+  if (vitalsEl) { vitalsEl.classList.add("hidden"); vitalsEl.innerHTML = ""; }
+  if (favBtn) { favBtn.classList.add("hidden"); favBtn.classList.remove("active"); }
+  if (closeBtn) closeBtn.classList.add("hidden");
+  if (footEl) footEl.classList.add("hidden");
+  if (bodyEl) {
+    bodyEl.innerHTML = `
+      <div class="org-inspector-empty">
+        <div class="org-inspector-empty-field">${_renderMiniFieldSvg("", [])}</div>
+        <div class="org-inspector-empty-title">선수를 선택하면 상세 카드가 표시됩니다</div>
+        <div class="org-inspector-empty-desc">
+          좌측 보드에서 선수를 클릭하면<br/>
+          <b>수비 포지션 도식 · OVR/POT</b>, <b>시즌 성적</b>,<br/>
+          <b>로스터 상태 · 계약 · 옵션</b>을 한눈에 볼 수 있습니다.
+        </div>
+      </div>
+    `;
+  }
+  document.querySelectorAll("#subtab-org-board .magnet-tag.selected").forEach((el) => {
+    el.classList.remove("selected");
+  });
+}
+
+function openOrgInspector(playerId) {
+  const data = state.orgFullData;
+  if (!data || !data.players) return;
+  const p = data.players.find((x) => x.player_id === playerId);
+  if (!p) {
+    renderOrgInspectorEmpty();
+    return;
+  }
+
+  state.orgSelectedPlayerId = playerId;
+
+  // Highlight selected magnet tags on field
+  document.querySelectorAll("#subtab-org-board .magnet-tag").forEach((el) => {
+    el.classList.toggle("selected", Number(el.dataset.pid) === playerId);
+  });
+
+  const drawer = document.getElementById("orgInspectorDrawer");
+  const lvlEl = document.getElementById("inspLevelBadge");
+  const nameEl = document.getElementById("inspPlayerName");
+  const subEl = document.getElementById("inspPlayerSub");
+  const vitalsEl = document.getElementById("inspPlayerVitals");
+  const bodyEl = document.getElementById("orgInspectorBody");
+  const favBtn = document.getElementById("btnInspFavorite");
+  const closeBtn = document.getElementById("btnCloseInspector");
+  const footEl = document.getElementById("orgInspectorFoot");
+  const openDbBtn = document.getElementById("btnInspOpenPlayerDb");
+
+  if (!drawer || !bodyEl) return;
+  drawer.dataset.level = p.level_code || "";
+  if (favBtn) {
+    favBtn.classList.remove("hidden");
+    favBtn.classList.toggle("active", !!p.is_favorite);
+    favBtn.textContent = p.is_favorite ? "★" : "☆";
+    favBtn.title = p.is_favorite ? "즐겨찾기 해제" : "즐겨찾기 등록 (목록 상단 우선 표시)";
+    favBtn.onclick = (ev) => toggleOrgFavorite(p.player_id, ev);
+  }
+  if (closeBtn) closeBtn.classList.remove("hidden");
+  if (footEl) footEl.classList.remove("hidden");
+
+  if (lvlEl) {
+    lvlEl.className = `lvl-badge ${_levelBadgeClass(p.level_code)}`;
+    lvlEl.textContent = p.level_code || "-";
+  }
+  if (nameEl) nameEl.textContent = p.name;
+  if (subEl) {
+    const rawPart = p.raw_name && p.raw_name !== p.name ? `${p.raw_name} · ` : "";
+    subEl.textContent = `${rawPart}#${p.player_id}`;
+  }
+  if (vitalsEl) {
+    vitalsEl.classList.remove("hidden");
+    vitalsEl.innerHTML = `
+      <span>${esc(p.team_name || p.team_abbr || "-")}</span>
+      <span class="insp-dot">·</span>
+      <span>${p.age || "-"}세</span>
+      <span class="insp-dot">·</span>
+      <span>${esc(p.bats)}/${esc(p.throws)}</span>
+    `;
+  }
+
+  const statusTags = [];
+  if (p.is_dfa) statusTags.push(`<span class="ostag ostag-dfa">DFA ${p.dfa_days_left}일</span>`);
+  if (p.is_waivers) statusTags.push(`<span class="ostag ostag-wav">웨이버 ${p.waivers_days_left}일</span>`);
+  if (p.is_il60) statusTags.push(`<span class="ostag ostag-il">IL-60${p.injury_days_left ? ` (${p.injury_days_left}일)` : ""}</span>`);
+  else if (p.is_il) statusTags.push(`<span class="ostag ostag-il">IL${p.injury_days_left ? ` (${p.injury_days_left}일)` : ""}</span>`);
+  if (p.is_active && p.level_code === "MLB") statusTags.push(`<span class="ostag ostag-act">MLB 액티브</span>`);
+  if (p.is_40man) statusTags.push(`<span class="ostag ostag-40">40인</span>`);
+  if (p.is_prospect) statusTags.push(`<span class="ostag ostag-act">유망주</span>`);
+  if (p.is_rule5_eligible) statusTags.push(`<span class="ostag ostag-r5">룰5 대상</span>`);
+  else if (!p.is_40man && p.rule5_years_protected > 0) {
+    statusTags.push(`<span class="ostag ostag-40">룰5 보호 ${p.rule5_years_protected}년</span>`);
+  }
+
+  // Season stat scorecard ribbon
+  const st = p.season_stat;
+  let statHtml = "";
+  if (st) {
+    const srcLbl = st.source === "live_boxscore" ? "실시간" : "CSV";
+    if (st.stat_type === "pitching") {
+      const eraVal = Number(st.era);
+      const eraColor = eraVal <= 3.20 ? "var(--green)" : (eraVal <= 4.20 ? "var(--text)" : "var(--red)");
+      statHtml = `
+        <div class="insp-block">
+          <div class="insp-block-head">
+            <span>${st.season_year} ${esc(st.level_code)} 성적</span>
+            <span class="insp-block-meta">${st.g}G (${st.gs}GS) · ${srcLbl}</span>
+          </div>
+          <div class="insp-scorecard">
+            <div class="insp-hero-stat">
+              <span class="insp-hero-k">ERA</span>
+              <span class="insp-hero-v" style="color:${eraColor};">${eraVal.toFixed(2)}</span>
+            </div>
+            <div class="insp-sub-stats">
+              <div class="insp-mini-stat"><span>W-L</span><b>${st.w}-${st.l}</b></div>
+              <div class="insp-mini-stat"><span>IP</span><b>${st.ip_display}</b></div>
+              <div class="insp-mini-stat"><span>WHIP</span><b>${Number(st.whip).toFixed(2)}</b></div>
+            </div>
+          </div>
+          <div class="insp-stat-foot">
+            ${st.sv ? `${st.sv}SV · ` : ""}${st.hld ? `${st.hld}HLD · ` : ""}K/9 ${Number(st.k9).toFixed(1)} · BB/9 ${Number(st.bb9).toFixed(1)} · ${st.k}K / ${st.bb}BB
+          </div>
+        </div>
+      `;
+    } else {
+      const opsVal = Number(st.ops);
+      const opsColor = opsVal >= 0.820 ? "var(--green)" : (opsVal >= 0.700 ? "var(--text)" : "var(--red)");
+      statHtml = `
+        <div class="insp-block">
+          <div class="insp-block-head">
+            <span>${st.season_year} ${esc(st.level_code)} 성적</span>
+            <span class="insp-block-meta">${st.g}G · ${st.pa}PA · ${srcLbl}</span>
+          </div>
+          <div class="insp-scorecard">
+            <div class="insp-hero-stat">
+              <span class="insp-hero-k">OPS</span>
+              <span class="insp-hero-v" style="color:${opsColor};">${_formatAvg3(opsVal)}</span>
+            </div>
+            <div class="insp-sub-stats">
+              <div class="insp-mini-stat"><span>AVG</span><b>${_formatAvg3(st.avg)}</b></div>
+              <div class="insp-mini-stat"><span>OBP</span><b>${_formatAvg3(st.obp)}</b></div>
+              <div class="insp-mini-stat"><span>SLG</span><b>${_formatAvg3(st.slg)}</b></div>
+            </div>
+          </div>
+          <div class="insp-stat-foot">
+            ${st.hr}HR · ${st.rbi}RBI · ${st.r}R · ${st.sb}SB · ${st.bb}BB / ${st.k}K
+          </div>
+        </div>
+      `;
+    }
+  } else {
+    statHtml = `
+      <div class="insp-block">
+        <div class="insp-block-head"><span>최근 시즌 성적</span></div>
+        <div class="insp-stat-empty">출전 기록 없음</div>
+      </div>
+    `;
+  }
+
+  // Option dots visual (3 dots for 40-man/MLB)
+  const on40 = Boolean(p.is_40man || p.level_code === "MLB");
+  const optsLeft = Math.max(0, Math.min(3, Number(p.options_left || 0)));
+  let optVisual = `<span class="insp-opt-minor">마이너 미사용</span>`;
+  if (on40) {
+    const dots = [0, 1, 2].map((i) => `<span class="insp-opt-dot ${i < optsLeft ? "filled" : ""}"></span>`).join("");
+    optVisual = `<span class="insp-opt-dots" title="잔여 옵션 ${optsLeft}/3">${dots}</span><span class="insp-opt-num ${optsLeft === 0 ? "warn" : ""}">${optsLeft}/3</span>`;
+  }
+
+  // FA control bar (0-6 years)
+  const faYrs = Math.max(0, Number(p.fa_years_left || 0));
+  const faPct = Math.min(100, Math.round((Math.min(6, faYrs) / 6) * 100));
+  const faLabel = faYrs === 0
+    ? `<span class="insp-fa-warn">시즌 후 FA</span>`
+    : `<span>${faYrs}년 남음</span>`;
+
+  const salText = _formatSalary(p.contract_salary, p.is_major_contract);
+  const contractText = p.contract_years > 0
+    ? `${p.contract_current_year || 1}/${p.contract_years}년차`
+    : (p.is_major_contract ? "단년/중재" : "마이너 계약");
+  const mlbSvcText = p.mlb_service_years > 0 || p.mlb_service_days > 0
+    ? `${p.mlb_service_years}년 ${p.mlb_service_days % 172}일`
+    : "미데뷔";
+  const draftText = p.draft_year
+    ? `${p.draft_year} R${p.draft_round || "-"}${p.draft_pick ? ` (#${p.draft_pick})` : ""}`
+    : "국제 / 비드래프트";
+
+  const secList = (p.secondary_positions || []).length
+    ? p.secondary_positions.join(", ")
+    : "없음";
+
+  bodyEl.innerHTML = `
+    <div class="insp-graphic-hero">
+      <div class="insp-field-card">
+        ${_renderMiniFieldSvg(p.pos_label, p.secondary_positions)}
+        <div class="insp-field-legend">
+          <span class="mf-leg"><i class="mf-leg-dot prim"></i>주 ${esc(p.pos_label)}</span>
+          <span class="mf-leg"><i class="mf-leg-dot sec"></i>부 ${esc(secList)}</span>
+        </div>
+      </div>
+      <div class="insp-rings-col">
+        ${_renderRatingRingSvg("OVR", p.ovr, p.ovr_delta)}
+        ${_renderRatingRingSvg("POT", p.pot, p.pot_delta)}
+      </div>
+    </div>
+
+    ${statHtml}
+
+    <div class="insp-block">
+      <div class="insp-block-head"><span>로스터 · 계약 현황</span></div>
+      ${statusTags.length ? `<div class="org-status-tags insp-status-row">${statusTags.join("")}</div>` : ""}
+
+      <div class="insp-control-strip">
+        <div class="insp-control-cell">
+          <span class="insp-control-k">잔여 옵션</span>
+          <div class="insp-control-v">${optVisual}</div>
+        </div>
+        <div class="insp-control-cell">
+          <div class="insp-control-top">
+            <span class="insp-control-k">FA 제어권</span>
+            <span class="insp-control-fa">${faLabel}</span>
+          </div>
+          <div class="insp-fa-track"><div class="insp-fa-fill ${faYrs === 0 ? "warn" : ""}" style="width:${faPct}%;"></div></div>
+        </div>
+      </div>
+
+      <div class="insp-ledger">
+        <div class="insp-ledger-row">
+          <span class="insp-ledger-k">연봉 · 계약</span>
+          <span class="insp-ledger-v">${esc(salText)} <span class="insp-ledger-dim">(${esc(contractText)})</span></span>
+        </div>
+        <div class="insp-ledger-row">
+          <span class="insp-ledger-k">서비스타임</span>
+          <span class="insp-ledger-v">${esc(mlbSvcText)} <span class="insp-ledger-dim">· 프로 ${p.pro_service_years || 0}년</span></span>
+        </div>
+        <div class="insp-ledger-row">
+          <span class="insp-ledger-k">드래프트</span>
+          <span class="insp-ledger-v">${esc(draftText)}</span>
+        </div>
+      </div>
+    </div>
+  `;
+
+  if (openDbBtn) {
+    openDbBtn.onclick = () => openPlayer(p.player_id);
+  }
+}
+
+function closeOrgInspector() {
+  renderOrgInspectorEmpty();
+}
+
+function _renderAffiliateCardsInto(stripEl, data, currentLevel, onSelect) {
+  if (!stripEl) return;
+  const totalOrg = data.total_org_players || 0;
+  const cards = [];
+  cards.push(`
+    <button type="button" class="org-aff-card ${currentLevel === "" ? "active" : ""}" data-lvl="">
+      <div class="org-aff-top">
+        <span class="lvl-badge lvl-ALL">전체</span>
+        <span class="org-aff-cnt">${totalOrg}</span>
+      </div>
+      <div class="org-aff-name">조직 전체 (MLB+마이너)</div>
+    </button>
+  `);
+  for (const a of (data.affiliates || [])) {
+    const activeCls = currentLevel === a.level_code ? "active" : "";
+    cards.push(`
+      <button type="button" class="org-aff-card ${activeCls}" data-lvl="${esc(a.level_code)}" title="${esc(a.team_name)} (${esc(a.league_name)})">
+        <div class="org-aff-top">
+          <span class="lvl-badge ${_levelBadgeClass(a.level_code)}">${esc(a.level_code)}</span>
+          <span class="org-aff-cnt">${a.player_count}</span>
+        </div>
+        <div class="org-aff-name">${esc(a.team_name)}</div>
+      </button>
+    `);
+  }
+  const intCnt = (data.level_counts && data.level_counts["INT"]) || 0;
+  const hasIntAff = (data.affiliates || []).some((a) => a.level_code === "INT");
+  if (intCnt > 0 && !hasIntAff) {
+    cards.push(`
+      <button type="button" class="org-aff-card ${currentLevel === "INT" ? "active" : ""}" data-lvl="INT">
+        <div class="org-aff-top">
+          <span class="lvl-badge lvl-INT">INT</span>
+          <span class="org-aff-cnt">${intCnt}</span>
+        </div>
+        <div class="org-aff-name">국제 콤플렉스</div>
+      </button>
+    `);
+  }
+  stripEl.innerHTML = cards.join("");
+  stripEl.querySelectorAll(".org-aff-card").forEach((btn) => {
+    btn.addEventListener("click", () => onSelect(btn.dataset.lvl || ""));
+  });
+}
+
+const POS_FILTER_LABELS = {
+  "": "전체 포지션",
+  BAT: "모든 타자",
+  PIT: "모든 투수",
+  IF: "모든 내야수",
+  OF: "모든 외야수",
+  SP: "SP",
+  RP: "RP",
+  CL: "CL",
+  C: "C",
+  "1B": "1B",
+  "2B": "2B",
+  "3B": "3B",
+  SS: "SS",
+  LF: "LF",
+  CF: "CF",
+  RF: "RF",
+  DH: "DH",
+};
+const _INFIELD_POS_SET = new Set(["1B", "2B", "3B", "SS"]);
+const _OUTFIELD_POS_SET = new Set(["LF", "CF", "RF"]);
+const _PITCHER_FILTER_SET = new Set(["PIT", "SP", "RP", "CL"]);
+const _BATTER_FILTER_SET = new Set(["BAT", "IF", "OF", "C", "1B", "2B", "3B", "SS", "LF", "CF", "RF", "DH"]);
+
+function _matchesPositionFilter(p, posFilter) {
+  const f = (posFilter || "").toUpperCase();
+  if (!f) return true;
+  const lbl = (p.pos_label || "").toUpperCase();
+  const isPit = p.position === 1 || lbl === "SP" || lbl === "RP" || lbl === "CL" || lbl === "P";
+  if (f === "PIT") return isPit;
+  if (f === "BAT") return !isPit;
+  if (f === "IF") return _INFIELD_POS_SET.has(lbl);
+  if (f === "OF") return _OUTFIELD_POS_SET.has(lbl);
+  return lbl === f;
+}
+
+function renderOrgRosterTable() {
+  const data = state.orgFullData;
+  if (!data || !data.imported) return;
+
+  const stripEl = document.getElementById("orgAffiliateStrip");
+  const emptyEl = document.getElementById("orgRosterEmpty");
+  const wrapEl = document.getElementById("orgRosterTableWrap");
+  const thead = document.getElementById("orgRosterHead");
+  const tbody = document.getElementById("orgRosterBody");
+  const countMeta = document.getElementById("orgRosterCountMeta");
+  const panelTitle = document.getElementById("orgRosterPanelTitle");
+  const modeBadge = document.getElementById("orgStatsModeBadge");
+  const totalOrg = data.total_org_players || 0;
+  const fs = data.farm_summary || {};
+
+  if (modeBadge) {
+    if (fs.minor_stats_mode === "live_boxscore") {
+      modeBadge.className = "tag tag-green";
+      modeBadge.textContent = `성적: 실시간 박스스코어 (마이너 ${fs.live_minor_games_count || 0}G)`;
+    } else {
+      modeBadge.className = "tag tag-neutral";
+      modeBadge.textContent = "성적: CSV 스탯";
+    }
+  }
+
+  _renderAffiliateCardsInto(stripEl, data, state.orgLevel, (lvl) => {
+    state.orgLevel = lvl;
+    renderOrgRosterTable();
+  });
+
+  // Sync active role chip UI
+  const roleMode = state.orgStatRole || "bat";
+  document.querySelectorAll("#orgStatRoleChips .chip").forEach((c) => {
+    c.classList.toggle("active", c.dataset.role === roleMode);
+  });
+
+  // Client-side filter for Full Roster Stats Table (instant 0ms)
+  const lvlNorm = (state.orgLevel || "").toUpperCase();
+  const posNorm = (state.orgPos || "").toUpperCase();
+  const qNorm = (state.orgQuery || "").trim().toLowerCase();
+
+  const players = (data.players || []).filter((p) => {
+    if (lvlNorm && p.level_code.toUpperCase() !== lvlNorm) return false;
+    if (roleMode === "bat" && p.position === 1) return false;
+    if (roleMode === "pit" && p.position !== 1) return false;
+    if (posNorm && !_matchesPositionFilter(p, posNorm)) return false;
+    if (state.orgOnly40Man && !p.is_40man) return false;
+    if (state.orgOnlyProspects && !p.is_prospect) return false;
+    if (state.orgExcludeIL && p.is_il) return false;
+    if (qNorm) {
+      const hay = `${p.name} ${p.raw_name} ${p.pos_label} ${(p.secondary_positions || []).join(" ")}`.toLowerCase();
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+  if (state.orgBoardFavFirst !== false) {
+    players.sort((a, b) => (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0));
+  }
+
+  if (panelTitle) {
+    const roleLabel = roleMode === "bat" ? "타자 스탯" : roleMode === "pit" ? "투수 스탯" : "전체 성적 요약";
+    const lvlTxt = state.orgLevel ? `${state.orgLevel} · ` : "";
+    const posTxt = posNorm ? ` (${POS_FILTER_LABELS[posNorm] || posNorm})` : "";
+    panelTitle.textContent = `${lvlTxt}${roleLabel}${posTxt}`;
+  }
+  if (countMeta) {
+    countMeta.textContent = `표시 ${players.length}명 / 조직 전체 ${totalOrg}명`;
+  }
+
+  if (!players.length) {
+    if (wrapEl) wrapEl.style.display = "none";
+    if (emptyEl) {
+      emptyEl.style.display = "block";
+      emptyEl.innerHTML = "선택한 필터 조건에 해당하는 선수가 없습니다.";
+    }
+    return;
+  }
+
+  if (emptyEl) emptyEl.style.display = "none";
+  if (wrapEl) wrapEl.style.display = "block";
+
+  if (thead) {
+    if (roleMode === "bat") {
+      thead.innerHTML = `
+        <tr>
+          <th style="width:54px;">레벨</th>
+          <th style="width:140px;">소속팀</th>
+          <th style="width:46px;">포지션</th>
+          <th style="min-width:132px;">선수명</th>
+          <th style="width:40px; text-align:right;">나이</th>
+          <th style="width:46px; text-align:center;">투타</th>
+          <th style="width:88px; text-align:center;">OVR/POT</th>
+          <th style="width:48px; text-align:center;">시즌</th>
+          <th class="num" style="width:42px;">G</th>
+          <th class="num" style="width:48px;">PA</th>
+          <th class="num" style="width:54px;">AVG</th>
+          <th class="num" style="width:54px;">OBP</th>
+          <th class="num" style="width:54px;">SLG</th>
+          <th class="num" style="width:56px;">OPS</th>
+          <th class="num" style="width:44px;">HR</th>
+          <th class="num" style="width:44px;">RBI</th>
+          <th class="num" style="width:42px;">SB</th>
+          <th class="num" style="width:50px;">WAR</th>
+        </tr>`;
+    } else if (roleMode === "pit") {
+      thead.innerHTML = `
+        <tr>
+          <th style="width:54px;">레벨</th>
+          <th style="width:140px;">소속팀</th>
+          <th style="width:46px;">포지션</th>
+          <th style="min-width:132px;">선수명</th>
+          <th style="width:40px; text-align:right;">나이</th>
+          <th style="width:46px; text-align:center;">투타</th>
+          <th style="width:88px; text-align:center;">OVR/POT</th>
+          <th style="width:48px; text-align:center;">시즌</th>
+          <th class="num" style="width:42px;">G</th>
+          <th class="num" style="width:42px;">GS</th>
+          <th class="num" style="width:54px;">IP</th>
+          <th style="width:54px; text-align:center;">W-L</th>
+          <th class="num" style="width:42px;">SV</th>
+          <th class="num" style="width:54px;">ERA</th>
+          <th class="num" style="width:54px;">WHIP</th>
+          <th class="num" style="width:50px;">K/9</th>
+          <th class="num" style="width:50px;">BB/9</th>
+          <th class="num" style="width:50px;">WAR</th>
+        </tr>`;
+    } else {
+      thead.innerHTML = `
+        <tr>
+          <th style="width:54px;">레벨</th>
+          <th style="width:144px;">소속팀</th>
+          <th style="width:46px;">포지션</th>
+          <th style="min-width:136px;">선수명</th>
+          <th style="width:42px; text-align:right;">나이</th>
+          <th style="width:48px; text-align:center;">투타</th>
+          <th style="width:88px; text-align:center;">OVR/POT</th>
+          <th style="width:50px; text-align:center;">시즌</th>
+          <th class="num" style="width:44px;">G</th>
+          <th class="num" style="width:62px;">PA / IP</th>
+          <th style="min-width:138px;">주요 성적 (슬래시 / W-L·WHIP)</th>
+          <th class="num" style="width:68px;">OPS / ERA</th>
+          <th class="num" style="width:64px;">HR / K</th>
+          <th class="num" style="width:52px;">WAR</th>
+        </tr>`;
+    }
+  }
+
+  tbody.innerHTML = players.map((p) => {
+    const secTip = (p.secondary_positions && p.secondary_positions.length)
+      ? `부포지션: ${p.secondary_positions.join("/")}`
+      : p.pos_label;
+    const st = p.season_stat;
+    const yrTxt = st && st.season_year
+      ? `${st.source === "live_boxscore" ? '<span class="stat-inline-live" title="실시간 박스스코어"></span>' : ""}'${String(st.season_year).slice(-2)}`
+      : `<span class="muted">-</span>`;
+    const warTxt = (st && st.war !== null && st.war !== undefined)
+      ? Number(st.war).toFixed(1)
+      : `<span class="muted">-</span>`;
+
+    const baseCols = `
+      <td><span class="lvl-badge ${_levelBadgeClass(p.level_code)}">${esc(p.level_code)}</span></td>
+      <td class="muted" style="font-size:11.5px; max-width:144px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(p.team_name || "")}">${esc(p.team_name || p.team_abbr || "-")}</td>
+      <td title="${esc(secTip)}"><span class="pos-main">${esc(p.pos_label)}</span></td>
+      <td>
+        <button type="button" class="tbl-fav-btn${p.is_favorite ? " active" : ""}" onclick="toggleOrgFavorite(${p.player_id}, event)" title="${p.is_favorite ? "즐겨찾기 해제" : "즐겨찾기 등록"}">${p.is_favorite ? "★" : "☆"}</button>
+        <a href="#" class="player-link" onclick="event.preventDefault(); openPlayer(${p.player_id});">${esc(p.name)}</a>
+      </td>
+      <td class="num">${p.age || "-"}</td>
+      <td style="text-align:center; font-family:var(--mono); font-size:11px;">${esc(p.bats)}/${esc(p.throws)}</td>
+      <td style="text-align:center;">
+        <span class="rat-pair">
+          <span class="rat-pill ${_ratingClass(p.ovr)}">${p.ovr || "-"}</span>
+          <span class="rat-sep">/</span>
+          <span class="rat-pill ${_ratingClass(p.pot)}">${p.pot || "-"}</span>
+        </span>
+      </td>
+      <td style="text-align:center; font-family:var(--mono); font-size:11px;" class="muted">${yrTxt}</td>
+    `;
+
+    if (roleMode === "bat") {
+      if (!st || st.stat_type !== "batting") {
+        return `<tr>${baseCols}<td colspan="10" class="muted" style="text-align:center; font-size:11px;">기록 없음</td></tr>`;
+      }
+      return `
+        <tr>
+          ${baseCols}
+          <td class="num mono">${st.g}</td>
+          <td class="num mono">${st.pa}</td>
+          <td class="num mono">${_formatAvg3(st.avg)}</td>
+          <td class="num mono">${_formatAvg3(st.obp)}</td>
+          <td class="num mono">${_formatAvg3(st.slg)}</td>
+          <td class="num mono" style="font-weight:700;">${_formatAvg3(st.ops)}</td>
+          <td class="num mono">${st.hr}</td>
+          <td class="num mono">${st.rbi}</td>
+          <td class="num mono">${st.sb}</td>
+          <td class="num mono">${warTxt}</td>
+        </tr>`;
+    }
+
+    if (roleMode === "pit") {
+      if (!st || st.stat_type !== "pitching") {
+        return `<tr>${baseCols}<td colspan="10" class="muted" style="text-align:center; font-size:11px;">기록 없음</td></tr>`;
+      }
+      return `
+        <tr>
+          ${baseCols}
+          <td class="num mono">${st.g}</td>
+          <td class="num mono">${st.gs}</td>
+          <td class="num mono">${esc(st.ip_display)}</td>
+          <td style="text-align:center;" class="mono">${st.w}-${st.l}</td>
+          <td class="num mono">${st.sv}</td>
+          <td class="num mono" style="font-weight:700;">${Number(st.era).toFixed(2)}</td>
+          <td class="num mono">${Number(st.whip).toFixed(2)}</td>
+          <td class="num mono">${Number(st.k9).toFixed(1)}</td>
+          <td class="num mono">${Number(st.bb9).toFixed(1)}</td>
+          <td class="num mono">${warTxt}</td>
+        </tr>`;
+    }
+
+    // Mixed summary mode ("all")
+    if (!st) {
+      return `<tr>${baseCols}<td colspan="6" class="muted" style="text-align:center; font-size:11px;">기록 없음</td></tr>`;
+    }
+    if (st.stat_type === "pitching") {
+      return `
+        <tr>
+          ${baseCols}
+          <td class="num mono">${st.g}</td>
+          <td class="num mono">${esc(st.ip_display)} IP</td>
+          <td class="mono" style="font-size:11.5px;">${st.w}-${st.l}${st.sv ? ` · ${st.sv}SV` : ""} · WHIP ${Number(st.whip).toFixed(2)}</td>
+          <td class="num mono" style="font-weight:700;">${Number(st.era).toFixed(2)}</td>
+          <td class="num mono">${st.k}K</td>
+          <td class="num mono">${warTxt}</td>
+        </tr>`;
+    }
+    return `
+      <tr>
+        ${baseCols}
+        <td class="num mono">${st.g}</td>
+        <td class="num mono">${st.pa} PA</td>
+        <td class="mono" style="font-size:11.5px;">${_formatAvg3(st.avg)} / ${_formatAvg3(st.obp)} / ${_formatAvg3(st.slg)}</td>
+        <td class="num mono" style="font-weight:700;">${_formatAvg3(st.ops)}</td>
+        <td class="num mono">${st.hr}HR</td>
+        <td class="num mono">${warTxt}</td>
+      </tr>`;
+  }).join("");
+}
+
+function renderOrgContractsTable() {
+  const data = state.orgFullData;
+  if (!data || !data.imported) return;
+
+  const stripEl = document.getElementById("orgContractAffiliateStrip");
+  const emptyEl = document.getElementById("orgContractsEmpty");
+  const wrapEl = document.getElementById("orgContractsTableWrap");
+  const tbody = document.getElementById("orgContractsBody");
+  const countMeta = document.getElementById("orgContractsCountMeta");
+  const panelTitle = document.getElementById("orgContractsPanelTitle");
+  const allPlayers = data.players || [];
+
+  _renderAffiliateCardsInto(stripEl, data, state.orgContractLevel, (lvl) => {
+    state.orgContractLevel = lvl;
+    renderOrgContractsTable();
+  });
+
+  const lvlNorm = (state.orgContractLevel || "").toUpperCase();
+  const posNorm = (state.orgContractPos || "").toUpperCase();
+  const levelPool = allPlayers.filter((p) => {
+    if (lvlNorm && p.level_code.toUpperCase() !== lvlNorm) return false;
+    if (posNorm && !_matchesPositionFilter(p, posNorm)) return false;
+    return true;
+  });
+
+  // Update chip counts for current level pool
+  const chipCounts = {
+    all: levelPool.length,
+    rule5: levelPool.filter((p) => p.is_rule5_eligible).length,
+    fa_mlb: levelPool.filter((p) => p.is_major_contract && p.fa_years_left === 0).length,
+    fa_minor: levelPool.filter((p) => !p.is_major_contract && p.fa_years_left === 0).length,
+    no_options: levelPool.filter((p) => p.is_40man && p.options_left === 0).length,
+    dfa_waivers: levelPool.filter((p) => p.is_dfa || p.is_waivers).length,
+    "40man": levelPool.filter((p) => p.is_40man).length,
+    il: levelPool.filter((p) => p.is_il).length,
+  };
+  const chipLabels = {
+    all: "전체",
+    rule5: "룰5 대상",
+    fa_mlb: "시즌 후 FA (MLB)",
+    fa_minor: "마이너 FA 예정",
+    no_options: "옵션 소진 (0)",
+    dfa_waivers: "DFA · 웨이버",
+    "40man": "40인 로스터",
+    il: "부상자 (IL)",
+  };
+  document.querySelectorAll("#orgContractFilterChips .chip").forEach((c) => {
+    const key = c.dataset.cfilter || "all";
+    const cnt = chipCounts[key] ?? 0;
+    c.innerHTML = `${esc(chipLabels[key] || key)} <span class="chip-cnt">${cnt}</span>`;
+    c.classList.toggle("active", (state.orgContractFilter || "all") === key);
+  });
+
+  const cFilter = state.orgContractFilter || "all";
+  const qNorm = (state.orgContractQuery || "").trim().toLowerCase();
+
+  const players = levelPool.filter((p) => {
+    if (cFilter === "rule5" && !p.is_rule5_eligible) return false;
+    if (cFilter === "fa_mlb" && !(p.is_major_contract && p.fa_years_left === 0)) return false;
+    if (cFilter === "fa_minor" && !(!p.is_major_contract && p.fa_years_left === 0)) return false;
+    if (cFilter === "no_options" && !(p.is_40man && p.options_left === 0)) return false;
+    if (cFilter === "dfa_waivers" && !(p.is_dfa || p.is_waivers)) return false;
+    if (cFilter === "40man" && !p.is_40man) return false;
+    if (cFilter === "il" && !p.is_il) return false;
+    if (qNorm) {
+      const hay = `${p.name} ${p.raw_name} ${p.pos_label} ${p.team_name || ""}`.toLowerCase();
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+  if (state.orgBoardFavFirst !== false) {
+    players.sort((a, b) => (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0));
+  }
+
+  if (panelTitle) {
+    const lvlTxt = state.orgContractLevel ? `${state.orgContractLevel} · ` : "";
+    const posTxt = posNorm ? ` (${POS_FILTER_LABELS[posNorm] || posNorm})` : "";
+    panelTitle.textContent = `${lvlTxt}${chipLabels[cFilter] || "계약 · 로스터 관리"}${posTxt}`;
+  }
+  if (countMeta) {
+    countMeta.textContent = `표시 ${players.length}명 / 조직 전체 ${allPlayers.length}명`;
+  }
+
+  if (!players.length) {
+    if (wrapEl) wrapEl.style.display = "none";
+    if (emptyEl) {
+      emptyEl.style.display = "block";
+      emptyEl.innerHTML = "선택한 조건에 해당하는 선수가 없습니다.";
+    }
+    return;
+  }
+
+  if (emptyEl) emptyEl.style.display = "none";
+  if (wrapEl) wrapEl.style.display = "block";
+
+  tbody.innerHTML = players.map((p) => {
+    const tags = [];
+    if (p.is_dfa) tags.push(`<span class="ostag ostag-dfa">DFA ${p.dfa_days_left}일</span>`);
+    if (p.is_waivers) tags.push(`<span class="ostag ostag-wav">웨이버 ${p.waivers_days_left}일</span>`);
+    if (p.is_il60) tags.push(`<span class="ostag ostag-il">IL-60${p.injury_days_left ? ` (${p.injury_days_left}일)` : ""}</span>`);
+    else if (p.is_il) tags.push(`<span class="ostag ostag-il">IL${p.injury_days_left ? ` (${p.injury_days_left}일)` : ""}</span>`);
+    if (p.is_active && p.level_code === "MLB") tags.push(`<span class="ostag ostag-act">MLB 액티브</span>`);
+    if (p.is_40man) tags.push(`<span class="ostag ostag-40">40인</span>`);
+    if (p.is_rule5_eligible) tags.push(`<span class="ostag ostag-r5">R5 대상</span>`);
+
+    const optHtml = (p.is_40man || p.level_code === "MLB")
+      ? (p.options_left === 0
+        ? `<span style="color:var(--red); font-weight:700;">0 (소진)</span>`
+        : `${p.options_left} / 3`)
+      : `<span class="muted">-</span>`;
+
+    const r5Html = p.is_40man
+      ? `<span class="muted">40인 보호</span>`
+      : p.is_rule5_eligible
+        ? `<span style="color:#f59e0b; font-weight:700;">노출 (R5)</span>`
+        : p.rule5_years_protected > 0
+          ? `${p.rule5_years_protected}년 남음`
+          : `<span class="muted">-</span>`;
+
+    let faHtml = `${p.fa_years_left}년`;
+    if (p.fa_years_left === 0) {
+      faHtml = p.is_major_contract
+        ? `<span style="color:var(--red); font-weight:700;">MLB FA</span>`
+        : `<span style="color:#f59e0b; font-weight:700;">마이너 FA</span>`;
+    }
+
+    const salText = _formatSalary(p.contract_salary, p.is_major_contract);
+    const svcText = p.mlb_service_years > 0 || p.mlb_service_days > 0
+      ? `MLB ${p.mlb_service_years}년 ${p.mlb_service_days % 172}일`
+      : `프로 ${p.pro_service_years || 0}년`;
+
+    return `
+      <tr>
+        <td><span class="lvl-badge ${_levelBadgeClass(p.level_code)}">${esc(p.level_code)}</span></td>
+        <td class="muted" style="font-size:11.5px; max-width:148px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(p.team_name || "")}">${esc(p.team_name || p.team_abbr || "-")}</td>
+        <td><span class="pos-main">${esc(p.pos_label)}</span></td>
+        <td>
+          <button type="button" class="tbl-fav-btn${p.is_favorite ? " active" : ""}" onclick="toggleOrgFavorite(${p.player_id}, event)" title="${p.is_favorite ? "즐겨찾기 해제" : "즐겨찾기 등록"}">${p.is_favorite ? "★" : "☆"}</button>
+          <a href="#" class="player-link" onclick="event.preventDefault(); openPlayer(${p.player_id});">${esc(p.name)}</a>
+        </td>
+        <td class="num">${p.age || "-"}</td>
+        <td style="text-align:center;">
+          <span class="rat-pair">
+            <span class="rat-pill ${_ratingClass(p.ovr)}">${p.ovr || "-"}</span>
+            <span class="rat-sep">/</span>
+            <span class="rat-pill ${_ratingClass(p.pot)}">${p.pot || "-"}</span>
+          </span>
+        </td>
+        <td><div class="org-status-tags">${tags.join("") || '<span class="muted">-</span>'}</div></td>
+        <td style="text-align:center; font-family:var(--mono); font-size:11.5px;">${optHtml}</td>
+        <td style="text-align:center; font-family:var(--mono); font-size:11.5px;">${r5Html}</td>
+        <td style="text-align:center; font-family:var(--mono); font-size:11.5px;">${faHtml}</td>
+        <td class="num" style="font-family:var(--mono); font-size:11.5px;">${esc(salText)}</td>
+        <td class="num muted" style="font-family:var(--mono); font-size:11px;">${esc(svcText)}</td>
+      </tr>`;
+  }).join("");
+}
+
+async function importOrgCsv() {
+  const btn = document.getElementById("btnOrgImportCsv");
+  const lbl = document.getElementById("btnOrgImportCsvLabel");
+  if (btn) btn.disabled = true;
+  if (lbl) lbl.textContent = "불러오는 중...";
+  try {
+    const res = await api("/api/org/import-csv" + qParams({ team_id: state.focusTeamId || "" }), {
+      method: "POST",
+    });
+    showToast(
+      `CSV 로스터 갱신 완료: 산하 ${res.affiliate_count}개 팀 · 전체 ${res.player_count}명 (${res.as_of_date || "-"})`,
+      3500
+    );
+    await loadOrgRoster();
+  } catch (err) {
+    showToast("CSV 불러오기 실패: " + err.message, 5500);
+  } finally {
+    if (btn) btn.disabled = false;
+    if (lbl) lbl.textContent = "CSV 로스터 갱신";
+  }
+}
+
+document.getElementById("btnOrgImportCsv").addEventListener("click", importOrgCsv);
+document.getElementById("btnCloseInspector").addEventListener("click", closeOrgInspector);
+
+// Minor league stats update mode setting
+document.querySelectorAll('input[name="minorStatsMode"]').forEach((radio) => {
+  radio.addEventListener("change", async (e) => {
+    const mode = e.target.value === "live_boxscore" ? "live_boxscore" : "stats_file";
+    applyMinorStatsModeUI(mode);
+    try {
+      await api("/api/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ key: "minor_stats_mode", value: mode }),
+      });
+      showToast(
+        mode === "live_boxscore"
+          ? "매 경기 박스스코어 실시간 모드가 켜졌습니다. OOTP 저장 설정을 Human Organizations 이상으로 변경해주세요."
+          : "마이너리그 성적 업데이트가 기본 모드(CSV/스탯 파일 갱신 시)로 변경되었습니다.",
+        4200
+      );
+      if (state.orgFullData && state.orgFullData.imported) {
+        loadOrgRoster();
+      }
+    } catch (err) {
+      showToast("설정 저장 실패: " + err.message, 4000);
+    }
+  });
+});
+
+// Settings shortcut button
+const btnGoMinorSet = document.getElementById("btnGoMinorStatsSetting");
+if (btnGoMinorSet) {
+  btnGoMinorSet.addEventListener("click", () => {
+    switchTab("settings");
+    const teamsBtn = document.querySelector('.subtab-group[data-group="settings"] .subtab-btn[data-subtab="set-teams"]');
+    if (teamsBtn) teamsBtn.click();
+  });
+}
+
+// Roster Stats Role Chips (Batters / Pitchers / All)
+document.querySelectorAll("#orgStatRoleChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.orgStatRole = c.dataset.role || "bat";
+    const posSel = document.getElementById("orgPosSelect");
+    // Reset incompatible position dropdown when switching between batter/pitcher
+    if (state.orgStatRole === "bat" && _PITCHER_FILTER_SET.has(state.orgPos)) {
+      state.orgPos = "";
+      if (posSel) { posSel.value = ""; syncCustomSelect(posSel); }
+    } else if (state.orgStatRole === "pit" && _BATTER_FILTER_SET.has(state.orgPos)) {
+      state.orgPos = "";
+      if (posSel) { posSel.value = ""; syncCustomSelect(posSel); }
+    }
+    renderOrgRosterTable();
+  });
+});
+
+// Contracts & Roster Management controls
+document.querySelectorAll("#orgContractFilterChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.orgContractFilter = c.dataset.cfilter || "all";
+    renderOrgContractsTable();
+  });
+});
+const orgContractPosEl = document.getElementById("orgContractPosSelect");
+if (orgContractPosEl) {
+  orgContractPosEl.addEventListener("change", (e) => {
+    state.orgContractPos = e.target.value || "";
+    renderOrgContractsTable();
+  });
+}
+let _orgContractSearchTimer = null;
+const orgContractSearchEl = document.getElementById("orgContractSearchInput");
+if (orgContractSearchEl) {
+  orgContractSearchEl.addEventListener("input", (e) => {
+    state.orgContractQuery = e.target.value || "";
+    clearTimeout(_orgContractSearchTimer);
+    _orgContractSearchTimer = setTimeout(() => renderOrgContractsTable(), 120);
+  });
+}
+
+// ============================================================
+// GM Planning Board (단장 보드 — 시즌 구상)
+// ============================================================
+const GM_FIELD_POSITIONS = [
+  { key: "LF", label: "좌익수", sub: "LF" },
+  { key: "CF", label: "중견수", sub: "CF" },
+  { key: "RF", label: "우익수", sub: "RF" },
+  { key: "3B", label: "3루수", sub: "3B" },
+  { key: "SS", label: "유격수", sub: "SS" },
+  { key: "2B", label: "2루수", sub: "2B" },
+  { key: "1B", label: "1루수", sub: "1B" },
+  { key: "C",  label: "포수", sub: "C" },
+  { key: "DH", label: "지명타자", sub: "DH" },
+];
+
+const GM_FIELD_SLOTS = [
+  { key: "starter",  label: "주전",   fullLabel: "주전",       single: true,  tierCls: "tier-starter" },
+  { key: "backup",   label: "백업",   fullLabel: "MLB 백업",   single: false, tierCls: "tier-backup" },
+  { key: "minor",    label: "대기",   fullLabel: "마이너 대기", single: false, tierCls: "tier-minor" },
+  { key: "prospect", label: "유망",   fullLabel: "유망주",     single: false, tierCls: "tier-prospect" },
+];
+
+const GM_SP_SLOTS = [
+  { key: "sp1",         label: "1선발", fullLabel: "1선발",        single: true,  tierCls: "tier-starter" },
+  { key: "sp2",         label: "2선발", fullLabel: "2선발",        single: true,  tierCls: "tier-starter" },
+  { key: "sp3",         label: "3선발", fullLabel: "3선발",        single: true,  tierCls: "tier-starter" },
+  { key: "sp4",         label: "4선발", fullLabel: "4선발",        single: true,  tierCls: "tier-starter" },
+  { key: "sp5",         label: "5선발", fullLabel: "5선발",        single: true,  tierCls: "tier-starter" },
+  { key: "sp_depth",    label: "대체",  fullLabel: "대체 선발",    single: false, tierCls: "tier-minor" },
+  { key: "sp_prospect", label: "유망",  fullLabel: "선발 유망주",  single: false, tierCls: "tier-prospect" },
+];
+
+const GM_RP_SLOTS = [
+  { key: "cl",          label: "CL",   fullLabel: "마무리 (CL)",  single: true,  tierCls: "tier-starter" },
+  { key: "su",          label: "필승",  fullLabel: "필승조",       single: false, tierCls: "tier-backup" },
+  { key: "mr",          label: "추격",  fullLabel: "추격조 · 롱",  single: false, tierCls: "tier-minor" },
+  { key: "rp_depth",    label: "대기",  fullLabel: "마이너 대기",  single: false, tierCls: "tier-minor" },
+  { key: "rp_prospect", label: "유망",  fullLabel: "불펜 유망주",  single: false, tierCls: "tier-prospect" },
+];
+
+const GM_ALL_BOXES = [
+  ...GM_FIELD_POSITIONS,
+  { key: "SP", label: "선발 로테이션", sub: "SP" },
+  { key: "RP", label: "불펜", sub: "RP/CL" },
+];
+
+function _gmPosMeta(posBox) {
+  const f = GM_FIELD_POSITIONS.find((x) => x.key === posBox);
+  if (f) return f;
+  if (posBox === "SP") return { key: "SP", label: "선발 로테이션", sub: "SP" };
+  if (posBox === "RP") return { key: "RP", label: "불펜", sub: "RP/CL" };
+  return { key: posBox, label: posBox, sub: posBox };
+}
+
+function _gmSlotMeta(posBox, slotKey) {
+  const list = posBox === "SP" ? GM_SP_SLOTS : posBox === "RP" ? GM_RP_SLOTS : GM_FIELD_SLOTS;
+  return list.find((s) => s.key === slotKey) || { key: slotKey, label: slotKey, single: false, tierCls: "" };
+}
+
+function _getActiveGmBoard() {
+  if (!state.gmBoards || !state.gmBoards.length) return null;
+  return state.gmBoards.find((b) => b.id === state.gmActiveBoardId) || state.gmBoards[0];
+}
+
+function _syncGmBoardSelect() {
+  const sel = document.getElementById("gmBoardSelect");
+  const delBtn = document.getElementById("btnGmBoardDelete");
+  if (!sel) return;
+  const boards = state.gmBoards || [];
+  sel.innerHTML = boards.length
+    ? boards.map((b) => `<option value="${b.id}">${esc(b.name)}</option>`).join("")
+    : `<option value="">기본 시즌 구상</option>`;
+  const active = _getActiveGmBoard();
+  if (active) {
+    state.gmActiveBoardId = active.id;
+    sel.value = String(active.id);
+  }
+  syncCustomSelect(sel);
+  if (delBtn) delBtn.disabled = boards.length <= 1;
+}
+
+let _gmDragPayload = null;
+
+async function _persistGmBoardSlots(board) {
+  if (!board) return;
+  try {
+    const res = await api(
+      `/api/org/gm-boards/${board.id}/slots` + qParams({ team_id: state.focusTeamId || "" }),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slots: board.slots || [] }),
+      }
+    );
+    if (res && Array.isArray(res.slots)) {
+      board.slots = res.slots;
+      board.updated_at = res.updated_at || board.updated_at;
+    }
+  } catch (err) {
+    showToast(`단장 보드 저장 실패: ${err.message || err}`, 3200);
+  }
+}
+
+function assignPlayerToGmSlot(playerId, posBox, slotKey) {
+  const board = _getActiveGmBoard();
+  if (!board) return;
+  const slotMeta = _gmSlotMeta(posBox, slotKey);
+  const slots = (board.slots || []).slice();
+
+  const existingSelfIdx = slots.findIndex((s) => s.player_id === playerId);
+  const prevSelf = existingSelfIdx >= 0 ? slots[existingSelfIdx] : null;
+  if (prevSelf && prevSelf.pos_box === posBox && prevSelf.slot_key === slotKey) {
+    return; // already in exact slot
+  }
+
+  // Remove player from old slot if present
+  if (existingSelfIdx >= 0) {
+    slots.splice(existingSelfIdx, 1);
+  }
+
+  // If target is a single-player slot and already occupied
+  if (slotMeta.single) {
+    const occIdx = slots.findIndex((s) => s.pos_box === posBox && s.slot_key === slotKey);
+    if (occIdx >= 0) {
+      if (prevSelf) {
+        // Swap displaced player into source slot
+        slots[occIdx] = {
+          ...slots[occIdx],
+          pos_box: prevSelf.pos_box,
+          slot_key: prevSelf.slot_key,
+          sort_order: prevSelf.sort_order,
+        };
+      } else {
+        // Replace occupant
+        slots.splice(occIdx, 1);
+      }
+    }
+  }
+
+  const sameSlotCount = slots.filter((s) => s.pos_box === posBox && s.slot_key === slotKey).length;
+  slots.push({
+    player_id: Number(playerId),
+    pos_box: posBox,
+    slot_key: slotKey,
+    sort_order: sameSlotCount,
+    note: prevSelf ? (prevSelf.note || "") : "",
+  });
+
+  board.slots = slots;
+  state.gmActiveSlot = { pos_box: posBox, slot_key: slotKey };
+  renderGmBoard();
+  _persistGmBoardSlots(board);
+}
+
+function removePlayerFromGmBoard(playerId, ev) {
+  if (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+  }
+  const board = _getActiveGmBoard();
+  if (!board) return;
+  board.slots = (board.slots || []).filter((s) => s.player_id !== playerId);
+  renderGmBoard();
+  _persistGmBoardSlots(board);
+}
+
+function selectGmSlot(posBox, slotKey) {
+  state.gmActiveSlot = { pos_box: posBox, slot_key: slotKey };
+  renderGmBoard();
+}
+
+function _isPrimaryMismatch(p, posBox) {
+  const pl = String(p.pos_label || "").toUpperCase();
+  if (posBox === "DH") return false;
+  if (posBox === "SP") return pl !== "SP";
+  if (posBox === "RP") return pl !== "RP" && pl !== "CL";
+  return pl !== posBox;
+}
+
+function _isCandidateEligibleForPos(p, posBox) {
+  const pl = String(p.pos_label || "").toUpperCase();
+  const secs = (p.secondary_positions || []).map((x) => String(x || "").toUpperCase());
+  if (posBox === "SP") return p.position === 1;
+  if (posBox === "RP") return p.position === 1;
+  if (posBox === "DH") return p.position !== 1;
+  return pl === posBox || secs.includes(posBox);
+}
+
+function _renderGmPlacedChip(p, posBox, slotKey, slotLabel, tierCls, isFirstInSlot, canAddMore) {
+  const handTxt = p.position === 1 ? (p.throws === "L" ? "LHP" : "RHP") : `${p.bats || "R"}`;
+  const mismatch = _isPrimaryMismatch(p, posBox);
+  const origBadge = mismatch
+    ? `<span class="gm-orig-pos" title="원래 주 포지션: ${esc(p.pos_label)}">${esc(p.pos_label)}</span>`
+    : "";
+  const ilBadge = p.is_il ? `<span class="magnet-mini magnet-mini-il">IL</span>` : "";
+  const favIcon = p.is_favorite ? `<span class="gm-chip-star">★</span>` : "";
+  const lblHtml = isFirstInSlot
+    ? `<span class="gm-inline-role ${tierCls}">${esc(slotLabel)}</span>`
+    : `<span class="gm-inline-role gm-inline-role-cont"></span>`;
+  const addBtnHtml = (isFirstInSlot && canAddMore)
+    ? `<span class="gm-inline-add" title="이 역할에 선수 추가">+</span>`
+    : "";
+
+  return `
+    <div class="magnet-tag gm-chip ${_magnetLevelClass(p.level_code)}"
+         draggable="true"
+         data-gm-pid="${p.player_id}"
+         data-gm-from-pos="${esc(posBox)}"
+         data-gm-from-slot="${esc(slotKey)}"
+         title="${esc(`${p.name} (${p.raw_name}) | ${p.level_code} · ${p.pos_label} · ${p.age}세 | OVR ${p.ovr} / POT ${p.pot} — 드래그로 이동`)}">
+      <span class="magnet-left">
+        ${lblHtml}
+        ${favIcon}
+        <span class="magnet-lvl ${_levelBadgeClass(p.level_code)}">${esc(p.level_code)}</span>
+        <span class="magnet-hand">${esc(handTxt)}</span>
+        <span class="magnet-name">${esc(p.name)}</span>
+      </span>
+      <span class="magnet-right">
+        ${origBadge}
+        ${ilBadge}
+        <span class="magnet-rat">
+          <span class="magnet-rat-v ${_ratingClass(p.ovr)}">${p.ovr || "-"}</span>
+          <span class="magnet-rat-sep">/</span>
+          <span class="magnet-rat-v ${_ratingClass(p.pot)}">${p.pot || "-"}</span>
+        </span>
+        ${addBtnHtml}
+        <button type="button" class="gm-chip-rm" data-gm-rm-pid="${p.player_id}" title="보드에서 제거">×</button>
+      </span>
+    </div>
+  `;
+}
+
+function _renderGmBoxInnerHtml(posCfg, slotDefs, slotLookup, playerById) {
+  const active = state.gmActiveSlot || {};
+  let totalInPos = 0;
+
+  const rowsHtml = slotDefs.map((sd) => {
+    const key = `${posCfg.key}:${sd.key}`;
+    const items = (slotLookup.get(key) || [])
+      .map((s) => playerById.get(s.player_id))
+      .filter(Boolean);
+    totalInPos += items.length;
+    const isActive = active.pos_box === posCfg.key && active.slot_key === sd.key;
+
+    let bodyHtml = "";
+    if (!items.length) {
+      bodyHtml = `
+        <div class="magnet-tag gm-empty-tag ${sd.tierCls}">
+          <span class="magnet-left">
+            <span class="gm-inline-role ${sd.tierCls}">${esc(sd.label)}</span>
+            <span class="gm-empty-hint">+ ${esc(sd.fullLabel || sd.label)}</span>
+          </span>
+        </div>
+      `;
+    } else {
+      bodyHtml = items
+        .map((p, idx) => _renderGmPlacedChip(p, posCfg.key, sd.key, sd.label, sd.tierCls, idx === 0, !sd.single))
+        .join("");
+    }
+
+    return `
+      <div class="gm-slot-row ${sd.tierCls}${isActive ? " active" : ""}${!items.length ? " is-empty" : ""}"
+           data-gm-pos="${esc(posCfg.key)}"
+           data-gm-slot="${esc(sd.key)}"
+           title="${esc(`${posCfg.label} · ${sd.fullLabel || sd.label} (클릭하여 우측에서 선수 선택)`)}">
+        ${bodyHtml}
+      </div>
+    `;
+  }).join("");
+
+  return `
+    <div class="depth-pos-head">
+      <div class="depth-pos-title">
+        <span class="depth-pos-name">${esc(posCfg.label)}</span>
+        <span class="depth-pos-code">${esc(posCfg.sub)}</span>
+      </div>
+      <div class="depth-pos-meta">
+        <span class="depth-pos-cnt">${totalInPos}</span>
+      </div>
+    </div>
+    <div class="depth-pos-list gm-box-list">${rowsHtml}</div>
+  `;
+}
+
+function renderGmPicker(playerById, assignedMap) {
+  const titleEl = document.getElementById("gmPickerTargetTitle");
+  const subEl = document.getElementById("gmPickerTargetSub");
+  const listEl = document.getElementById("gmPickerList");
+  if (!listEl) return;
+
+  const data = state.orgFullData;
+  const allPlayers = (data && data.players) ? data.players : [];
+  const active = state.gmActiveSlot || { pos_box: "LF", slot_key: "starter" };
+  const posMeta = _gmPosMeta(active.pos_box);
+  const slotMeta = _gmSlotMeta(active.pos_box, active.slot_key);
+
+  if (titleEl) {
+    titleEl.textContent = `${posMeta.label} (${posMeta.sub}) · ${slotMeta.fullLabel || slotMeta.label}`;
+  }
+  if (subEl) {
+    subEl.textContent = slotMeta.single
+      ? "선수를 클릭하면 이 슬롯에 배치됩니다 (기존 배치 선수는 교체)"
+      : "선수를 클릭하거나 좌측 슬롯으로 드래그해 추가 배치하세요";
+  }
+
+  document.querySelectorAll("#gmPickerScopeChips .chip").forEach((c) => {
+    c.classList.toggle("active", (c.dataset.scope || "pos") === state.gmPickerScope);
+  });
+
+  const qNorm = (state.gmPickerQuery || "").trim().toLowerCase();
+  const scope = state.gmPickerScope || "pos";
+  const onlyUnassigned = !!state.gmPickerUnassignedOnly;
+  const favFirst = state.orgBoardFavFirst !== false;
+
+  const candidates = allPlayers.filter((p) => {
+    if (scope === "pos" && !_isCandidateEligibleForPos(p, active.pos_box)) return false;
+    if (onlyUnassigned && assignedMap.has(p.player_id)) return false;
+    if (qNorm) {
+      const hay = `${p.name} ${p.raw_name} ${p.pos_label} ${(p.secondary_positions || []).join(" ")} ${p.level_code}`.toLowerCase();
+      if (!hay.includes(qNorm)) return false;
+    }
+    return true;
+  });
+
+  const sortBy = state.gmPickerSort || "ovr";
+  candidates.sort((a, b) => {
+    if (favFirst) {
+      const fd = (b.is_favorite ? 1 : 0) - (a.is_favorite ? 1 : 0);
+      if (fd !== 0) return fd;
+    }
+    const aPrim = _isPrimaryMismatch(a, active.pos_box) ? 0 : 1;
+    const bPrim = _isPrimaryMismatch(b, active.pos_box) ? 0 : 1;
+    if (aPrim !== bPrim) return bPrim - aPrim;
+    if (active.slot_key === "cl" && sortBy === "ovr") {
+      const aCl = a.pos_label === "CL" ? 1 : 0;
+      const bCl = b.pos_label === "CL" ? 1 : 0;
+      if (aCl !== bCl) return bCl - aCl;
+    }
+    if (sortBy === "pot") {
+      return (b.pot - a.pot) || (b.ovr - a.ovr) || ((a.age || 99) - (b.age || 99)) || (a.level_rank - b.level_rank);
+    }
+    if (sortBy === "level") {
+      const actDiff = (b.level_code === "MLB" && b.is_active ? 1 : 0) - (a.level_code === "MLB" && a.is_active ? 1 : 0);
+      return (a.level_rank - b.level_rank) || actDiff || (b.ovr - a.ovr) || (b.pot - a.pot);
+    }
+    if (sortBy === "age") {
+      return ((a.age || 99) - (b.age || 99)) || (b.pot - a.pot) || (b.ovr - a.ovr);
+    }
+    return (b.ovr - a.ovr) || (b.pot - a.pot) || (a.level_rank - b.level_rank) || ((a.age || 99) - (b.age || 99));
+  });
+
+  if (!candidates.length) {
+    listEl.innerHTML = `<div class="gm-picker-empty">조건에 맞는 후보 선수가 없습니다.<br/><span class="muted">‘전체 조직’을 선택하면 다른 포지션 선수도 배치할 수 있습니다.</span></div>`;
+    return;
+  }
+
+  listEl.innerHTML = candidates.map((p) => {
+    const assigned = assignedMap.get(p.player_id);
+    const assignedTag = assigned
+      ? `<span class="gm-pick-assigned" title="현재 배치 위치">${esc(assigned.pos_box)}·${esc(_gmSlotMeta(assigned.pos_box, assigned.slot_key).label)}</span>`
+      : "";
+    const handTxt = p.position === 1 ? (p.throws === "L" ? "LHP" : "RHP") : `${p.bats || "R"}`;
+    const secTxt = (p.secondary_positions && p.secondary_positions.length)
+      ? ` <span class="gm-pick-sec">(${esc(p.secondary_positions.slice(0, 2).join("/"))})</span>`
+      : "";
+    return `
+      <div class="gm-pick-item ${_magnetLevelClass(p.level_code)}${assigned ? " is-assigned" : ""}"
+           draggable="true"
+           data-pick-pid="${p.player_id}"
+           title="클릭하여 '${esc(posMeta.label)} · ${esc(slotMeta.label)}'에 배치 (또는 원하는 슬롯으로 드래그)">
+        <div class="gm-pick-top">
+          <span class="gm-pick-left">
+            <span class="magnet-star${p.is_favorite ? " active" : ""}" data-fav-pid="${p.player_id}">${p.is_favorite ? "★" : "☆"}</span>
+            <span class="magnet-lvl ${_levelBadgeClass(p.level_code)}">${esc(p.level_code)}</span>
+            <span class="gm-pick-name">${esc(p.name)}</span>
+            <span class="gm-pick-age">${p.age || ""}</span>
+          </span>
+          <span class="magnet-rat">
+            <span class="magnet-rat-v ${_ratingClass(p.ovr)}">${p.ovr || "-"}</span>
+            <span class="magnet-rat-sep">/</span>
+            <span class="magnet-rat-v ${_ratingClass(p.pot)}">${p.pot || "-"}</span>
+          </span>
+        </div>
+        <div class="gm-pick-sub">
+          <span class="gm-pick-pos">${esc(p.pos_label)}${secTxt} · ${esc(handTxt)}</span>
+          ${assignedTag}
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  // Bind star, click-to-assign, and drag events on picker items
+  listEl.querySelectorAll(".magnet-star").forEach((sEl) => {
+    sEl.addEventListener("click", (ev) => {
+      const pid = Number(sEl.dataset.favPid);
+      if (pid) toggleOrgFavorite(pid, ev);
+    });
+  });
+  listEl.querySelectorAll(".gm-pick-item").forEach((item) => {
+    item.addEventListener("click", () => {
+      const pid = Number(item.dataset.pickPid);
+      if (pid && state.gmActiveSlot) {
+        assignPlayerToGmSlot(pid, state.gmActiveSlot.pos_box, state.gmActiveSlot.slot_key);
+      }
+    });
+    item.addEventListener("dragstart", (ev) => {
+      const pid = Number(item.dataset.pickPid);
+      _gmDragPayload = { player_id: pid, from_pos: null, from_slot: null };
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", String(pid));
+      }
+      item.classList.add("dragging");
+    });
+    item.addEventListener("dragend", () => {
+      _gmDragPayload = null;
+      item.classList.remove("dragging");
+      document.querySelectorAll(".gm-slot-row.drag-over").forEach((el) => el.classList.remove("drag-over"));
+    });
+  });
+}
+
+function renderGmBoard() {
+  const data = state.orgFullData;
+  if (!data || !data.imported) return;
+  _syncGmBoardSelect();
+
+  const board = _getActiveGmBoard();
+  const allPlayers = data.players || [];
+  const playerById = new Map(allPlayers.map((p) => [p.player_id, p]));
+
+  const slots = (board && board.slots) ? board.slots : [];
+  const slotLookup = new Map();
+  const assignedMap = new Map();
+  let fieldCnt = 0;
+  let spCnt = 0;
+  let rpCnt = 0;
+
+  for (const s of slots) {
+    if (!playerById.has(s.player_id)) continue;
+    const k = `${s.pos_box}:${s.slot_key}`;
+    if (!slotLookup.has(k)) slotLookup.set(k, []);
+    slotLookup.get(k).push(s);
+    assignedMap.set(s.player_id, s);
+    if (s.pos_box === "SP") spCnt++;
+    else if (s.pos_box === "RP") rpCnt++;
+    else fieldCnt++;
+  }
+
+  const cntEl = document.getElementById("gmBoardCountMeta");
+  if (cntEl) {
+    cntEl.textContent = `배치 ${assignedMap.size}명 (야수 ${fieldCnt} · 선발 ${spCnt} · 불펜 ${rpCnt})`;
+  }
+
+  for (const cfg of GM_ALL_BOXES) {
+    const box = document.querySelector(`.gm-pos-box[data-gm-box="${cfg.key}"]`);
+    if (!box) continue;
+    const slotDefs = cfg.key === "SP" ? GM_SP_SLOTS : cfg.key === "RP" ? GM_RP_SLOTS : GM_FIELD_SLOTS;
+    box.innerHTML = _renderGmBoxInnerHtml(cfg, slotDefs, slotLookup, playerById);
+  }
+
+  // Bind click & drop on every slot row
+  document.querySelectorAll("#subtab-org-gmboard .gm-slot-row").forEach((row) => {
+    const posBox = row.dataset.gmPos;
+    const slotKey = row.dataset.gmSlot;
+    row.addEventListener("click", (ev) => {
+      if (ev.target.closest(".gm-chip-rm")) return;
+      selectGmSlot(posBox, slotKey);
+    });
+    row.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "move";
+      row.classList.add("drag-over");
+    });
+    row.addEventListener("dragleave", (ev) => {
+      if (!row.contains(ev.relatedTarget)) row.classList.remove("drag-over");
+    });
+    row.addEventListener("drop", (ev) => {
+      ev.preventDefault();
+      row.classList.remove("drag-over");
+      const pid = (_gmDragPayload && _gmDragPayload.player_id)
+        || Number(ev.dataTransfer ? ev.dataTransfer.getData("text/plain") : 0);
+      if (pid) assignPlayerToGmSlot(pid, posBox, slotKey);
+      _gmDragPayload = null;
+    });
+  });
+
+  // Bind drag & remove on placed chips
+  document.querySelectorAll("#subtab-org-gmboard .gm-chip").forEach((chip) => {
+    chip.addEventListener("dragstart", (ev) => {
+      const pid = Number(chip.dataset.gmPid);
+      _gmDragPayload = {
+        player_id: pid,
+        from_pos: chip.dataset.gmFromPos,
+        from_slot: chip.dataset.gmFromSlot,
+      };
+      if (ev.dataTransfer) {
+        ev.dataTransfer.effectAllowed = "move";
+        ev.dataTransfer.setData("text/plain", String(pid));
+      }
+      chip.classList.add("dragging");
+    });
+    chip.addEventListener("dragend", () => {
+      _gmDragPayload = null;
+      chip.classList.remove("dragging");
+      document.querySelectorAll(".gm-slot-row.drag-over").forEach((el) => el.classList.remove("drag-over"));
+    });
+  });
+
+  document.querySelectorAll("#subtab-org-gmboard .gm-chip-rm").forEach((btn) => {
+    btn.addEventListener("click", (ev) => {
+      const pid = Number(btn.dataset.gmRmPid);
+      if (pid) removePlayerFromGmBoard(pid, ev);
+    });
+  });
+
+  renderGmPicker(playerById, assignedMap);
+}
+
+function fillGmBoardStarters() {
+  const board = _getActiveGmBoard();
+  const data = state.orgFullData;
+  if (!board || !data || !data.players) return;
+
+  const allPlayers = data.players;
+  const starterSlotKeys = new Set(["starter", "sp1", "sp2", "sp3", "sp4", "sp5", "cl", "su", "mr"]);
+
+  // Preserve non-starter custom slots (backup, minor, prospect, sp_depth, rp_depth)
+  const keptSlots = (board.slots || []).filter((s) => !starterSlotKeys.has(s.slot_key));
+  const usedPids = new Set(keptSlots.map((s) => s.player_id));
+  const newSlots = keptSlots.slice();
+
+  const mlbSort = (a, b) => {
+    const aH = a.is_il ? 0 : 1;
+    const bH = b.is_il ? 0 : 1;
+    if (aH !== bH) return bH - aH;
+    const aA = a.is_active ? 1 : 0;
+    const bA = b.is_active ? 1 : 0;
+    if (aA !== bA) return bA - aA;
+    return (b.ovr - a.ovr) || (b.pot - a.pot) || (a.age - b.age);
+  };
+
+  const mlbPool = allPlayers.filter((p) => p.level_code === "MLB" && !p.is_dfa);
+
+  // 1. 8 Defensive Positions (C, 1B, 2B, 3B, SS, LF, CF, RF)
+  const defPositions = ["C", "SS", "CF", "2B", "3B", "RF", "LF", "1B"];
+  for (const pos of defPositions) {
+    let cand = mlbPool
+      .filter((p) => !usedPids.has(p.player_id) && String(p.pos_label).toUpperCase() === pos)
+      .sort(mlbSort)[0];
+    if (!cand) {
+      cand = mlbPool
+        .filter((p) => !usedPids.has(p.player_id) && (p.secondary_positions || []).includes(pos))
+        .sort(mlbSort)[0];
+    }
+    if (cand) {
+      usedPids.add(cand.player_id);
+      newSlots.push({ player_id: cand.player_id, pos_box: pos, slot_key: "starter", sort_order: 0, note: "" });
+    }
+  }
+
+  // 2. DH (primary DH first, else highest OVR remaining MLB batter)
+  let dhCand = mlbPool
+    .filter((p) => !usedPids.has(p.player_id) && String(p.pos_label).toUpperCase() === "DH")
+    .sort(mlbSort)[0];
+  if (!dhCand) {
+    dhCand = mlbPool
+      .filter((p) => !usedPids.has(p.player_id) && p.position !== 1)
+      .sort(mlbSort)[0];
+  }
+  if (dhCand) {
+    usedPids.add(dhCand.player_id);
+    newSlots.push({ player_id: dhCand.player_id, pos_box: "DH", slot_key: "starter", sort_order: 0, note: "" });
+  }
+
+  // 3. Starting Rotation (1~5선발)
+  const sps = mlbPool
+    .filter((p) => !usedPids.has(p.player_id) && (String(p.pos_label).toUpperCase() === "SP" || (p.position === 1 && p.role === 11)))
+    .sort(mlbSort)
+    .slice(0, 5);
+  sps.forEach((p, idx) => {
+    usedPids.add(p.player_id);
+    newSlots.push({ player_id: p.player_id, pos_box: "SP", slot_key: `sp${idx + 1}`, sort_order: 0, note: "" });
+  });
+
+  // 4. Bullpen (CL 1 + 필승조 3 + 추격조 3)
+  const rps = mlbPool
+    .filter((p) => !usedPids.has(p.player_id) && p.position === 1)
+    .sort((a, b) => {
+      const aCl = a.pos_label === "CL" ? 1 : 0;
+      const bCl = b.pos_label === "CL" ? 1 : 0;
+      if (aCl !== bCl) return bCl - aCl;
+      return mlbSort(a, b);
+    });
+
+  if (rps.length) {
+    const cl = rps.shift();
+    usedPids.add(cl.player_id);
+    newSlots.push({ player_id: cl.player_id, pos_box: "RP", slot_key: "cl", sort_order: 0, note: "" });
+  }
+  const setupList = rps.splice(0, 3);
+  setupList.forEach((p, idx) => {
+    usedPids.add(p.player_id);
+    newSlots.push({ player_id: p.player_id, pos_box: "RP", slot_key: "su", sort_order: idx, note: "" });
+  });
+  const middleList = rps.splice(0, 3);
+  middleList.forEach((p, idx) => {
+    usedPids.add(p.player_id);
+    newSlots.push({ player_id: p.player_id, pos_box: "RP", slot_key: "mr", sort_order: idx, note: "" });
+  });
+
+  board.slots = newSlots;
+  renderGmBoard();
+  _persistGmBoardSlots(board);
+  showToast(`MLB 기준 주전 · 선발 5인 · 불펜 ${newSlots.length - keptSlots.length}명을 채웠습니다.`, 2600);
+}
+
+function _openGmNameForm(mode) {
+  const form = document.getElementById("gmBoardNameForm");
+  const input = document.getElementById("gmBoardNameInput");
+  const cloneWrap = document.getElementById("gmBoardCloneWrap");
+  if (!form || !input) return;
+  state.gmNameFormMode = mode;
+  form.classList.remove("hidden");
+  if (mode === "rename") {
+    const active = _getActiveGmBoard();
+    input.value = active ? active.name : "";
+    if (cloneWrap) cloneWrap.classList.add("hidden");
+  } else {
+    input.value = "";
+    if (cloneWrap) cloneWrap.classList.remove("hidden");
+  }
+  input.focus();
+  input.select();
+}
+
+function _closeGmNameForm() {
+  const form = document.getElementById("gmBoardNameForm");
+  if (form) form.classList.add("hidden");
+  state.gmNameFormMode = null;
+}
+
+async function _submitGmNameForm() {
+  const input = document.getElementById("gmBoardNameInput");
+  const cloneChk = document.getElementById("gmBoardCloneChk");
+  const name = (input ? input.value : "").trim();
+  if (!name) {
+    showToast("보드 이름을 입력해주세요.", 2000);
+    return;
+  }
+  const active = _getActiveGmBoard();
+  try {
+    if (state.gmNameFormMode === "rename" && active) {
+      const updated = await api(
+        `/api/org/gm-boards/${active.id}` + qParams({ team_id: state.focusTeamId || "" }),
+        {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        }
+      );
+      active.name = updated.name;
+      showToast(`보드 이름을 '${updated.name}'(으)로 변경했습니다.`, 2200);
+    } else {
+      const cloneId = (cloneChk && cloneChk.checked && active) ? active.id : null;
+      const created = await api(
+        "/api/org/gm-boards" + qParams({ team_id: state.focusTeamId || "" }),
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, clone_board_id: cloneId }),
+        }
+      );
+      state.gmBoards.push(created);
+      state.gmActiveBoardId = created.id;
+      showToast(`새 단장 보드 '${created.name}'을(를) 생성했습니다.`, 2200);
+    }
+    _closeGmNameForm();
+    renderGmBoard();
+  } catch (err) {
+    showToast(`보드 저장 실패: ${err.message || err}`, 3000);
+  }
+}
+
+async function _deleteActiveGmBoard() {
+  const active = _getActiveGmBoard();
+  if (!active || state.gmBoards.length <= 1) return;
+  try {
+    await api(
+      `/api/org/gm-boards/${active.id}` + qParams({ team_id: state.focusTeamId || "" }),
+      { method: "DELETE" }
+    );
+    state.gmBoards = state.gmBoards.filter((b) => b.id !== active.id);
+    state.gmActiveBoardId = state.gmBoards.length ? state.gmBoards[0].id : null;
+    renderGmBoard();
+    showToast(`'${active.name}' 보드를 삭제했습니다.`, 2200);
+  } catch (err) {
+    showToast(`보드 삭제 실패: ${err.message || err}`, 3000);
+  }
+}
+
+async function _resetActiveGmBoard() {
+  const active = _getActiveGmBoard();
+  if (!active) return;
+  active.slots = [];
+  renderGmBoard();
+  try {
+    await api(
+      `/api/org/gm-boards/${active.id}/reset` + qParams({ team_id: state.focusTeamId || "" }),
+      { method: "POST" }
+    );
+    showToast("현재 보드의 배치를 모두 비웠습니다.", 2000);
+  } catch (err) {
+    showToast(`초기화 실패: ${err.message || err}`, 3000);
+  }
+}
+
+// GM Planning Board controls
+const gmBoardSelEl = document.getElementById("gmBoardSelect");
+if (gmBoardSelEl) {
+  gmBoardSelEl.addEventListener("change", (e) => {
+    const id = Number(e.target.value);
+    if (id) {
+      state.gmActiveBoardId = id;
+      renderGmBoard();
+    }
+  });
+}
+const btnGmNewEl = document.getElementById("btnGmBoardNew");
+if (btnGmNewEl) btnGmNewEl.addEventListener("click", () => _openGmNameForm("new"));
+const btnGmRenameEl = document.getElementById("btnGmBoardRename");
+if (btnGmRenameEl) btnGmRenameEl.addEventListener("click", () => _openGmNameForm("rename"));
+const btnGmDeleteEl = document.getElementById("btnGmBoardDelete");
+if (btnGmDeleteEl) btnGmDeleteEl.addEventListener("click", () => _deleteActiveGmBoard());
+const btnGmNameOkEl = document.getElementById("btnGmBoardNameOk");
+if (btnGmNameOkEl) btnGmNameOkEl.addEventListener("click", () => _submitGmNameForm());
+const btnGmNameCancelEl = document.getElementById("btnGmBoardNameCancel");
+if (btnGmNameCancelEl) btnGmNameCancelEl.addEventListener("click", () => _closeGmNameForm());
+const gmNameInputEl = document.getElementById("gmBoardNameInput");
+if (gmNameInputEl) {
+  gmNameInputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); _submitGmNameForm(); }
+    if (e.key === "Escape") { e.preventDefault(); _closeGmNameForm(); }
+  });
+}
+const btnGmFillEl = document.getElementById("btnGmFillStarters");
+if (btnGmFillEl) btnGmFillEl.addEventListener("click", () => fillGmBoardStarters());
+const btnGmResetEl = document.getElementById("btnGmBoardReset");
+if (btnGmResetEl) btnGmResetEl.addEventListener("click", () => _resetActiveGmBoard());
+
+document.querySelectorAll("#gmPickerScopeChips .chip").forEach((c) => {
+  c.addEventListener("click", () => {
+    state.gmPickerScope = c.dataset.scope || "pos";
+    renderGmBoard();
+  });
+});
+const gmPickerSortEl = document.getElementById("gmPickerSort");
+if (gmPickerSortEl) {
+  gmPickerSortEl.addEventListener("change", (e) => {
+    state.gmPickerSort = e.target.value || "ovr";
+    renderGmBoard();
+  });
+}
+const gmUnassignedEl = document.getElementById("gmPickerUnassignedOnly");
+if (gmUnassignedEl) {
+  gmUnassignedEl.addEventListener("change", (e) => {
+    state.gmPickerUnassignedOnly = !!e.target.checked;
+    renderGmBoard();
+  });
+}
+let _gmPickerSearchTimer = null;
+const gmPickerSearchEl = document.getElementById("gmPickerSearch");
+if (gmPickerSearchEl) {
+  gmPickerSearchEl.addEventListener("input", (e) => {
+    state.gmPickerQuery = e.target.value || "";
+    clearTimeout(_gmPickerSearchTimer);
+    _gmPickerSearchTimer = setTimeout(() => renderGmBoard(), 100);
+  });
+}
+
+// Depth Board controls
+document.getElementById("boardShowFilter").addEventListener("change", (e) => {
+  state.orgBoardShow = e.target.value || "all";
+  renderDepthBoard();
+});
+document.getElementById("boardSortBy").addEventListener("change", (e) => {
+  state.orgBoardSort = e.target.value || "depth";
+  renderDepthBoard();
+});
+document.getElementById("boardFavFirst").addEventListener("change", (e) => {
+  state.orgBoardFavFirst = !!e.target.checked;
+  renderDepthBoard();
+  renderOrgRosterTable();
+  renderOrgContractsTable();
+});
+document.getElementById("boardShowSecondary").addEventListener("change", (e) => {
+  state.orgBoardShowSecondary = !!e.target.checked;
+  renderDepthBoard();
+});
+document.getElementById("boardExcludeIL").addEventListener("change", (e) => {
+  state.orgBoardExcludeIL = !!e.target.checked;
+  renderDepthBoard();
+});
+let _boardSearchTimer = null;
+document.getElementById("boardSearchInput").addEventListener("input", (e) => {
+  state.orgBoardQuery = e.target.value || "";
+  clearTimeout(_boardSearchTimer);
+  _boardSearchTimer = setTimeout(() => renderDepthBoard(), 120);
+});
+
+// Full Roster Table controls
+const orgPosEl = document.getElementById("orgPosSelect");
+if (orgPosEl) {
+  orgPosEl.addEventListener("change", (e) => {
+    state.orgPos = e.target.value || "";
+    if (_PITCHER_FILTER_SET.has(state.orgPos)) {
+      state.orgStatRole = "pit";
+    } else if (_BATTER_FILTER_SET.has(state.orgPos)) {
+      state.orgStatRole = "bat";
+    }
+    renderOrgRosterTable();
+  });
+}
+document.getElementById("orgChk40Man").addEventListener("change", (e) => {
+  state.orgOnly40Man = !!e.target.checked;
+  renderOrgRosterTable();
+});
+document.getElementById("orgChkProspects").addEventListener("change", (e) => {
+  state.orgOnlyProspects = !!e.target.checked;
+  renderOrgRosterTable();
+});
+document.getElementById("orgChkExcludeIL").addEventListener("change", (e) => {
+  state.orgExcludeIL = !!e.target.checked;
+  renderOrgRosterTable();
+});
+let _orgSearchTimer = null;
+document.getElementById("orgSearchInput").addEventListener("input", (e) => {
+  state.orgQuery = e.target.value || "";
+  clearTimeout(_orgSearchTimer);
+  _orgSearchTimer = setTimeout(() => renderOrgRosterTable(), 120);
+});
 
 async function boot() {
   document.querySelectorAll("select.ctrl-select").forEach(enhanceSelect);

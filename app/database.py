@@ -530,6 +530,293 @@ CREATE INDEX IF NOT EXISTS idx_players_save_league_team ON players(save_id, leag
 CREATE INDEX IF NOT EXISTS idx_loc_type ON localization_names(entity_type, korean_name);
 CREATE INDEX IF NOT EXISTS idx_spf_save_season ON season_park_factors(save_id, season);
 CREATE INDEX IF NOT EXISTS idx_lsc_save_league_season ON league_season_context(save_id, league_id, season);
+
+CREATE TABLE IF NOT EXISTS org_csv_imports (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    as_of_date TEXT,
+    season_year INTEGER,
+    imported_at TEXT NOT NULL,
+    affiliate_count INTEGER NOT NULL DEFAULT 0,
+    player_count INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, org_team_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_affiliates (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    team_name TEXT NOT NULL,
+    team_abbr TEXT,
+    league_name TEXT,
+    league_abbr TEXT,
+    level_code TEXT NOT NULL,
+    level_rank INTEGER NOT NULL DEFAULT 9,
+    PRIMARY KEY (save_id, org_team_id, team_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_roster_players (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL DEFAULT 0,
+    level_code TEXT NOT NULL,
+    level_rank INTEGER NOT NULL DEFAULT 9,
+    name TEXT NOT NULL,
+    first_name TEXT,
+    last_name TEXT,
+    age INTEGER NOT NULL DEFAULT 0,
+    bats TEXT,
+    throws TEXT,
+    position INTEGER NOT NULL DEFAULT 0,
+    pos_label TEXT NOT NULL,
+    role INTEGER NOT NULL DEFAULT 0,
+    ovr INTEGER NOT NULL DEFAULT 0,
+    pot INTEGER NOT NULL DEFAULT 0,
+    secondary_positions TEXT,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    is_40man INTEGER NOT NULL DEFAULT 0,
+    is_il INTEGER NOT NULL DEFAULT 0,
+    is_il60 INTEGER NOT NULL DEFAULT 0,
+    injury_days_left INTEGER NOT NULL DEFAULT 0,
+    is_int_complex INTEGER NOT NULL DEFAULT 0,
+    is_dfa INTEGER NOT NULL DEFAULT 0,
+    dfa_days_left INTEGER NOT NULL DEFAULT 0,
+    is_waivers INTEGER NOT NULL DEFAULT 0,
+    waivers_days_left INTEGER NOT NULL DEFAULT 0,
+    rule5_years_protected INTEGER NOT NULL DEFAULT 0,
+    options_used INTEGER NOT NULL DEFAULT 0,
+    mlb_service_years INTEGER NOT NULL DEFAULT 0,
+    mlb_service_days INTEGER NOT NULL DEFAULT 0,
+    pro_service_years INTEGER NOT NULL DEFAULT 0,
+    contract_years INTEGER NOT NULL DEFAULT 0,
+    contract_current_year INTEGER NOT NULL DEFAULT 0,
+    contract_salary INTEGER NOT NULL DEFAULT 0,
+    fa_years_left INTEGER NOT NULL DEFAULT 0,
+    is_major_contract INTEGER NOT NULL DEFAULT 0,
+    draft_year INTEGER NOT NULL DEFAULT 0,
+    draft_round INTEGER NOT NULL DEFAULT 0,
+    draft_pick INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT,
+    PRIMARY KEY (save_id, org_team_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_affiliates_org ON org_affiliates(save_id, org_team_id, level_rank);
+CREATE INDEX IF NOT EXISTS idx_org_roster_org_lvl ON org_roster_players(save_id, org_team_id, level_rank, ovr DESC);
+CREATE INDEX IF NOT EXISTS idx_org_roster_org_pos ON org_roster_players(save_id, org_team_id, pos_label, level_rank);
+
+CREATE TABLE IF NOT EXISTS org_player_favorites (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (save_id, org_team_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_org_fav_org ON org_player_favorites(save_id, org_team_id);
+
+CREATE TABLE IF NOT EXISTS org_gm_boards (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    is_default INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_org_gm_boards_org ON org_gm_boards(save_id, org_team_id);
+
+CREATE TABLE IF NOT EXISTS org_gm_board_slots (
+    board_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    pos_box TEXT NOT NULL,
+    slot_key TEXT NOT NULL,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    note TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (board_id, player_id),
+    FOREIGN KEY (board_id) REFERENCES org_gm_boards(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_org_gm_slots_board ON org_gm_board_slots(board_id, pos_box, slot_key, sort_order);
+
+CREATE TABLE IF NOT EXISTS season_team_batting (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    stint_order INTEGER NOT NULL DEFAULT 1,
+    g INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    ibb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    war REAL,
+    PRIMARY KEY (save_id, player_id, league_id, season, team_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS season_team_pitching (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    stint_order INTEGER NOT NULL DEFAULT 1,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    war REAL,
+    PRIMARY KEY (save_id, player_id, league_id, season, team_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_stb_player ON season_team_batting(save_id, player_id, league_id, season);
+CREATE INDEX IF NOT EXISTS idx_stp_player ON season_team_pitching(save_id, player_id, league_id, season);
+
+CREATE TABLE IF NOT EXISTS org_player_stats (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    season_year INTEGER NOT NULL,
+    stat_type TEXT NOT NULL,
+    level_code TEXT NOT NULL,
+    g INTEGER NOT NULL DEFAULT 0,
+    gs INTEGER NOT NULL DEFAULT 0,
+    pa INTEGER NOT NULL DEFAULT 0,
+    ab INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    hld INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    ha INTEGER NOT NULL DEFAULT 0,
+    hra INTEGER NOT NULL DEFAULT 0,
+    war REAL,
+    source TEXT NOT NULL DEFAULT 'csv',
+    PRIMARY KEY (save_id, org_team_id, player_id, season_year, stat_type, level_code),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_player_snapshots (
+    save_id INTEGER NOT NULL,
+    org_team_id INTEGER NOT NULL,
+    as_of_date TEXT NOT NULL,
+    player_id INTEGER NOT NULL,
+    level_code TEXT NOT NULL,
+    level_rank INTEGER NOT NULL DEFAULT 9,
+    ovr INTEGER NOT NULL DEFAULT 0,
+    pot INTEGER NOT NULL DEFAULT 0,
+    ops REAL,
+    era REAL,
+    pa INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, org_team_id, as_of_date, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_minor_games (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    season INTEGER NOT NULL,
+    away_team_id INTEGER NOT NULL,
+    home_team_id INTEGER NOT NULL,
+    box_file TEXT NOT NULL,
+    box_mtime REAL,
+    PRIMARY KEY (save_id, game_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_minor_game_batting (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    ab INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    doubles INTEGER NOT NULL DEFAULT 0,
+    triples INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    rbi INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    hbp INTEGER NOT NULL DEFAULT 0,
+    sf INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    sb INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, game_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS org_minor_game_pitching (
+    save_id INTEGER NOT NULL,
+    game_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    team_id INTEGER NOT NULL,
+    league_id INTEGER NOT NULL,
+    season INTEGER NOT NULL,
+    game_date TEXT NOT NULL,
+    is_starter INTEGER NOT NULL DEFAULT 0,
+    outs INTEGER NOT NULL DEFAULT 0,
+    h INTEGER NOT NULL DEFAULT 0,
+    r INTEGER NOT NULL DEFAULT 0,
+    er INTEGER NOT NULL DEFAULT 0,
+    bb INTEGER NOT NULL DEFAULT 0,
+    k INTEGER NOT NULL DEFAULT 0,
+    hr INTEGER NOT NULL DEFAULT 0,
+    w INTEGER NOT NULL DEFAULT 0,
+    l INTEGER NOT NULL DEFAULT 0,
+    sv INTEGER NOT NULL DEFAULT 0,
+    hld INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (save_id, game_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_org_stats_org ON org_player_stats(save_id, org_team_id, season_year);
+CREATE INDEX IF NOT EXISTS idx_org_snap_org_date ON org_player_snapshots(save_id, org_team_id, as_of_date);
+CREATE INDEX IF NOT EXISTS idx_org_minor_gb_season ON org_minor_game_batting(save_id, season, player_id);
+CREATE INDEX IF NOT EXISTS idx_org_minor_gp_season ON org_minor_game_pitching(save_id, season, player_id);
 """
 
 

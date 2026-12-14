@@ -15,6 +15,17 @@ from pydantic import BaseModel
 
 from .config import DEFAULT_OOTP_SAVES_DIR
 from .database import get_conn, init_db, reset_milestone_rules_to_defaults
+from .org_service import (
+    create_gm_board,
+    delete_gm_board,
+    fetch_org_roster,
+    import_org_roster_from_save,
+    list_gm_boards,
+    rename_gm_board,
+    reset_gm_board_slots,
+    save_gm_board_slots,
+    toggle_org_player_favorite,
+)
 from .localization import (
     UNLOCALIZED_CSV_PATH,
     UNLOCALIZED_JSON_PATH,
@@ -3405,6 +3416,144 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
         p_dict["team_name"] = loc_t(p_dict["team_name"])
         target_lid = league_id or player["league_id"]
 
+        # Optional 1-line Front Office profile summary from CSV org roster (if available)
+        focus_tid = active.get("focus_team_id")
+        org_row = None
+        if focus_tid:
+            org_row = conn.execute(
+                """SELECT * FROM org_roster_players
+                   WHERE save_id = ? AND org_team_id = ? AND player_id = ? LIMIT 1""",
+                (sid, focus_tid, player_id),
+            ).fetchone()
+        if org_row is None:
+            org_row = conn.execute(
+                """SELECT * FROM org_roster_players
+                   WHERE save_id = ? AND player_id = ? LIMIT 1""",
+                (sid, player_id),
+            ).fetchone()
+        org_profile = None
+        if org_row is not None:
+            is_r5 = (
+                not org_row["is_40man"]
+                and org_row["rule5_years_protected"] == 0
+                and org_row["pro_service_years"] >= 3
+            )
+            org_profile = {
+                "level_code": org_row["level_code"],
+                "age": org_row["age"],
+                "bats": org_row["bats"] or "R",
+                "throws": org_row["throws"] or "R",
+                "pos_label": org_row["pos_label"],
+                "secondary_positions": [x for x in (org_row["secondary_positions"] or "").split(",") if x],
+                "ovr": org_row["ovr"],
+                "pot": org_row["pot"],
+                "is_active": bool(org_row["is_active"]),
+                "is_40man": bool(org_row["is_40man"]),
+                "is_il": bool(org_row["is_il"]),
+                "is_il60": bool(org_row["is_il60"]),
+                "injury_days_left": org_row["injury_days_left"],
+                "is_dfa": bool(org_row["is_dfa"]),
+                "dfa_days_left": org_row["dfa_days_left"],
+                "is_waivers": bool(org_row["is_waivers"]),
+                "waivers_days_left": org_row["waivers_days_left"],
+                "is_rule5_eligible": bool(is_r5),
+                "options_left": max(0, 3 - org_row["options_used"]),
+                "contract_salary": org_row["contract_salary"],
+                "is_major_contract": bool(org_row["is_major_contract"]),
+                "contract_years": org_row["contract_years"],
+                "fa_years_left": org_row["fa_years_left"],
+                "draft_year": org_row["draft_year"],
+                "draft_round": org_row["draft_round"],
+                "draft_pick": org_row["draft_pick"],
+            }
+
+        # Build team lookup map for season/stint display
+        _DEFAULT_TEAM_ABBR = {
+            "Arizona Diamondbacks": "ARI", "Atlanta Braves": "ATL", "Baltimore Orioles": "BAL",
+            "Boston Red Sox": "BOS", "Chicago Cubs": "CHC", "Chicago White Sox": "CWS",
+            "Cincinnati Reds": "CIN", "Cleveland Guardians": "CLE", "Colorado Rockies": "COL",
+            "Detroit Tigers": "DET", "Houston Astros": "HOU", "Kansas City Royals": "KC",
+            "Los Angeles Angels": "LAA", "Los Angeles Dodgers": "LAD", "Miami Marlins": "MIA",
+            "Milwaukee Brewers": "MIL", "Minnesota Twins": "MIN", "New York Mets": "NYM",
+            "New York Yankees": "NYY", "Athletics": "ATH", "Oakland Athletics": "OAK",
+            "Sacramento Athletics": "ATH", "Las Vegas Athletics": "ATH",
+            "Philadelphia Phillies": "PHI", "Pittsburgh Pirates": "PIT", "San Diego Padres": "SD",
+            "San Francisco Giants": "SF", "Seattle Mariners": "SEA", "St. Louis Cardinals": "STL",
+            "Tampa Bay Rays": "TB", "Texas Rangers": "TEX", "Toronto Blue Jays": "TOR",
+            "Washington Nationals": "WSH",
+        }
+        team_info_map: Dict[int, tuple] = {}
+        for tr in conn.execute(
+            "SELECT team_id, name, abbr FROM teams WHERE save_id = ?", (sid,)
+        ):
+            raw_nm = (tr["name"] or "").strip()
+            disp_nm = loc_t(raw_nm) or raw_nm
+            ab = (tr["abbr"] or "").strip()
+            if not ab:
+                ab = _DEFAULT_TEAM_ABBR.get(raw_nm, "")
+            if not ab and raw_nm:
+                words = [w for w in raw_nm.split() if w]
+                if len(words) >= 2 and all(w[0].isascii() for w in words):
+                    ab = "".join(w[0].upper() for w in words[:3])
+                else:
+                    ab = raw_nm[:3].upper()
+            team_info_map[tr["team_id"]] = (disp_nm, ab)
+
+        def _team_disp(tid: Optional[int]) -> tuple:
+            if not tid:
+                return ("-", "-")
+            nm, ab = team_info_map.get(tid, ("", ""))
+            return (nm or ab or f"#{tid}", ab or nm or f"#{tid}")
+
+        # Tracked per-team batting splits (chronological stint order within season)
+        tracked_bat_splits: Dict[int, List[dict]] = defaultdict(list)
+        for r in conn.execute(
+            """SELECT gb.season, gb.team_id, MIN(gb.game_date) AS first_date,
+                      COUNT(*) AS g, SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h,
+                      SUM(gb.doubles) AS doubles, SUM(gb.triples) AS triples, SUM(gb.hr) AS hr,
+                      SUM(gb.rbi) AS rbi, SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf,
+                      SUM(gb.k) AS k, SUM(gb.sb) AS sb
+               FROM game_batting gb
+               JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+               WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
+               GROUP BY gb.season, gb.team_id
+               ORDER BY gb.season DESC, first_date ASC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            d["ibb"] = 0
+            d["war"] = None
+            tracked_bat_splits[d["season"]].append(d)
+
+        # Export per-team batting splits (for historical seasons & WAR per stint)
+        hist_bat_splits: Dict[int, List[dict]] = defaultdict(list)
+        for r in conn.execute(
+            """SELECT season, team_id, stint_order, g, ab, r, h, doubles, triples, hr, rbi,
+                      bb, ibb, hbp, sf, k, sb, war
+               FROM season_team_batting
+               WHERE save_id = ? AND player_id = ? AND league_id = ?
+               ORDER BY season DESC, stint_order ASC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            hist_bat_splits[d["season"]].append(d)
+
+        # Fallback team_id map from export_season_batting
+        exp_bat_tid_by_season = {
+            r["season"]: r["team_id"]
+            for r in conn.execute(
+                """SELECT season, team_id FROM export_season_batting
+                   WHERE save_id = ? AND player_id = ? AND league_id = ? AND team_id > 0""",
+                (sid, player_id, target_lid),
+            )
+        }
+
         bat_seasons = [
             {**dict(r), "source": "tracked"}
             for r in conn.execute(
@@ -3453,6 +3602,50 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             if r["season"] not in tracked_bat_yrs
         ]
         bat_seasons = sorted(bat_seasons + hist_bat_seasons, key=lambda x: x["season"], reverse=True)
+
+        # Tracked per-team pitching splits
+        tracked_pit_splits: Dict[int, List[dict]] = defaultdict(list)
+        for r in conn.execute(
+            """SELECT gp.season, gp.team_id, MIN(gp.game_date) AS first_date,
+                      COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
+                      SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.r) AS r,
+                      SUM(gp.er) AS er, SUM(gp.bb) AS bb, SUM(gp.hbp) AS hbp, SUM(gp.k) AS k, SUM(gp.hr) AS hr
+               FROM game_pitching gp
+               JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+               WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
+               GROUP BY gp.season, gp.team_id
+               ORDER BY gp.season DESC, first_date ASC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            d["war"] = None
+            tracked_pit_splits[d["season"]].append(d)
+
+        hist_pit_splits: Dict[int, List[dict]] = defaultdict(list)
+        for r in conn.execute(
+            """SELECT season, team_id, stint_order, g, gs, w, l, sv, outs, h, r, er, bb, hbp, k, hr, war
+               FROM season_team_pitching
+               WHERE save_id = ? AND player_id = ? AND league_id = ?
+               ORDER BY season DESC, stint_order ASC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            hist_pit_splits[d["season"]].append(d)
+
+        exp_pit_tid_by_season = {
+            r["season"]: r["team_id"]
+            for r in conn.execute(
+                """SELECT season, team_id FROM export_season_pitching
+                   WHERE save_id = ? AND player_id = ? AND league_id = ? AND team_id > 0""",
+                (sid, player_id, target_lid),
+            )
+        }
 
         pit_seasons = [
             {**dict(r), "source": "tracked"}
@@ -3536,6 +3729,37 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
                 bat_war_sum += float(s["war"])
                 bat_war_has = True
 
+            # Attach per-season team name & multi-team splits
+            stints = tracked_bat_splits.get(s["season"]) if s["source"] == "tracked" else hist_bat_splits.get(s["season"])
+            if stints and len(stints) == 1:
+                s["team_name"] = stints[0]["team_name"]
+                s["team_abbr"] = stints[0]["team_abbr"]
+                s["is_multi_team"] = False
+                s["team_splits"] = []
+            elif stints and len(stints) >= 2:
+                # Supplement per-stint WAR from export splits if tracked
+                exp_war_by_tid = {x["team_id"]: x.get("war") for x in hist_bat_splits.get(s["season"], [])}
+                enriched_splits = []
+                for sp_row in stints:
+                    if sp_row.get("war") is None and sp_row["team_id"] in exp_war_by_tid:
+                        sp_row["war"] = exp_war_by_tid[sp_row["team_id"]]
+                    sp_adv = calc_batting_advanced(sp_row, ctx, park_pf=1.0)
+                    sp_row["woba"] = sp_adv["woba"]
+                    sp_row["wrc"] = sp_adv["wrc"]
+                    sp_row["wrc_plus"] = sp_adv["wrc_plus"]
+                    enriched_splits.append(sp_row)
+                s["team_name"] = "시즌 종합"
+                s["team_abbr"] = "시즌 종합"
+                s["is_multi_team"] = True
+                s["team_splits"] = enriched_splits
+            else:
+                fb_tid = exp_bat_tid_by_season.get(s["season"])
+                tn, ta = _team_disp(fb_tid)
+                s["team_name"] = tn
+                s["team_abbr"] = ta
+                s["is_multi_team"] = False
+                s["team_splits"] = []
+
         batting_career_adv = {
             "woba": round(bat_w_woba / bat_w_pa, 3) if bat_w_pa > 0 else None,
             "wrc": round(bat_w_wrc, 1) if bat_w_pa > 0 else None,
@@ -3566,6 +3790,36 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             if s.get("war") is not None:
                 pit_war_sum += float(s["war"])
                 pit_war_has = True
+
+            # Attach per-season team name & multi-team splits
+            stints = tracked_pit_splits.get(s["season"]) if s["source"] == "tracked" else hist_pit_splits.get(s["season"])
+            if stints and len(stints) == 1:
+                s["team_name"] = stints[0]["team_name"]
+                s["team_abbr"] = stints[0]["team_abbr"]
+                s["is_multi_team"] = False
+                s["team_splits"] = []
+            elif stints and len(stints) >= 2:
+                exp_war_by_tid = {x["team_id"]: x.get("war") for x in hist_pit_splits.get(s["season"], [])}
+                enriched_splits = []
+                for sp_row in stints:
+                    if sp_row.get("war") is None and sp_row["team_id"] in exp_war_by_tid:
+                        sp_row["war"] = exp_war_by_tid[sp_row["team_id"]]
+                    sp_adv = calc_pitching_advanced(sp_row, ctx, park_pf=1.0)
+                    sp_row["fip"] = sp_adv["fip"]
+                    sp_row["era_minus"] = sp_adv["era_minus"]
+                    sp_row["fip_minus"] = sp_adv["fip_minus"]
+                    enriched_splits.append(sp_row)
+                s["team_name"] = "시즌 종합"
+                s["team_abbr"] = "시즌 종합"
+                s["is_multi_team"] = True
+                s["team_splits"] = enriched_splits
+            else:
+                fb_tid = exp_pit_tid_by_season.get(s["season"])
+                tn, ta = _team_disp(fb_tid)
+                s["team_name"] = tn
+                s["team_abbr"] = ta
+                s["is_multi_team"] = False
+                s["team_splits"] = []
 
         pitching_career_adv = {
             "fip": round(pit_w_fip / pit_w_outs, 2) if pit_w_outs > 0 else None,
@@ -3631,37 +3885,44 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             )
         ]
 
-        ps_bat_seasons = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT gb.season, COUNT(*) AS g, SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h,
-                          SUM(gb.doubles) AS doubles, SUM(gb.triples) AS triples, SUM(gb.hr) AS hr,
-                          SUM(gb.rbi) AS rbi, SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf,
-                          SUM(gb.k) AS k, SUM(gb.sb) AS sb
-                   FROM game_batting gb
-                   JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 1
-                   WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
-                   GROUP BY gb.season ORDER BY gb.season DESC""",
-                (sid, player_id, target_lid),
-            )
-        ]
+        ps_bat_seasons = []
+        for r in conn.execute(
+            """SELECT gb.season, gb.team_id, COUNT(*) AS g, SUM(gb.ab) AS ab, SUM(gb.r) AS r, SUM(gb.h) AS h,
+                      SUM(gb.doubles) AS doubles, SUM(gb.triples) AS triples, SUM(gb.hr) AS hr,
+                      SUM(gb.rbi) AS rbi, SUM(gb.bb) AS bb, SUM(gb.hbp) AS hbp, SUM(gb.sf) AS sf,
+                      SUM(gb.k) AS k, SUM(gb.sb) AS sb
+               FROM game_batting gb
+               JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 1
+               WHERE gb.save_id = ? AND gb.player_id = ? AND gb.league_id = ?
+               GROUP BY gb.season, gb.team_id ORDER BY gb.season DESC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            ps_bat_seasons.append(d)
 
-        ps_pit_seasons = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT gp.season, COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
-                          SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.r) AS r,
-                          SUM(gp.er) AS er, SUM(gp.bb) AS bb, SUM(gp.k) AS k, SUM(gp.hr) AS hr
-                   FROM game_pitching gp
-                   JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 1
-                   WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
-                   GROUP BY gp.season ORDER BY gp.season DESC""",
-                (sid, player_id, target_lid),
-            )
-        ]
+        ps_pit_seasons = []
+        for r in conn.execute(
+            """SELECT gp.season, gp.team_id, COUNT(*) AS g, SUM(gp.is_starter) AS gs, SUM(gp.w) AS w, SUM(gp.l) AS l,
+                      SUM(gp.sv) AS sv, SUM(gp.outs) AS outs, SUM(gp.h) AS h, SUM(gp.r) AS r,
+                      SUM(gp.er) AS er, SUM(gp.bb) AS bb, SUM(gp.k) AS k, SUM(gp.hr) AS hr
+               FROM game_pitching gp
+               JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 1
+               WHERE gp.save_id = ? AND gp.player_id = ? AND gp.league_id = ?
+               GROUP BY gp.season, gp.team_id ORDER BY gp.season DESC""",
+            (sid, player_id, target_lid),
+        ):
+            d = dict(r)
+            tn, ta = _team_disp(d["team_id"])
+            d["team_name"] = tn
+            d["team_abbr"] = ta
+            ps_pit_seasons.append(d)
 
     return {
         "player": p_dict,
+        "org_profile": org_profile,
         "batting_seasons": bat_seasons,
         "pitching_seasons": pit_seasons,
         "batting_career_adv": batting_career_adv,
@@ -3674,6 +3935,190 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
         "feats": feats,
         "events": events,
     }
+
+
+@app.post("/api/org/import-csv")
+def api_org_import_csv(team_id: Optional[int] = None):
+    save = get_active_save()
+    if not save:
+        raise HTTPException(status_code=400, detail="활성화된 OOTP 세이브가 없습니다.")
+    org_tid = team_id or save.get("focus_team_id")
+    if not org_tid:
+        raise HTTPException(status_code=400, detail="상단 바에서 '내 팀'을 먼저 선택해주세요.")
+    try:
+        return import_org_roster_from_save(save["id"], int(org_tid))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"CSV 로스터 불러오기 실패: {exc}")
+
+
+@app.get("/api/org/roster")
+def api_org_roster(
+    team_id: Optional[int] = None,
+    level: Optional[str] = None,
+    pos: Optional[str] = None,
+    q: Optional[str] = None,
+    only_40man: bool = False,
+    only_prospects: bool = False,
+    exclude_il: bool = False,
+):
+    save = get_active_save()
+    if not save:
+        return {"imported": False, "meta": None, "org_team_id": None, "affiliates": [], "players": []}
+    org_tid = team_id or save.get("focus_team_id")
+    if not org_tid:
+        return {"imported": False, "meta": None, "org_team_id": None, "affiliates": [], "players": []}
+
+    with get_conn() as conn:
+        _, loc_p, loc_t = _loc_helpers(conn, save["id"])
+        return fetch_org_roster(
+            conn=conn,
+            save_id=save["id"],
+            org_team_id=int(org_tid),
+            level=level,
+            pos=pos,
+            q=q,
+            only_40man=only_40man,
+            only_prospects=only_prospects,
+            exclude_il=exclude_il,
+            loc_player=loc_p,
+            loc_team=loc_t,
+        )
+
+
+@app.post("/api/org/favorites/toggle")
+def api_org_toggle_favorite(
+    player_id: int = Query(...),
+    team_id: Optional[int] = None,
+    is_favorite: Optional[bool] = None,
+):
+    save = get_active_save()
+    if not save:
+        raise HTTPException(status_code=400, detail="활성화된 OOTP 세이브가 없습니다.")
+    org_tid = team_id or save.get("focus_team_id")
+    if not org_tid:
+        raise HTTPException(status_code=400, detail="상단 바에서 '내 팀'을 먼저 선택해주세요.")
+    with get_conn() as conn:
+        res = toggle_org_player_favorite(
+            conn=conn,
+            save_id=save["id"],
+            org_team_id=int(org_tid),
+            player_id=int(player_id),
+            is_favorite=is_favorite,
+        )
+        conn.commit()
+        return res
+
+
+class GmBoardCreateReq(BaseModel):
+    name: str
+    clone_board_id: Optional[int] = None
+
+
+class GmBoardRenameReq(BaseModel):
+    name: str
+
+
+class GmBoardSlotItem(BaseModel):
+    player_id: int
+    pos_box: str
+    slot_key: str
+    sort_order: int = 0
+    note: str = ""
+
+
+class GmBoardSlotsSaveReq(BaseModel):
+    slots: List[GmBoardSlotItem] = []
+
+
+def _resolve_active_org(team_id: Optional[int]) -> tuple[int, int]:
+    save = get_active_save()
+    if not save:
+        raise HTTPException(status_code=400, detail="활성화된 OOTP 세이브가 없습니다.")
+    org_tid = team_id or save.get("focus_team_id")
+    if not org_tid:
+        raise HTTPException(status_code=400, detail="상단 바에서 '내 팀'을 먼저 선택해주세요.")
+    return int(save["id"]), int(org_tid)
+
+
+@app.get("/api/org/gm-boards")
+def api_org_list_gm_boards(team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        res = list_gm_boards(conn, save_id, org_tid)
+        conn.commit()
+        return res
+
+
+@app.post("/api/org/gm-boards")
+def api_org_create_gm_board(body: GmBoardCreateReq, team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        try:
+            res = create_gm_board(conn, save_id, org_tid, body.name, body.clone_board_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        conn.commit()
+        return res
+
+
+@app.put("/api/org/gm-boards/{board_id}")
+def api_org_rename_gm_board(board_id: int, body: GmBoardRenameReq, team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        try:
+            res = rename_gm_board(conn, save_id, org_tid, board_id, body.name)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        conn.commit()
+        return res
+
+
+@app.delete("/api/org/gm-boards/{board_id}")
+def api_org_delete_gm_board(board_id: int, team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        try:
+            res = delete_gm_board(conn, save_id, org_tid, board_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        conn.commit()
+        return res
+
+
+@app.put("/api/org/gm-boards/{board_id}/slots")
+def api_org_save_gm_board_slots(board_id: int, body: GmBoardSlotsSaveReq, team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        try:
+            res = save_gm_board_slots(
+                conn,
+                save_id,
+                org_tid,
+                board_id,
+                [s.model_dump() for s in body.slots],
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        conn.commit()
+        return res
+
+
+@app.post("/api/org/gm-boards/{board_id}/reset")
+def api_org_reset_gm_board(board_id: int, team_id: Optional[int] = None):
+    save_id, org_tid = _resolve_active_org(team_id)
+    with get_conn() as conn:
+        try:
+            res = reset_gm_board_slots(conn, save_id, org_tid, board_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc))
+        conn.commit()
+        return res
 
 
 app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")

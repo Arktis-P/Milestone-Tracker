@@ -81,6 +81,7 @@ def parse_batting_export(
     target_league_ids: Set[int],
     baseline_before_season: int,
     min_year: Optional[int] = None,
+    collect_team_splits: Optional[Dict[Tuple[int, int, int, int], dict]] = None,
 ) -> Tuple[
     Dict[Tuple[int, int], dict],  # (player_id, league_id) -> baseline totals (< baseline_before_season)
     Dict[Tuple[int, int, int], dict],  # (player_id, league_id, season) -> per-season totals
@@ -98,6 +99,7 @@ def parse_batting_export(
     baselines: Dict[Tuple[int, int], dict] = {}
     seasons: Dict[Tuple[int, int, int], dict] = {}
     names: Dict[int, str] = {}
+    stint_counters: Dict[Tuple[int, int, int], int] = {}
 
     if not path.exists():
         return baselines, seasons, names
@@ -188,6 +190,37 @@ def parse_batting_export(
                 if war is not None:
                     srec["war"] = round((srec["war"] or 0.0) + war, 2)
 
+            if collect_team_splits is not None:
+                tkey = (pid, league_id, year, team_id)
+                trec = collect_team_splits.get(tkey)
+                if trec is None:
+                    st_ord = stint_counters.get(skey, 0) + 1
+                    stint_counters[skey] = st_ord
+                    collect_team_splits[tkey] = {
+                        "stint_order": st_ord,
+                        "g": g, "ab": ab, "r": r, "h": h,
+                        "doubles": d2, "triples": d3, "hr": hr,
+                        "rbi": rbi, "bb": bb, "ibb": ibb, "hbp": hbp, "sf": sf, "k": k, "sb": sb,
+                        "war": war,
+                    }
+                else:
+                    trec["g"] += g
+                    trec["ab"] += ab
+                    trec["r"] += r
+                    trec["h"] += h
+                    trec["doubles"] += d2
+                    trec["triples"] += d3
+                    trec["hr"] += hr
+                    trec["rbi"] += rbi
+                    trec["bb"] += bb
+                    trec["ibb"] += ibb
+                    trec["hbp"] += hbp
+                    trec["sf"] += sf
+                    trec["k"] += k
+                    trec["sb"] += sb
+                    if war is not None:
+                        trec["war"] = round((trec["war"] or 0.0) + war, 2)
+
             if year < baseline_before_season:
                 bkey = (pid, league_id)
                 brec = baselines.get(bkey)
@@ -227,6 +260,7 @@ def parse_pitching_export(
     target_league_ids: Set[int],
     baseline_before_season: int,
     min_year: Optional[int] = None,
+    collect_team_splits: Optional[Dict[Tuple[int, int, int, int], dict]] = None,
 ) -> Tuple[
     Dict[Tuple[int, int], dict],
     Dict[Tuple[int, int, int], dict],
@@ -244,6 +278,7 @@ def parse_pitching_export(
     baselines: Dict[Tuple[int, int], dict] = {}
     seasons: Dict[Tuple[int, int, int], dict] = {}
     names: Dict[int, str] = {}
+    stint_counters: Dict[Tuple[int, int, int], int] = {}
 
     if not path.exists():
         return baselines, seasons, names
@@ -330,6 +365,35 @@ def parse_pitching_export(
                 srec["hr"] += hr
                 if war is not None:
                     srec["war"] = round((srec["war"] or 0.0) + war, 2)
+
+            if collect_team_splits is not None:
+                tkey = (pid, league_id, year, team_id)
+                trec = collect_team_splits.get(tkey)
+                if trec is None:
+                    st_ord = stint_counters.get(skey, 0) + 1
+                    stint_counters[skey] = st_ord
+                    collect_team_splits[tkey] = {
+                        "stint_order": st_ord,
+                        "g": g, "gs": gs, "w": w, "l": l, "sv": sv,
+                        "outs": outs, "h": h, "r": r, "er": er, "bb": bb, "hbp": hbp, "k": k, "hr": hr,
+                        "war": war,
+                    }
+                else:
+                    trec["g"] += g
+                    trec["gs"] += gs
+                    trec["w"] += w
+                    trec["l"] += l
+                    trec["sv"] += sv
+                    trec["outs"] += outs
+                    trec["h"] += h
+                    trec["r"] += r
+                    trec["er"] += er
+                    trec["bb"] += bb
+                    trec["hbp"] += hbp
+                    trec["k"] += k
+                    trec["hr"] += hr
+                    if war is not None:
+                        trec["war"] = round((trec["war"] or 0.0) + war, 2)
 
             if year < baseline_before_season:
                 bkey = (pid, league_id)

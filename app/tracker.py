@@ -1070,10 +1070,43 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             r["league_id"]: r["tracked"]
             for r in conn.execute("SELECT league_id, tracked FROM leagues WHERE save_id = ?", (save_id,))
         }
+        ms_row = conn.execute(
+            "SELECT value FROM app_settings WHERE key = 'minor_stats_mode'"
+        ).fetchone()
+        live_minor_box = bool(ms_row and ms_row["value"] == "live_boxscore")
+        org_minor_league_ids: Set[int] = set()
+        org_minor_team_ids: Set[int] = set()
+        existing_minor_box_info: Dict[Tuple[str, str], Tuple[int, Optional[float]]] = {}
+        existing_minor_gid_season: Dict[int, int] = {}
+        if live_minor_box:
+            for r in conn.execute(
+                "SELECT league_id, team_id FROM org_affiliates WHERE save_id = ? AND level_code != 'MLB'",
+                (save_id,),
+            ):
+                if r["league_id"]:
+                    org_minor_league_ids.add(int(r["league_id"]))
+                if r["team_id"]:
+                    org_minor_team_ids.add(int(r["team_id"]))
+            if org_minor_team_ids:
+                existing_minor_box_info = {
+                    (r["box_file"], r["game_date"]): (r["game_id"], r["box_mtime"])
+                    for r in conn.execute(
+                        "SELECT box_file, game_date, game_id, box_mtime FROM org_minor_games WHERE save_id = ?",
+                        (save_id,),
+                    )
+                }
+                existing_minor_gid_season = {
+                    r["game_id"]: r["season"]
+                    for r in conn.execute(
+                        "SELECT game_id, season FROM org_minor_games WHERE save_id = ?",
+                        (save_id,),
+                    )
+                }
 
     box_dir = save_path / "news" / "html" / "box_scores"
     new_games_count = 0
     updated_games_count = 0
+    new_minor_games_count = 0
     new_feats_count = 0
     skipped_untracked = 0
     skipped_cutoff_boxes = 0
@@ -1082,6 +1115,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
     re_title_date = re.compile(r"<title>[^<]*?(\d{2})/(\d{2})/(\d{4})[^<]*</title>", re.IGNORECASE)
 
     parsed_boxes: List[Tuple[ParsedBoxScore, float, Optional[int]]] = []
+    parsed_minor_boxes: List[Tuple[ParsedBoxScore, float, Optional[int]]] = []
     if box_dir.exists():
         for entry in box_dir.iterdir():
             m = re_box_gid.match(entry.name)
@@ -1093,6 +1127,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             except OSError:
                 continue
             m_td = re_title_date.search(head)
+            f_date: Optional[str] = None
             replace_gid: Optional[int] = None
             if m_td:
                 f_date = f"{m_td.group(3)}-{m_td.group(1)}-{m_td.group(2)}"
@@ -1121,7 +1156,30 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                                 (save_id, lid, lname, tracked_leagues_map[lid]),
                             )
                     if not tracked_leagues_map[lid]:
-                        skipped_untracked += 1
+                        if live_minor_box and lid in org_minor_league_ids:
+                            minor_replace_gid: Optional[int] = None
+                            if f_date is not None:
+                                m_ex = existing_minor_box_info.get((entry.name, f_date))
+                                if m_ex is not None:
+                                    ex_mgid, ex_mmtime = m_ex
+                                    if ex_mmtime is not None and entry_mtime > ex_mmtime + 1.5:
+                                        minor_replace_gid = ex_mgid
+                                    else:
+                                        continue
+                            mbox = parse_box_score_file(entry)
+                            if (
+                                mbox
+                                and not mbox.is_exhibition
+                                and (mbox.away_team_id in org_minor_team_ids or mbox.home_team_id in org_minor_team_ids)
+                                and not _is_blocked_by_rollback_cutoff(mbox.game_date, entry_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime)
+                            ):
+                                if minor_replace_gid is not None:
+                                    mbox.game_id = minor_replace_gid
+                                elif mbox.game_id in existing_minor_gid_season and existing_minor_gid_season[mbox.game_id] != mbox.season:
+                                    mbox.game_id = mbox.season * 100000 + mbox.game_id
+                                parsed_minor_boxes.append((mbox, entry_mtime, minor_replace_gid))
+                        else:
+                            skipped_untracked += 1
                         continue
 
             box = parse_box_score_file(entry)
@@ -1646,6 +1704,54 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
         sync_season_park_factors(conn, save_id, save_path, current_season_hint=world_season)
         compute_and_store_league_contexts(conn, save_id)
 
+    # Persist live minor league box scores for org affiliates (isolated from MLB milestones)
+    if parsed_minor_boxes:
+        parsed_minor_boxes.sort(key=lambda item: (item[0].game_date, item[0].game_id))
+        with get_conn() as conn:
+            for mbox, entry_mtime, minor_replace_gid in parsed_minor_boxes:
+                if minor_replace_gid is not None:
+                    conn.execute("DELETE FROM org_minor_game_batting WHERE save_id = ? AND game_id = ?", (save_id, minor_replace_gid))
+                    conn.execute("DELETE FROM org_minor_game_pitching WHERE save_id = ? AND game_id = ?", (save_id, minor_replace_gid))
+                conn.execute(
+                    """INSERT OR REPLACE INTO org_minor_games
+                       (save_id, game_id, league_id, game_date, season, away_team_id, home_team_id, box_file, box_mtime)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        save_id, mbox.game_id, mbox.league_id, mbox.game_date, mbox.season,
+                        mbox.away_team_id, mbox.home_team_id, mbox.box_file, entry_mtime,
+                    ),
+                )
+                for tid, batters, pitchers in (
+                    (mbox.away_team_id, mbox.away_batting, mbox.away_pitching),
+                    (mbox.home_team_id, mbox.home_batting, mbox.home_pitching),
+                ):
+                    if tid not in org_minor_team_ids:
+                        continue
+                    for b in batters:
+                        conn.execute(
+                            """INSERT OR REPLACE INTO org_minor_game_batting
+                               (save_id, game_id, player_id, team_id, league_id, season, game_date,
+                                ab, r, h, doubles, triples, hr, rbi, bb, hbp, sf, k, sb)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                save_id, mbox.game_id, b.player_id, tid, mbox.league_id, mbox.season, mbox.game_date,
+                                b.ab, b.r, b.h, b.doubles, b.triples, b.hr, b.rbi, b.bb, b.hbp, b.sf, b.k, b.sb,
+                            ),
+                        )
+                    for p in pitchers:
+                        conn.execute(
+                            """INSERT OR REPLACE INTO org_minor_game_pitching
+                               (save_id, game_id, player_id, team_id, league_id, season, game_date,
+                                is_starter, outs, h, r, er, bb, k, hr, w, l, sv, hld)
+                               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                save_id, mbox.game_id, p.player_id, tid, mbox.league_id, mbox.season, mbox.game_date,
+                                1 if p.is_starter else 0, p.outs, p.h, p.r, p.er, p.bb, p.k, p.hr, p.w, p.l, p.sv, p.hld,
+                            ),
+                        )
+                if minor_replace_gid is None:
+                    new_minor_games_count += 1
+
     # Recompute milestones (career, season, and rule-based game feats) + sync localization
     new_milestones = recalculate_milestones(save_id)
 
@@ -1658,6 +1764,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
         "save_id": save_id,
         "new_games": new_games_count,
         "updated_games": updated_games_count,
+        "new_minor_games": new_minor_games_count,
         "skipped_untracked_games": skipped_untracked,
         "skipped_cutoff_boxes": skipped_cutoff_boxes,
         "new_feats": new_feats_count,
@@ -4126,11 +4233,13 @@ def import_and_verify_exports(save_id: int, force_full: bool = False) -> Dict[st
     )
     inc_min_season: Optional[int] = min(prev_max_by_lid.values()) if can_incremental else None
 
+    bat_team_splits: Dict[Tuple[int, int, int, int], dict] = {}
+    pit_team_splits: Dict[Tuple[int, int, int, int], dict] = {}
     bat_base, bat_seasons, bat_names = parse_batting_export(
-        bat_file, tracked_lids, min_box_season, min_year=inc_min_season
+        bat_file, tracked_lids, min_box_season, min_year=inc_min_season, collect_team_splits=bat_team_splits
     )
     pit_base, pit_seasons, pit_names = parse_pitching_export(
-        pit_file, tracked_lids, min_box_season, min_year=inc_min_season
+        pit_file, tracked_lids, min_box_season, min_year=inc_min_season, collect_team_splits=pit_team_splits
     )
     roster_names = parse_roster_names(exp_dir)
 
@@ -4175,6 +4284,46 @@ def import_and_verify_exports(save_id: int, force_full: bool = False) -> Dict[st
                     if yr >= inc_min_season
                 ],
             )
+            conn.execute(
+                "DELETE FROM season_team_batting WHERE save_id = ? AND season >= ?",
+                (save_id, inc_min_season),
+            )
+            conn.execute(
+                "DELETE FROM season_team_pitching WHERE save_id = ? AND season >= ?",
+                (save_id, inc_min_season),
+            )
+            conn.executemany(
+                """INSERT OR REPLACE INTO season_team_batting
+                   (save_id, player_id, league_id, season, team_id, stint_order,
+                    g, ab, r, h, doubles, triples, hr, rbi, bb, ibb, hbp, sf, k, sb, war)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, tid, d["stint_order"],
+                        d["g"], d["ab"], d["r"], d["h"], d["doubles"], d["triples"], d["hr"],
+                        d["rbi"], d["bb"], d.get("ibb", 0), d.get("hbp", 0), d.get("sf", 0),
+                        d["k"], d["sb"], d.get("war"),
+                    )
+                    for (pid, lid, yr, tid), d in bat_team_splits.items()
+                    if yr >= inc_min_season
+                ],
+            )
+            conn.executemany(
+                """INSERT OR REPLACE INTO season_team_pitching
+                   (save_id, player_id, league_id, season, team_id, stint_order,
+                    g, gs, w, l, sv, outs, h, r, er, bb, hbp, k, hr, war)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, tid, d["stint_order"],
+                        d["g"], d["gs"], d["w"], d["l"], d["sv"], d["outs"],
+                        d["h"], d.get("r", 0), d["er"], d["bb"], d.get("hbp", 0),
+                        d["k"], d["hr"], d.get("war"),
+                    )
+                    for (pid, lid, yr, tid), d in pit_team_splits.items()
+                    if yr >= inc_min_season
+                ],
+            )
         else:
             # Full mode: clear and reload baselines, historical seasons & export season calibration tables
             conn.execute("DELETE FROM career_baseline_batting WHERE save_id = ?", (save_id,))
@@ -4183,6 +4332,39 @@ def import_and_verify_exports(save_id: int, force_full: bool = False) -> Dict[st
             conn.execute("DELETE FROM historical_seasons_pitching WHERE save_id = ?", (save_id,))
             conn.execute("DELETE FROM export_season_batting WHERE save_id = ?", (save_id,))
             conn.execute("DELETE FROM export_season_pitching WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM season_team_batting WHERE save_id = ?", (save_id,))
+            conn.execute("DELETE FROM season_team_pitching WHERE save_id = ?", (save_id,))
+
+            conn.executemany(
+                """INSERT OR REPLACE INTO season_team_batting
+                   (save_id, player_id, league_id, season, team_id, stint_order,
+                    g, ab, r, h, doubles, triples, hr, rbi, bb, ibb, hbp, sf, k, sb, war)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, tid, d["stint_order"],
+                        d["g"], d["ab"], d["r"], d["h"], d["doubles"], d["triples"], d["hr"],
+                        d["rbi"], d["bb"], d.get("ibb", 0), d.get("hbp", 0), d.get("sf", 0),
+                        d["k"], d["sb"], d.get("war"),
+                    )
+                    for (pid, lid, yr, tid), d in bat_team_splits.items()
+                ],
+            )
+            conn.executemany(
+                """INSERT OR REPLACE INTO season_team_pitching
+                   (save_id, player_id, league_id, season, team_id, stint_order,
+                    g, gs, w, l, sv, outs, h, r, er, bb, hbp, k, hr, war)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        save_id, pid, lid, yr, tid, d["stint_order"],
+                        d["g"], d["gs"], d["w"], d["l"], d["sv"], d["outs"],
+                        d["h"], d.get("r", 0), d["er"], d["bb"], d.get("hbp", 0),
+                        d["k"], d["hr"], d.get("war"),
+                    )
+                    for (pid, lid, yr, tid), d in pit_team_splits.items()
+                ],
+            )
 
             conn.executemany(
                 """INSERT INTO career_baseline_batting

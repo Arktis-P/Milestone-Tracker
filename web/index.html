@@ -105,6 +105,14 @@
           </div>
 
           <div>
+            <div class="nav-group-label">Front Office</div>
+            <button class="nav-item" data-tab="org">
+              <span>구단 뎁스 · 팜</span>
+              <span class="nav-count" id="navCntOrg">-</span>
+            </button>
+          </div>
+
+          <div>
             <div class="nav-group-label">Records</div>
             <button class="nav-item" data-tab="milestones">
               <span>마일스톤</span>
@@ -766,6 +774,38 @@
               </div>
             </div>
 
+            <div class="panel" style="margin-bottom:8px;">
+              <div class="panel-head">
+                <h2>마이너리그 성적 업데이트 방식 (구단 뎁스 · 팜)</h2>
+                <span class="panel-meta" id="settingsMinorStatsMeta">기본: CSV / 스탯 파일 갱신 시</span>
+              </div>
+              <div class="minor-mode-wrap">
+                <div class="minor-mode-options">
+                  <label class="minor-mode-card">
+                    <input type="radio" name="minorStatsMode" value="stats_file" checked />
+                    <div class="minor-mode-body">
+                      <div class="minor-mode-title">CSV / 스탯 파일 갱신 시 업데이트 <span class="tag tag-green">기본 · 권장</span></div>
+                      <div class="minor-mode-desc">OOTP에서 <code>Export Data to CSV Files</code> 후 <b>[CSV 로스터 갱신]</b>을 누를 때 MLB 및 산하 마이너리그 성적·성장 스냅샷을 함께 반영합니다. 세이브 폴더 용량이 늘어나지 않습니다.</div>
+                    </div>
+                  </label>
+                  <label class="minor-mode-card">
+                    <input type="radio" name="minorStatsMode" value="live_boxscore" />
+                    <div class="minor-mode-body">
+                      <div class="minor-mode-title">매 경기 박스스코어 실시간 업데이트 <span class="tag tag-accent">게임 설정 변경 필요</span></div>
+                      <div class="minor-mode-desc">동기화할 때마다 내 구단 산하 마이너리그 경기 박스스코어를 자동 파싱해 성적을 매 경기 누적합니다. (MLB 마일스톤 기록과는 완전 분리 저장)</div>
+                    </div>
+                  </label>
+                </div>
+                <div id="minorLiveBoxNotice" class="minor-mode-notice hidden">
+                  <b>OOTP 게임 저장 설정 변경 안내:</b> 매 경기 마이너리그 성적을 실시간 추적하려면 OOTP 게임 내
+                  <code>GAME → Game Settings → Save Box Scores from...</code> 옵션을
+                  <b>최소 <code>Human Organizations</code></b> (내 구단 산하 마이너만 저장 · 가장 효율적),
+                  <b>최고 <code>All Leagues</code></b> (모든 리그 저장)으로 변경해야 합니다.
+                  <span class="muted">(기본값인 <code>All Major Leagues</code> 상태에서는 마이너리그 박스스코어가 생성되지 않습니다.)</span>
+                </div>
+              </div>
+            </div>
+
             <div class="dash-grid">
               <div class="panel">
                 <div class="panel-head">
@@ -822,6 +862,429 @@
           <!-- Settings Subtab 4: Setup Guide -->
           <div id="subtab-set-guide" class="subtab-panel">
             <div id="settingsGuideBody" class="guide-container"></div>
+          </div>
+        </section>
+
+        <!-- 6. FRONT OFFICE: ORG DEPTH & FARM -->
+        <section id="tab-org" class="tab-panel">
+          <div class="org-header-bar">
+            <div class="org-header-left">
+              <div class="subtab-group" data-group="org">
+                <button class="subtab-btn active" data-subtab="org-board">보드 보기</button>
+                <button class="subtab-btn" data-subtab="org-gmboard">단장 보드</button>
+                <button class="subtab-btn" data-subtab="org-roster">전체 로스터</button>
+                <button class="subtab-btn" data-subtab="org-contracts">계약 · 로스터 관리</button>
+              </div>
+              <span class="org-meta" id="orgImportMeta">CSV 데이터 미불러옴</span>
+            </div>
+            <div class="org-header-right">
+              <button id="btnOrgImportCsv" class="btn btn-primary" title="OOTP 세이브의 import_export/csv 폴더에서 내 팀과 산하 마이너리그 전체 로스터를 불러옵니다">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+                  <polyline points="7 10 12 15 17 10"/>
+                  <line x1="12" y1="15" x2="12" y2="3"/>
+                </svg>
+                <span id="btnOrgImportCsvLabel">CSV 로스터 갱신</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Global Empty / Not Imported State -->
+          <div id="orgGlobalEmpty" class="panel" style="display:none;">
+            <div id="orgGlobalEmptyBody" class="empty-state" style="padding: 42px 24px;"></div>
+          </div>
+
+          <!-- Subtab 1: GM Depth Board (Baseball Field View) -->
+          <div id="subtab-org-board" class="subtab-panel active">
+            <div class="toolbar-strip depth-toolbar">
+              <div class="toolbar-left">
+                <div class="filter-row">
+                  <span class="filter-label">SHOW</span>
+                  <select id="boardShowFilter" class="ctrl-select" style="min-width:142px;">
+                    <option value="all">전체 조직</option>
+                    <option value="favorites">★ 즐겨찾기만</option>
+                    <option value="prospects">유망주만 (MLB≤75일)</option>
+                    <option value="40man">40인 로스터</option>
+                    <option value="callup">콜업 대기권 (AAA·AA)</option>
+                    <option value="mlb_ready">MLB + 콜업권 (MLB~AA)</option>
+                  </select>
+                </div>
+                <div class="filter-row">
+                  <span class="filter-label">RANKED BY</span>
+                  <select id="boardSortBy" class="ctrl-select" style="min-width:136px;">
+                    <option value="depth">뎁스 종합 (레벨+능력)</option>
+                    <option value="ovr">현재 능력 (OVR)</option>
+                    <option value="pot">잠재력 (POT)</option>
+                    <option value="level">리그 레벨 순</option>
+                    <option value="age">어린 나이 순</option>
+                  </select>
+                </div>
+                <div class="filter-row">
+                  <span class="filter-label">레벨</span>
+                  <div class="chip-bar" id="boardLevelChips"></div>
+                </div>
+              </div>
+              <div class="toolbar-right">
+                <label class="org-toggle-chk" title="즐겨찾기(★) 등록 선수를 각 포지션 목록 최상단에 우선 표시합니다">
+                  <input type="checkbox" id="boardFavFirst" checked /> <span>★ 즐겨찾기 우선</span>
+                </label>
+                <label class="org-toggle-chk" title="주 포지션 외에도 수비 가능한 부포지션 박스에 흐린 자석 태그로 함께 표시합니다">
+                  <input type="checkbox" id="boardShowSecondary" /> <span>부포지션 흐린 표시</span>
+                </label>
+                <label class="org-toggle-chk">
+                  <input type="checkbox" id="boardExcludeIL" /> <span>부상자 제외</span>
+                </label>
+                <input id="boardSearchInput" type="search" class="ctrl-input org-search-input" placeholder="보드 내 선수 검색..." />
+                <span class="panel-meta" id="boardSummaryMeta">-</span>
+              </div>
+            </div>
+
+            <div class="depth-workspace" id="depthWorkspace">
+              <div class="depth-field-col">
+                <div class="depth-field-stage">
+                <!-- SVG Baseball Field Canvas -->
+                <svg class="depth-field-svg" viewBox="0 0 1200 760" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+                  <defs>
+                    <radialGradient id="fieldGrassGrad" cx="50%" cy="76%" r="72%">
+                      <stop offset="0%" stop-color="#2e6b36"/>
+                      <stop offset="65%" stop-color="#24572c"/>
+                      <stop offset="100%" stop-color="#1b4322"/>
+                    </radialGradient>
+                    <pattern id="grassStripes" width="44" height="44" patternUnits="userSpaceOnUse">
+                      <rect width="22" height="44" fill="rgba(255,255,255,0.032)"/>
+                    </pattern>
+                    <radialGradient id="dirtGrad" cx="50%" cy="62%" r="55%">
+                      <stop offset="0%" stop-color="#9b6f4e"/>
+                      <stop offset="100%" stop-color="#7c5539"/>
+                    </radialGradient>
+                    <clipPath id="fairFieldClip">
+                      <path d="M 600 726 L 88 290 A 620 560 0 0 1 1112 290 Z"/>
+                    </clipPath>
+                  </defs>
+
+                  <!-- Stadium Dark Surround -->
+                  <rect width="1200" height="760" fill="#171b22"/>
+
+                  <!-- Outer Warning Track -->
+                  <path d="M 600 742 L 66 286 A 648 585 0 0 1 1134 286 Z" fill="#6f4d35" stroke="#4d3524" stroke-width="3"/>
+
+                  <!-- Outfield Fair Grass + Mowed Stripes -->
+                  <path d="M 600 726 L 88 290 A 620 560 0 0 1 1112 290 Z" fill="url(#fieldGrassGrad)"/>
+                  <rect width="1200" height="760" fill="url(#grassStripes)" clip-path="url(#fairFieldClip)"/>
+
+                  <!-- Infield Dirt Cutout -->
+                  <path d="M 600 732 L 382 544 A 242 225 0 0 1 818 544 Z" fill="url(#dirtGrad)" opacity="0.95"/>
+
+                  <!-- Infield Grass Diamond -->
+                  <polygon points="600,458 726,568 600,678 474,568" fill="#2a6432"/>
+
+                  <!-- Foul Lines -->
+                  <line x1="600" y1="712" x2="88" y2="290" stroke="rgba(255,255,255,0.68)" stroke-width="2.5"/>
+                  <line x1="600" y1="712" x2="1112" y2="290" stroke="rgba(255,255,255,0.68)" stroke-width="2.5"/>
+
+                  <!-- Home Plate Dirt Circle -->
+                  <circle cx="600" cy="706" r="32" fill="#8d6446"/>
+                  <!-- Pitcher's Mound -->
+                  <circle cx="600" cy="568" r="24" fill="#8d6446" stroke="#755036" stroke-width="1.5"/>
+                  <rect x="593" y="566" width="14" height="4" rx="1" fill="#e8edf2"/>
+
+                  <!-- Bases (2B, 1B, 3B, Home) -->
+                  <rect x="593" y="451" width="14" height="14" transform="rotate(45 600 458)" fill="#f0f4f8"/>
+                  <rect x="719" y="561" width="14" height="14" transform="rotate(45 726 568)" fill="#f0f4f8"/>
+                  <rect x="467" y="561" width="14" height="14" transform="rotate(45 474 568)" fill="#f0f4f8"/>
+                  <polygon points="600,715 593,708 593,702 607,702 607,708" fill="#f0f4f8"/>
+                </svg>
+
+                <!-- Positioned Depth Boxes Overlay -->
+                <div class="depth-field-grid" id="depthFieldGrid">
+                  <div class="depth-pos-box pos-LF" data-pos-box="LF"></div>
+                  <div class="depth-pos-box pos-CF" data-pos-box="CF"></div>
+                  <div class="depth-pos-box pos-RF" data-pos-box="RF"></div>
+                  <div class="depth-pos-box pos-3B" data-pos-box="3B"></div>
+                  <div class="depth-pos-box pos-SS" data-pos-box="SS"></div>
+                  <div class="depth-pos-box pos-2B" data-pos-box="2B"></div>
+                  <div class="depth-pos-box pos-1B" data-pos-box="1B"></div>
+                  <div class="depth-pos-box pos-SP" data-pos-box="SP"></div>
+                  <div class="depth-pos-box pos-C" data-pos-box="C"></div>
+                  <div class="depth-pos-box pos-RP" data-pos-box="RP"></div>
+                </div>
+              </div>
+
+              <!-- Optional DH Strip (shown only when DH primary players exist in filtered view) -->
+              <div id="depthDhStrip" class="depth-dh-strip hidden"></div>
+              </div>
+
+              <!-- Right-side Quick Inspector Drawer (always visible) -->
+              <aside id="orgInspectorDrawer" class="org-inspector">
+                <div class="org-inspector-head" id="orgInspectorHead">
+                  <div class="org-inspector-title-wrap">
+                    <div class="org-inspector-name-row">
+                      <span id="inspLevelBadge" class="lvl-badge hidden"></span>
+                      <h3 id="inspPlayerName">선수 선택</h3>
+                    </div>
+                    <div id="inspPlayerSub" class="org-inspector-sub">보드에서 선수를 클릭하세요</div>
+                    <div id="inspPlayerVitals" class="org-inspector-vitals hidden"></div>
+                  </div>
+                  <div class="org-inspector-head-actions">
+                    <button type="button" id="btnInspFavorite" class="insp-fav-btn hidden" title="즐겨찾기 등록/해제">☆</button>
+                    <button type="button" id="btnCloseInspector" class="btn btn-xs btn-secondary hidden" title="선택 해제">×</button>
+                  </div>
+                </div>
+                <div id="orgInspectorBody" class="org-inspector-body"></div>
+                <div id="orgInspectorFoot" class="org-inspector-foot hidden">
+                  <button type="button" id="btnInspOpenPlayerDb" class="btn btn-primary" style="width:100%;">선수 DB 상세 기록 보기 →</button>
+                </div>
+              </aside>
+            </div>
+          </div>
+
+          <!-- Subtab 2: GM Planning Board (Season Roster Construction) -->
+          <div id="subtab-org-gmboard" class="subtab-panel">
+            <div class="toolbar-strip gm-toolbar">
+              <div class="toolbar-left">
+                <div class="filter-row">
+                  <span class="filter-label">보드</span>
+                  <select id="gmBoardSelect" class="ctrl-select" style="min-width:168px;">
+                    <option value="">기본 시즌 구상</option>
+                  </select>
+                </div>
+                <button type="button" id="btnGmBoardNew" class="btn btn-xs btn-secondary">+ 새 보드</button>
+                <button type="button" id="btnGmBoardRename" class="btn btn-xs btn-secondary">이름 변경</button>
+                <button type="button" id="btnGmBoardDelete" class="btn btn-xs btn-secondary">삭제</button>
+                <div id="gmBoardNameForm" class="gm-inline-form hidden">
+                  <input type="text" id="gmBoardNameInput" class="ctrl-input gm-name-input" placeholder="보드 이름 입력 (예: 2047 개막전 구상)" maxlength="60" />
+                  <label id="gmBoardCloneWrap" class="org-toggle-chk" title="현재 보드의 배치를 복사해 새 보드를 만듭니다">
+                    <input type="checkbox" id="gmBoardCloneChk" checked /> <span>현재 배치 복사</span>
+                  </label>
+                  <button type="button" id="btnGmBoardNameOk" class="btn btn-xs btn-primary">저장</button>
+                  <button type="button" id="btnGmBoardNameCancel" class="btn btn-xs btn-secondary">취소</button>
+                </div>
+              </div>
+              <div class="toolbar-right">
+                <button type="button" id="btnGmFillStarters" class="btn btn-xs btn-primary" title="현재 MLB 로스터 기준으로 각 포지션 주전, 1~5선발, 마무리/필승조/추격조를 자동으로 채웁니다">MLB 주전 채우기</button>
+                <button type="button" id="btnGmBoardReset" class="btn btn-xs btn-secondary" title="현재 보드의 모든 배치를 비웁니다">보드 비우기</button>
+                <span class="panel-meta" id="gmBoardCountMeta">배치 0명</span>
+              </div>
+            </div>
+
+            <div class="depth-workspace gm-workspace">
+              <div class="depth-field-col">
+                <div class="depth-field-stage">
+                  <!-- SVG Baseball Field Canvas (shared design with 보드 보기) -->
+                  <svg class="depth-field-svg" viewBox="0 0 1200 760" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+                    <defs>
+                      <radialGradient id="gmFieldGrassGrad" cx="50%" cy="76%" r="72%">
+                        <stop offset="0%" stop-color="#2e6b36"/>
+                        <stop offset="65%" stop-color="#24572c"/>
+                        <stop offset="100%" stop-color="#1b4322"/>
+                      </radialGradient>
+                      <pattern id="gmGrassStripes" width="44" height="44" patternUnits="userSpaceOnUse">
+                        <rect width="22" height="44" fill="rgba(255,255,255,0.032)"/>
+                      </pattern>
+                      <radialGradient id="gmDirtGrad" cx="50%" cy="62%" r="55%">
+                        <stop offset="0%" stop-color="#9b6f4e"/>
+                        <stop offset="100%" stop-color="#7c5539"/>
+                      </radialGradient>
+                      <clipPath id="gmFairFieldClip">
+                        <path d="M 600 726 L 88 290 A 620 560 0 0 1 1112 290 Z"/>
+                      </clipPath>
+                    </defs>
+
+                    <rect width="1200" height="760" fill="#171b22"/>
+                    <path d="M 600 742 L 66 286 A 648 585 0 0 1 1134 286 Z" fill="#6f4d35" stroke="#4d3524" stroke-width="3"/>
+                    <path d="M 600 726 L 88 290 A 620 560 0 0 1 1112 290 Z" fill="url(#gmFieldGrassGrad)"/>
+                    <rect width="1200" height="760" fill="url(#gmGrassStripes)" clip-path="url(#gmFairFieldClip)"/>
+                    <path d="M 600 732 L 382 544 A 242 225 0 0 1 818 544 Z" fill="url(#gmDirtGrad)" opacity="0.95"/>
+                    <polygon points="600,458 726,568 600,678 474,568" fill="#2a6432"/>
+                    <line x1="600" y1="712" x2="88" y2="290" stroke="rgba(255,255,255,0.68)" stroke-width="2.5"/>
+                    <line x1="600" y1="712" x2="1112" y2="290" stroke="rgba(255,255,255,0.68)" stroke-width="2.5"/>
+                    <circle cx="600" cy="706" r="32" fill="#8d6446"/>
+                    <circle cx="600" cy="568" r="24" fill="#8d6446" stroke="#755036" stroke-width="1.5"/>
+                    <rect x="593" y="566" width="14" height="4" rx="1" fill="#e8edf2"/>
+                    <rect x="593" y="451" width="14" height="14" transform="rotate(45 600 458)" fill="#f0f4f8"/>
+                    <rect x="719" y="561" width="14" height="14" transform="rotate(45 726 568)" fill="#f0f4f8"/>
+                    <rect x="467" y="561" width="14" height="14" transform="rotate(45 474 568)" fill="#f0f4f8"/>
+                    <polygon points="600,715 593,708 593,702 607,702 607,708" fill="#f0f4f8"/>
+                  </svg>
+
+                  <!-- 11 Positioned GM Depth Boxes Overlay (LF/CF/RF · 3B/SS/2B/1B · SP/C/DH/RP) -->
+                  <div class="depth-field-grid gm-field-overlay" id="gmFieldOverlay">
+                    <div class="depth-pos-box gm-pos-box gm-pos-LF" data-gm-box="LF"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-CF" data-gm-box="CF"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-RF" data-gm-box="RF"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-3B" data-gm-box="3B"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-SS" data-gm-box="SS"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-2B" data-gm-box="2B"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-1B" data-gm-box="1B"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-SP" data-gm-box="SP"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-C"  data-gm-box="C"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-DH" data-gm-box="DH"></div>
+                    <div class="depth-pos-box gm-pos-box gm-pos-RP" data-gm-box="RP"></div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Right-side Position Player Picker (same 318px frame as Quick Inspector) -->
+              <aside class="gm-picker-panel" id="gmPickerPanel">
+                <div class="gm-picker-head">
+                  <div class="gm-picker-target-kicker">선택된 배치 슬롯</div>
+                  <div class="gm-picker-target-title" id="gmPickerTargetTitle">슬롯을 선택하세요</div>
+                  <div class="gm-picker-target-sub" id="gmPickerTargetSub">좌측 보드에서 빈 칸이나 슬롯을 클릭하면 해당 포지션 후보가 표시됩니다</div>
+                </div>
+                <div class="gm-picker-controls">
+                  <div class="gm-picker-mode-row">
+                    <div class="chip-group" id="gmPickerScopeChips">
+                      <button type="button" class="chip active" data-scope="pos">가능 포지션</button>
+                      <button type="button" class="chip" data-scope="all">전체 조직</button>
+                    </div>
+                    <label class="org-toggle-chk" title="보드에 아직 배치되지 않은 선수만 표시합니다">
+                      <input type="checkbox" id="gmPickerUnassignedOnly" /> <span>미배치만</span>
+                    </label>
+                  </div>
+                  <div class="gm-picker-search-row">
+                    <input type="search" id="gmPickerSearch" class="ctrl-input gm-picker-search" placeholder="후보 선수 검색..." />
+                    <select id="gmPickerSort" class="ctrl-select gm-picker-sort" aria-label="후보 정렬">
+                      <option value="ovr">OVR 순</option>
+                      <option value="pot">POT 순</option>
+                      <option value="level">레벨 순</option>
+                      <option value="age">어린 나이 순</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="gm-picker-list" id="gmPickerList"></div>
+              </aside>
+            </div>
+          </div>
+
+          <!-- Subtab 3: Full Organization Roster & Season Stats Table -->
+          <div id="subtab-org-roster" class="subtab-panel">
+            <!-- Affiliate & Level Summary Strip -->
+            <div id="orgAffiliateStrip" class="org-affiliate-strip"></div>
+
+            <!-- Filter Bar -->
+            <div class="filter-bar org-filter-bar" id="orgFilterBar">
+              <div class="chip-group" id="orgStatRoleChips">
+                <button class="chip active" data-role="bat">타자 스탯</button>
+                <button class="chip" data-role="pit">투수 스탯</button>
+                <button class="chip" data-role="all">전체 요약</button>
+              </div>
+              <select id="orgPosSelect" class="ctrl-select org-pos-select" aria-label="포지션 필터">
+                <option value="">전체 포지션</option>
+                <option value="BAT">모든 타자</option>
+                <option value="PIT">모든 투수</option>
+                <option value="IF">모든 내야수 (1B·2B·3B·SS)</option>
+                <option value="OF">모든 외야수 (LF·CF·RF)</option>
+                <option value="SP">SP (선발)</option>
+                <option value="RP">RP (불펜)</option>
+                <option value="CL">CL (마무리)</option>
+                <option value="C">C (포수)</option>
+                <option value="1B">1B (1루수)</option>
+                <option value="2B">2B (2루수)</option>
+                <option value="3B">3B (3루수)</option>
+                <option value="SS">SS (유격수)</option>
+                <option value="LF">LF (좌익수)</option>
+                <option value="CF">CF (중견수)</option>
+                <option value="RF">RF (우익수)</option>
+                <option value="DH">DH (지명타자)</option>
+              </select>
+              <div class="org-filter-toggles">
+                <label class="org-toggle-chk"><input type="checkbox" id="orgChk40Man" /> <span>40인만</span></label>
+                <label class="org-toggle-chk"><input type="checkbox" id="orgChkProspects" /> <span>유망주만 (MLB≤75일)</span></label>
+                <label class="org-toggle-chk"><input type="checkbox" id="orgChkExcludeIL" /> <span>부상자 제외</span></label>
+                <input id="orgSearchInput" type="search" class="ctrl-input org-search-input" placeholder="선수명 · 포지션 검색..." />
+              </div>
+            </div>
+
+            <!-- Roster Stats Table Panel -->
+            <div class="panel org-roster-panel">
+              <div class="panel-head">
+                <h2 id="orgRosterPanelTitle">전체 조직 선수 목록 · 시즌 성적</h2>
+                <div style="display:flex;align-items:center;gap:8px;">
+                  <span class="tag tag-neutral" id="orgStatsModeBadge" style="font-size:10.5px;">성적: CSV 스탯</span>
+                  <button type="button" id="btnGoMinorStatsSetting" class="btn btn-xs btn-secondary" title="마이너리그 성적 업데이트 방식(CSV vs 매 경기 박스스코어) 설정">성적 갱신 설정</button>
+                  <span class="panel-meta" id="orgRosterCountMeta">-</span>
+                </div>
+              </div>
+              <div id="orgRosterEmpty" class="empty-state" style="display:none; padding: 36px 20px;"></div>
+              <div class="table-scroll org-roster-scroll" id="orgRosterTableWrap">
+                <table class="data-table org-roster-table">
+                  <thead id="orgRosterHead"></thead>
+                  <tbody id="orgRosterBody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- Subtab 3: Contracts, Rule 5, Options & Roster Status Management -->
+          <div id="subtab-org-contracts" class="subtab-panel">
+            <!-- Affiliate & Level Summary Strip -->
+            <div id="orgContractAffiliateStrip" class="org-affiliate-strip"></div>
+
+            <!-- Contract / Roster Status Filter Bar -->
+            <div class="filter-bar org-filter-bar" id="orgContractFilterBar">
+              <div class="chip-group" id="orgContractFilterChips">
+                <button class="chip active" data-cfilter="all">전체</button>
+                <button class="chip" data-cfilter="rule5">룰5 대상</button>
+                <button class="chip" data-cfilter="fa_mlb">시즌 후 FA (MLB)</button>
+                <button class="chip" data-cfilter="fa_minor">마이너 FA 예정</button>
+                <button class="chip" data-cfilter="no_options">옵션 소진 (0)</button>
+                <button class="chip" data-cfilter="dfa_waivers">DFA · 웨이버</button>
+                <button class="chip" data-cfilter="40man">40인 로스터</button>
+                <button class="chip" data-cfilter="il">부상자 (IL)</button>
+              </div>
+              <div class="org-filter-toggles">
+                <select id="orgContractPosSelect" class="ctrl-select org-pos-select" aria-label="포지션 필터">
+                  <option value="">전체 포지션</option>
+                  <option value="BAT">모든 타자</option>
+                  <option value="PIT">모든 투수</option>
+                  <option value="IF">모든 내야수 (1B·2B·3B·SS)</option>
+                  <option value="OF">모든 외야수 (LF·CF·RF)</option>
+                  <option value="SP">SP (선발)</option>
+                  <option value="RP">RP (불펜)</option>
+                  <option value="CL">CL (마무리)</option>
+                  <option value="C">C (포수)</option>
+                  <option value="1B">1B (1루수)</option>
+                  <option value="2B">2B (2루수)</option>
+                  <option value="3B">3B (3루수)</option>
+                  <option value="SS">SS (유격수)</option>
+                  <option value="LF">LF (좌익수)</option>
+                  <option value="CF">CF (중견수)</option>
+                  <option value="RF">RF (우익수)</option>
+                  <option value="DH">DH (지명타자)</option>
+                </select>
+                <input id="orgContractSearchInput" type="search" class="ctrl-input org-search-input" placeholder="선수명 · 포지션 검색..." />
+              </div>
+            </div>
+
+            <!-- Contracts & Roster Status Table Panel -->
+            <div class="panel org-roster-panel">
+              <div class="panel-head">
+                <h2 id="orgContractsPanelTitle">계약 · 룰5 · 옵션 · 로스터 관리</h2>
+                <span class="panel-meta" id="orgContractsCountMeta">-</span>
+              </div>
+              <div id="orgContractsEmpty" class="empty-state" style="display:none; padding: 36px 20px;"></div>
+              <div class="table-scroll org-roster-scroll" id="orgContractsTableWrap">
+                <table class="data-table org-roster-table">
+                  <thead>
+                    <tr>
+                      <th style="width:56px;">레벨</th>
+                      <th style="width:148px;">소속팀</th>
+                      <th style="width:52px;">포지션</th>
+                      <th style="min-width:136px;">선수명</th>
+                      <th style="width:44px; text-align:right;">나이</th>
+                      <th style="width:92px; text-align:center;">OVR / POT</th>
+                      <th style="min-width:150px;">로스터 상태</th>
+                      <th style="width:68px; text-align:center;">잔여옵션</th>
+                      <th style="width:80px; text-align:center;">룰5 보호</th>
+                      <th style="width:96px; text-align:center;">FA 잔여</th>
+                      <th style="width:88px; text-align:right;">연봉</th>
+                      <th style="width:92px; text-align:right;">서비스타임</th>
+                    </tr>
+                  </thead>
+                  <tbody id="orgContractsBody"></tbody>
+                </table>
+              </div>
+            </div>
           </div>
         </section>
       </main>

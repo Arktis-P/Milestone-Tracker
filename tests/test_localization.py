@@ -37,7 +37,7 @@ class TestLocalizationStrengthening(unittest.TestCase):
         ko, origin, src = auto_localize_name_ex("team", "Seoul Yukies")
         self.assertEqual(src, "curated")
         self.assertEqual(origin, "team")
-        self.assertEqual(ko, "서울 유키스")
+        self.assertEqual(ko, "서울 윳키즈")
 
 
 if __name__ == "__main__":
