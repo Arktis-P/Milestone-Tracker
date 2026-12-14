@@ -1184,19 +1184,32 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
         ev_cnt = conn.execute(f"SELECT COUNT(*) FROM league_events WHERE {e_where}", e_params).fetchone()[0]
 
         # Detect completed regular seasons not yet covered by Export stats
-        # Only prompt during postseason/offseason of the LATEST season (hide once the next season has started!)
+        # Only prompt once postseason is finished / offseason has arrived (so OOTP can actually export the season)
+        # and hide once the next season's games have started!
         from .tracker import _get_completed_seasons
         comp_seasons = _get_completed_seasons(conn, sid)
         latest_by_lid = {
             r["league_id"]: r["ms"]
             for r in conn.execute("SELECT league_id, MAX(season) AS ms FROM games WHERE save_id = ? GROUP BY league_id", (sid,))
         }
+        g_all_game = conn.execute("SELECT MAX(game_date) FROM games WHERE save_id = ?", (sid,)).fetchone()[0]
+        g_all_ev = conn.execute(
+            "SELECT MAX(event_date) FROM league_events WHERE save_id = ? AND event_date IS NOT NULL AND event_date != ''",
+            (sid,),
+        ).fetchone()[0]
+        global_dates = [d for d in (g_all_game, g_all_ev) if d]
+        global_latest_activity_date = max(global_dates) if global_dates else None
+
         unverified_seasons = []
         lid_to_abbr = {l["league_id"]: (l["abbr"] or l["name"]) for l in leagues}
         for (c_lid, c_yr), (end_dt, _sched) in sorted(comp_seasons.items(), key=lambda x: (-x[0][1], x[0][0])):
             if league_id and c_lid != league_id:
                 continue
             if c_yr < latest_by_lid.get(c_lid, c_yr):
+                continue
+            # Wait until postseason/offseason rollover (Nov 1+) before prompting, since OOTP does not archive
+            # the completed season into player_*_stats.txt while playoffs are still underway.
+            if global_latest_activity_date and global_latest_activity_date < f"{c_yr}-11-01":
                 continue
             max_ver = int(settings.get(f"export_max_season_{sid}_{c_lid}", "0") or 0)
             if c_yr > max_ver:
@@ -1205,6 +1218,7 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
                     "league_abbr": lid_to_abbr.get(c_lid, str(c_lid)),
                     "season": c_yr,
                     "end_date": end_dt,
+                    "export_max_season": max_ver,
                 })
 
         unloc_active = conn.execute(
@@ -1227,14 +1241,6 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
         ).fetchone()[0]
         scope_dates = [d for d in (latest_game_date, latest_event_date, latest_ms_date) if d]
         latest_activity_date = max(scope_dates) if scope_dates else None
-
-        g_all_game = conn.execute("SELECT MAX(game_date) FROM games WHERE save_id = ?", (sid,)).fetchone()[0]
-        g_all_ev = conn.execute(
-            "SELECT MAX(event_date) FROM league_events WHERE save_id = ? AND event_date IS NOT NULL AND event_date != ''",
-            (sid,),
-        ).fetchone()[0]
-        global_dates = [d for d in (g_all_game, g_all_ev) if d]
-        global_latest_activity_date = max(global_dates) if global_dates else None
 
         has_baseline = (
             conn.execute("SELECT 1 FROM career_baseline_batting WHERE save_id = ? LIMIT 1", (sid,)).fetchone() is not None
@@ -2729,18 +2735,18 @@ def api_dashboard_watchlist():
         ):
             pit_career[int(r["player_id"])] = {"w": r["w"] or 0, "sv": r["sv"] or 0, "k": r["k"] or 0}
 
-    # Imminent countdowns (strict & relaxed) and active streaks for watched players
-    strict_cds = get_countdowns(sid, player_ids=watch_ids, limit=80, relax_threshold=False)
-    relaxed_cds = get_countdowns(sid, player_ids=watch_ids, limit=160, relax_threshold=True)
+    # Imminent countdowns (single relaxed pass using is_near flag) and active streaks for watched players
+    all_watch_cds = get_countdowns(sid, player_ids=watch_ids, limit=160, relax_threshold=True)
     streaks = get_active_streaks(sid, limit=40, include_player_ids=watch_ids)
 
     strict_by_pid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-    for c in strict_cds:
-        strict_by_pid[int(c["player_id"])].append(c)
     relaxed_by_pid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
-    for c in relaxed_cds:
-        if c.get("scope") == "career":
-            relaxed_by_pid[int(c["player_id"])].append(c)
+    for c in all_watch_cds:
+        pid_c = int(c["player_id"])
+        if c.get("is_near"):
+            strict_by_pid[pid_c].append(c)
+        elif c.get("scope") == "career":
+            relaxed_by_pid[pid_c].append(c)
     streak_by_pid: Dict[int, Dict[str, Any]] = {}
     for s in streaks:
         pid = int(s["player_id"])
@@ -3753,11 +3759,14 @@ def api_players(
         if not candidates:
             return {"players": []}
 
-        # Batch-aggregate stats in 6 fast GROUP BY queries instead of 10 correlated subqueries per player
-        use_pid_filter = bool(q_low or team_id) and len(candidates) <= 400
+        # Batch-aggregate stats using materialized player_season_* tables (100x faster than scanning game_batting)
+        from .tracker import _ensure_season_summaries
+        _ensure_season_summaries(conn, sid)
+
+        use_pid_filter = len(candidates) <= 400
         pid_list = list({int(c["player_id"]) for c in candidates}) if use_pid_filter else []
-        lid_clause = " AND league_id = ?" if league_id else ""
-        lid_params: List[Any] = [league_id] if league_id else []
+        lid_clause = " AND league_id = ?" if (league_id and not watched_only) else ""
+        lid_params: List[Any] = [league_id] if (league_id and not watched_only) else []
 
         def _in_clause(col: str) -> tuple[str, List[Any]]:
             if not use_pid_filter:
@@ -3766,21 +3775,18 @@ def api_players(
             return f" AND {col} IN ({ph})", pid_list
 
         bat_map: Dict[tuple[int, int], tuple[int, int]] = {}
-        in_c, in_p = _in_clause("gb.player_id")
-        gb_lid_c = " AND gb.league_id = ?" if league_id else ""
+        in_c, in_p = _in_clause("player_id")
         for r in conn.execute(
             f"""
-            SELECT gb.player_id, gb.league_id, SUM(gb.h) AS h, SUM(gb.hr) AS hr
-            FROM game_batting gb
-            JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-            WHERE gb.save_id = ?{gb_lid_c}{in_c}
-            GROUP BY gb.player_id, gb.league_id
+            SELECT player_id, league_id, SUM(h) AS h, SUM(hr) AS hr
+            FROM player_season_batting
+            WHERE save_id = ?{lid_clause}{in_c}
+            GROUP BY player_id, league_id
             """,
             [sid] + lid_params + in_p,
         ):
             bat_map[(r["player_id"], r["league_id"])] = (r["h"] or 0, r["hr"] or 0)
 
-        in_c, in_p = _in_clause("player_id")
         for r in conn.execute(
             f"""
             SELECT player_id, league_id, SUM(h) AS h, SUM(hr) AS hr
@@ -3795,15 +3801,12 @@ def api_players(
             bat_map[k] = (ph + (r["h"] or 0), phr + (r["hr"] or 0))
 
         pit_map: Dict[tuple[int, int], tuple[int, int]] = {}
-        in_c, in_p = _in_clause("gp.player_id")
-        gp_lid_c = " AND gp.league_id = ?" if league_id else ""
         for r in conn.execute(
             f"""
-            SELECT gp.player_id, gp.league_id, SUM(gp.w) AS w, SUM(gp.k) AS k
-            FROM game_pitching gp
-            JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
-            WHERE gp.save_id = ?{gp_lid_c}{in_c}
-            GROUP BY gp.player_id, gp.league_id
+            SELECT player_id, league_id, SUM(w) AS w, SUM(k) AS k
+            FROM player_season_pitching
+            WHERE save_id = ?{lid_clause}{in_c}
+            GROUP BY player_id, league_id
             """,
             [sid] + lid_params + in_p,
         ):

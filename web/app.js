@@ -417,7 +417,8 @@ async function loadTeamOptions() {
 }
 
 async function refreshStatus(prefetchedStatus = null) {
-  const initialSt = prefetchedStatus || (await api("/api/status"));
+  const preScopeQs = state.leagueInitialized ? activeScopeParams() : "";
+  const initialSt = prefetchedStatus || (await api("/api/status" + preScopeQs));
   const trackedLeagues = (initialSt.leagues || []).filter((x) => x.tracked);
 
   const lf = document.getElementById("leagueFilter");
@@ -448,9 +449,10 @@ async function refreshStatus(prefetchedStatus = null) {
   syncCustomSelect(lf);
 
   const scopeQs = activeScopeParams();
+  const needRefetchStatus = scopeQs && scopeQs !== preScopeQs;
   const [, st] = await Promise.all([
     loadTeamOptions(),
-    scopeQs ? api("/api/status" + scopeQs) : Promise.resolve(initialSt),
+    needRefetchStatus ? api("/api/status" + scopeQs) : Promise.resolve(initialSt),
   ]);
   state.status = st;
   const c = st.counts || {};
@@ -760,8 +762,38 @@ function renderDashboardWatchlist(wl) {
   }).join("");
 }
 
+function _applyWatchlistUiState(playerId, isW) {
+  const btn = document.getElementById("btnWatchToggle");
+  if (btn && Number(btn.dataset.pid) === Number(playerId)) {
+    btn.classList.toggle("active", isW);
+    btn.innerHTML = isW ? `<span class="watch-star">★</span> 관심선수` : `<span>☆</span> 관심선수`;
+    btn.title = isW ? "관심선수 해제" : "관심선수로 등록 (대시보드 집중 표시 · 타팀 포함)";
+  }
+  const starEl = document.getElementById("playerHeroWatchStar");
+  if (starEl) starEl.style.display = isW ? "" : "none";
+  // Update matching row in Players DB table immediately without re-fetching 200 rows
+  const row = document.querySelector(`#playersBody tr[data-pid="${playerId}"]`);
+  if (row) {
+    row.classList.toggle("row-watched", isW);
+    const nameTd = row.children[1];
+    if (nameTd) {
+      const existingStar = nameTd.querySelector(".watch-star");
+      if (isW && !existingStar) {
+        nameTd.insertAdjacentHTML("afterbegin", `<span class="watch-star" title="관심선수">★</span>`);
+      } else if (!isW && existingStar) {
+        existingStar.remove();
+      }
+    }
+  }
+}
+
 async function toggleWatchlistPlayer(playerId, ev) {
   if (ev) ev.stopPropagation();
+  const btn = document.getElementById("btnWatchToggle");
+  const prevW = btn && Number(btn.dataset.pid) === Number(playerId) ? btn.classList.contains("active") : false;
+  const nextW = !prevW;
+  // Optimistic instant UI update
+  _applyWatchlistUiState(playerId, nextW);
   try {
     const res = await api("/api/watchlist/toggle", {
       method: "POST",
@@ -769,17 +801,14 @@ async function toggleWatchlistPlayer(playerId, ev) {
       body: JSON.stringify({ player_id: playerId }),
     });
     const isW = Boolean(res.is_watched);
-    const btn = document.getElementById("btnWatchToggle");
-    if (btn && Number(btn.dataset.pid) === Number(playerId)) {
-      btn.classList.toggle("active", isW);
-      btn.innerHTML = isW ? `<span class="watch-star">★</span> 관심선수` : `<span>☆</span> 관심선수`;
-      btn.title = isW ? "관심선수 해제" : "관심선수로 등록 (대시보드 집중 표시 · 타팀 포함)";
-    }
-    const starEl = document.getElementById("playerHeroWatchStar");
-    if (starEl) starEl.style.display = isW ? "" : "none";
+    _applyWatchlistUiState(playerId, isW);
     showToast(isW ? "관심선수로 등록되었습니다." : "관심선수에서 해제되었습니다.");
-    if (state.activeTab === "players") loadPlayers();
+    if (state.activeTab === "players" && document.getElementById("watchedOnlyCheck")?.checked) {
+      loadPlayers();
+    }
   } catch (e) {
+    // Rollback optimistic UI on error
+    _applyWatchlistUiState(playerId, prevW);
     showToast(e.message || "관심선수 변경 실패", 3500);
   }
 }
@@ -1063,7 +1092,7 @@ async function loadPlayers() {
 
   document.getElementById("playersBody").innerHTML = data.players.length
     ? data.players.map((p) => `
-      <tr class="${state.selectedPlayerId === p.player_id ? "selected-row" : ""} ${p.is_watched ? "row-watched" : ""}" style="cursor:pointer;" onclick="openPlayer(${p.player_id})">
+      <tr data-pid="${p.player_id}" class="${state.selectedPlayerId === p.player_id ? "selected-row" : ""} ${p.is_watched ? "row-watched" : ""}" style="cursor:pointer;" onclick="openPlayer(${p.player_id})">
         <td class="num muted">${p.player_id}</td>
         <td>
           ${watchStarHtml(p.is_watched)}<span class="player-link">${esc(p.name)}</span>
@@ -3075,10 +3104,13 @@ function renderExportBanner(st) {
   if (unv.length > 0) {
     const top = unv[0];
     const btnLabel = "새 스탯 파일 확인 · 갱신";
+    const curExpNote = top.export_max_season
+      ? ` (현재 파일 최신: ${top.export_max_season}시즌)`
+      : "";
     banner.innerHTML = `
       <div class="banner-text">
-        <b>${esc(top.league_abbr)} ${top.season} 정규시즌 종료 감지 (${esc(top.end_date)})</b> —
-        OOTP에서 새 스탯 파일을 Export한 뒤 아래 버튼을 눌러 시즌 기록과 통산 기준선을 확인·갱신하세요.
+        <b>${esc(top.league_abbr)} ${top.season} 시즌 종료 감지</b>${esc(curExpNote)} —
+        OOTP에서 <b>오프시즌 전환(월드시리즈 종료·새해) 이후</b> 스탯 파일을 Export한 뒤 아래 버튼을 눌러 갱신하세요.
       </div>
       <div class="banner-actions">
         <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>

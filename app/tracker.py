@@ -4929,7 +4929,19 @@ def get_countdowns(
             return []
 
         lid_filter = "AND psb.league_id = ?" if (league_id and player_ids is None) else ""
-        lid_params = (save_id, league_id) if (league_id and player_ids is None) else (save_id,)
+        pid_filter_b = ""
+        pid_filter_p = ""
+        bat_params: List[Any] = [save_id]
+        pit_params: List[Any] = [save_id]
+        if league_id and player_ids is None:
+            bat_params.append(league_id)
+            pit_params.append(league_id)
+        if player_ids is not None:
+            ph = ",".join("?" for _ in player_ids)
+            pid_filter_b = f"AND psb.player_id IN ({ph})"
+            pid_filter_p = f"AND psp.player_id IN ({ph})"
+            bat_params.extend(player_ids)
+            pit_params.extend(player_ids)
 
         # Batting career & current season totals (regular season only, from materialized summary)
         bat_rows = conn.execute(
@@ -4951,9 +4963,9 @@ def get_countdowns(
                 FROM player_season_batting psb
                 LEFT JOIN career_baseline_batting cb
                   ON cb.save_id = psb.save_id AND cb.player_id = psb.player_id AND cb.league_id = psb.league_id
-                WHERE psb.save_id = ? {lid_filter}
+                WHERE psb.save_id = ? {lid_filter} {pid_filter_b}
                 GROUP BY psb.player_id, psb.league_id""",
-            lid_params,
+            bat_params,
         ).fetchall()
 
         lid_filter_p = "AND psp.league_id = ?" if (league_id and player_ids is None) else ""
@@ -4976,9 +4988,9 @@ def get_countdowns(
                 FROM player_season_pitching psp
                 LEFT JOIN career_baseline_pitching cp
                   ON cp.save_id = psp.save_id AND cp.player_id = psp.player_id AND cp.league_id = psp.league_id
-                WHERE psp.save_id = ? {lid_filter_p}
+                WHERE psp.save_id = ? {lid_filter_p} {pid_filter_p}
                 GROUP BY psp.player_id, psp.league_id""",
-            lid_params,
+            pit_params,
         ).fetchall()
 
         # Team games played & latest date in cur_season for deterministic Pace / ETA calculation
@@ -5066,14 +5078,13 @@ def get_countdowns(
                     continue
                 pct = val / thresh
                 cd_start = r.get("countdown_start")
-                if not relax_threshold:
-                    if cd_start is not None:
-                        if val < cd_start:
-                            continue
-                    else:
-                        min_pct = 0.85 if r["scope"] == "career" else 0.75
-                        if pct < min_pct:
-                            continue
+                if cd_start is not None:
+                    is_near = val >= cd_start
+                else:
+                    min_pct = 0.85 if r["scope"] == "career" else 0.75
+                    is_near = pct >= min_pct
+                if not relax_threshold and not is_near:
+                    continue
                 rem = thresh - val
                 est_date, pace_text = _estimate_eta(row, pinfo, r["stat_key"], r["scope"], rem)
                 results.append({
@@ -5094,6 +5105,7 @@ def get_countdowns(
                     "progress_pct": round(pct * 100, 1),
                     "est_date": est_date,
                     "pace_text": pace_text,
+                    "is_near": is_near,
                 })
 
     _eval_rows(bat_rows, "batting")
