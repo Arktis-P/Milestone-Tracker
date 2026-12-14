@@ -672,6 +672,118 @@ function renderTeamSeasonMilestones(data) {
   }
 }
 
+function watchStarHtml(isWatched) {
+  return isWatched ? `<span class="watch-star" title="관심선수">★</span>` : "";
+}
+
+function renderDashboardWatchlist(wl) {
+  const metaEl = document.getElementById("dashWatchlistMeta");
+  const gridEl = document.getElementById("dashWatchlistGrid");
+  if (!gridEl) return;
+  const list = (wl && wl.players) || [];
+  const nearCnt = list.filter((x) => x.imminent && x.imminent.is_near).length;
+  if (metaEl) {
+    metaEl.textContent = list.length
+      ? `${list.length}명 등록${nearCnt ? ` · 임박 ${nearCnt}명` : ""} · 마일스톤 임박순 · 타팀 포함`
+      : "등록된 관심선수 없음 · 타팀 포함";
+  }
+  if (!list.length) {
+    gridEl.innerHTML = `<div class="empty-state" style="grid-column:1/-1;padding:14px;">선수 DB에서 선수를 선택해 <b>★ 관심선수</b>로 등록하면, 타팀 선수 포함 임박한 마일스톤과 시즌 기록이 이곳에 집중 표시됩니다.</div>`;
+    return;
+  }
+
+  gridEl.innerHTML = list.map((p) => {
+    const im = p.imminent;
+    const isNear = Boolean(im && im.is_near);
+    const tierCls = isNear && im.tier ? `tier-${esc(im.tier)}` : "";
+    const teamPill = p.team_name
+      ? `<span class="watch-team ${p.is_other_team ? "other-team" : ""}" title="${p.is_other_team ? "타팀 소속 관심선수" : "소속팀"}">${esc(p.team_name)}</span>`
+      : "";
+    const posTag = p.position ? `<span class="watch-pos">${esc(p.position)}</span>` : "";
+    const retTag = p.is_retired ? `<span class="tag tag-neutral">은퇴</span>` : "";
+    const remBadge = isNear
+      ? `<span class="race-rem">-${im.remaining.toLocaleString()}</span>`
+      : (p.active_streak ? `<span class="race-rem">HOT</span>` : "");
+
+    let msHtml = "";
+    if (im) {
+      const pct = Math.max(0, Math.min(100, Number(im.progress_pct || 0)));
+      const tagCls = isNear
+        ? (im.scope === "career" ? "tag-gold" : "tag-accent")
+        : "tag-neutral";
+      const subText = isNear
+        ? (im.pace_text || "임박")
+        : `다음 목표 · -${im.remaining.toLocaleString()}`;
+      msHtml = `
+        <div class="race-tag-row">
+          <span class="tag ${tagCls}" title="${esc(im.label)}">${esc(im.label)}</span>
+          <span class="race-eta">${esc(subText)}</span>
+        </div>
+        <div class="race-prog-wrap">
+          <div class="race-prog-fill ${pct >= 95 ? "high" : ""}" style="width:${pct}%"></div>
+          <div class="race-prog-overlay">
+            <span class="race-prog-val">${im.current.toLocaleString()} / ${im.threshold.toLocaleString()}</span>
+            <span class="race-prog-pct">${Math.round(pct)}%</span>
+          </div>
+        </div>`;
+    } else {
+      msHtml = `<div class="watch-no-ms muted">임박한 마일스톤 없음</div>`;
+    }
+
+    const streakHtml = p.active_streak
+      ? `<div class="watch-streak-row"><span class="tag tag-green">${esc(p.active_streak.label)}</span></div>`
+      : "";
+    const seasonLine = p.season_summary
+      ? `<div class="watch-stat-line"><span class="watch-stat-yr">${p.season_year ? `${p.season_year}` : "시즌"}</span><span>${esc(p.season_summary)}</span></div>`
+      : "";
+    const careerLine = p.career_summary
+      ? `<div class="watch-career-line muted">${esc(p.career_summary)}</div>`
+      : "";
+
+    return `
+      <div class="race-card watch-card ${tierCls} ${isNear ? "watch-card-near" : ""}" onclick="openPlayer(${p.player_id})">
+        <div class="race-top">
+          <div class="race-who">
+            <span class="watch-star">★</span>
+            <span class="race-player" title="${esc(p.player_name)}">${esc(p.player_name)}</span>
+            ${posTag}
+            ${teamPill}
+            ${retTag}
+          </div>
+          ${remBadge}
+        </div>
+        ${msHtml}
+        ${streakHtml}
+        ${seasonLine}
+        ${careerLine}
+      </div>`;
+  }).join("");
+}
+
+async function toggleWatchlistPlayer(playerId, ev) {
+  if (ev) ev.stopPropagation();
+  try {
+    const res = await api("/api/watchlist/toggle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ player_id: playerId }),
+    });
+    const isW = Boolean(res.is_watched);
+    const btn = document.getElementById("btnWatchToggle");
+    if (btn && Number(btn.dataset.pid) === Number(playerId)) {
+      btn.classList.toggle("active", isW);
+      btn.innerHTML = isW ? `<span class="watch-star">★</span> 관심선수` : `<span>☆</span> 관심선수`;
+      btn.title = isW ? "관심선수 해제" : "관심선수로 등록 (대시보드 집중 표시 · 타팀 포함)";
+    }
+    const starEl = document.getElementById("playerHeroWatchStar");
+    if (starEl) starEl.style.display = isW ? "" : "none";
+    showToast(isW ? "관심선수로 등록되었습니다." : "관심선수에서 해제되었습니다.");
+    if (state.activeTab === "players") loadPlayers();
+  } catch (e) {
+    showToast(e.message || "관심선수 변경 실패", 3500);
+  }
+}
+
 async function loadDashboard() {
   const st = state.status;
   if (!st || !st.active_save) return;
@@ -690,13 +802,15 @@ async function loadDashboard() {
   renderExportBanner(st);
   renderSabermetricsBanner(st);
 
-  const [uni, hist, hl, teamSeason] = await Promise.all([
+  const [uni, hist, hl, teamSeason, wl] = await Promise.all([
     api("/api/milestones/unified" + activeScopeParams({ limit: 40 })),
     api("/api/milestones/unified" + activeScopeParams({ scope: "history", limit: 60 })),
     api("/api/dashboard/highlights" + activeScopeParams()),
     api("/api/dashboard/team-season-milestones" + activeScopeParams()),
+    api("/api/dashboard/watchlist").catch(() => ({ count: 0, players: [] })),
   ]);
 
+  renderDashboardWatchlist(wl);
   renderTeamSeasonMilestones(teamSeason);
 
   const showTeamOnCard = state.scopeMode !== "team";
@@ -711,9 +825,10 @@ async function loadDashboard() {
             ? `<span class="race-team">${esc(x.team_name)}</span>`
             : "";
           return `
-        <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
+        <div class="race-card tier-${esc(x.tier)} ${x.is_watched ? "watch-card-hl" : ""}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
             <div class="race-who">
+              ${watchStarHtml(x.is_watched)}
               <span class="race-player" title="${esc(x.player_name)}">${esc(x.player_name)}</span>
               ${teamHtml}
             </div>
@@ -747,9 +862,10 @@ async function loadDashboard() {
             : "";
           const shortLabel = (x.label || "").replace(/\s*진행\s*중$/, "");
           return `
-        <div class="race-card tier-${esc(x.tier)}" onclick="openPlayer(${x.player_id})">
+        <div class="race-card tier-${esc(x.tier)} ${x.is_watched ? "watch-card-hl" : ""}" onclick="openPlayer(${x.player_id})">
           <div class="race-top">
             <div class="race-who">
+              ${watchStarHtml(x.is_watched)}
               <span class="race-player" title="${esc(x.player_name)}">${esc(x.player_name)}</span>
               ${teamHtml}
             </div>
@@ -775,7 +891,7 @@ async function loadDashboard() {
   document.getElementById("dashMilestonesBody").innerHTML = recentRecs.length
     ? recentRecs.map((it) => {
         const whoHtml = it.player_id
-          ? `<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>`
+          ? `${watchStarHtml(it.is_watched)}<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>`
           : `<b>${esc(it.player_name)}</b>`;
         const detailTxt = `${it.opponent_name ? `${it.opponent_name} · ` : ""}${it.context || ""}`;
         const detailHtml = it.game_id
@@ -783,7 +899,7 @@ async function loadDashboard() {
           : esc(detailTxt);
         const scopeCls = it.scope === "game" ? "tag-green" : "tag-neutral";
         return `
-      <tr class="row-tier-${esc(it.tier)}">
+      <tr class="row-tier-${esc(it.tier)} ${it.is_watched ? "row-watched" : ""}">
         <td class="mono muted">${esc(it.date)}</td>
         <td>${tierBadge(it.tier)}</td>
         <td><span class="tag ${scopeCls}">${esc(SCOPE_LABELS[it.scope] || it.scope)}</span></td>
@@ -809,14 +925,14 @@ async function loadDashboard() {
   document.getElementById("dashEventsBody").innerHTML = recentHist.length
     ? recentHist.map((h) => {
         const whoHtml = h.player_id
-          ? `<span class="player-link" onclick="openPlayer(${h.player_id})">${esc(h.player_name)}</span>`
+          ? `${watchStarHtml(h.is_watched)}<span class="player-link" onclick="openPlayer(${h.player_id})">${esc(h.player_name)}</span>`
           : `<b>${esc(h.player_name || h.team_name || "-")}</b>`;
         const ctxText = h.context || h.label || "";
         const ctxHtml = h.message_id
           ? `<span class="player-link" onclick="jumpToEvent(${h.message_id})" title="클릭하여 원문 소식 보기">${esc(ctxText)}</span>`
           : esc(ctxText);
         return `
-      <tr class="row-tier-${esc(h.tier || "common")}">
+      <tr class="row-tier-${esc(h.tier || "common")} ${h.is_watched ? "row-watched" : ""}">
         <td class="mono muted">${esc(h.date || "-")}</td>
         <td class="dash-tag-td"><span class="tag ${historyLabelTagClass(h.label)}" title="${esc(h.label || "이력")}">${esc(h.label || "이력")}</span></td>
         <td class="ellipsis" title="${esc(h.player_name || "")}">${whoHtml}</td>
@@ -829,6 +945,7 @@ async function loadDashboard() {
 /* ---------- 2. Unified Milestones Page ---------- */
 async function loadMilestones() {
   const q = document.getElementById("msSearch").value.trim();
+  const watchedOnly = Boolean(document.getElementById("msWatchedOnlyCheck")?.checked);
 
   const [uni, cd, pre] = await Promise.all([
     api("/api/milestones/unified" + activeScopeParams({
@@ -837,10 +954,11 @@ async function loadMilestones() {
       subject: state.msSubject,
       tier: state.msTier,
       q,
+      watched_only: watchedOnly ? "true" : "",
       limit: 300,
     })),
-    api("/api/countdowns" + activeScopeParams({ limit: 120 })),
-    api("/api/preseason-preview" + activeScopeParams({ limit: 100 })),
+    api("/api/countdowns" + activeScopeParams({ watched_only: watchedOnly ? "true" : "", limit: 120 })),
+    api("/api/preseason-preview" + activeScopeParams({ watched_only: watchedOnly ? "true" : "", limit: 100 })),
   ]);
 
   // Populate scalable Season Filter dropdown (supports 100+ seasons cleanly)
@@ -863,7 +981,7 @@ async function loadMilestones() {
   document.getElementById("msUnifiedBody").innerHTML = state.unifiedCache.length
     ? state.unifiedCache.map((it) => {
         const whoHtml = it.player_id
-          ? `<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>${it.is_retired ? ' <span class="tag tag-neutral">은퇴</span>' : ""}`
+          ? `${watchStarHtml(it.is_watched)}<span class="player-link" onclick="openPlayer(${it.player_id})">${esc(it.player_name)}</span>${it.is_retired ? ' <span class="tag tag-neutral">은퇴</span>' : ""}`
           : `<b>${esc(it.player_name)}</b>`;
         const ctxHtml = it.message_id
           ? `<span class="player-link" onclick="jumpToEvent(${it.message_id})">${esc(it.context)}</span>`
@@ -871,8 +989,9 @@ async function loadMilestones() {
             ? `<span class="player-link" onclick="openBoxScore(${it.game_id})" title="클릭하여 경기 박스스코어 보기">${esc(it.context || "경기 기록 보기")}</span>`
             : esc(it.context || "");
         const rid = esc(it.record_id);
+        const injCls = (it.label || "").startsWith("부상") ? "row-injury" : "";
         return `
-          <tr class="row-tier-${esc(it.tier)}" data-rid="${rid}">
+          <tr class="row-tier-${esc(it.tier)} ${it.is_watched ? "row-watched" : ""} ${injCls}" data-rid="${rid}">
             <td class="mono muted editable" data-field="date" data-val="${esc(it.date)}">${esc(it.date)}</td>
             <td class="editable" data-field="tier" data-val="${esc(it.tier)}">${tierBadge(it.tier)}</td>
             <td><span class="tag tag-neutral">${esc(SCOPE_LABELS[it.scope] || it.scope)}</span></td>
@@ -889,10 +1008,10 @@ async function loadMilestones() {
 
   document.getElementById("msCountdownBody").innerHTML = cd.countdowns.length
     ? cd.countdowns.map((x) => `
-      <tr class="row-tier-${esc(x.tier)}">
+      <tr class="row-tier-${esc(x.tier)} ${x.is_watched ? "row-watched" : ""}">
         <td>${tierBadge(x.tier)}</td>
         <td><span class="tag tag-neutral">${esc(x.league_abbr)}</span></td>
-        <td><span class="player-link" onclick="openPlayer(${x.player_id})">${esc(x.player_name)}</span></td>
+        <td>${watchStarHtml(x.is_watched)}<span class="player-link" onclick="openPlayer(${x.player_id})">${esc(x.player_name)}</span></td>
         <td>${esc(x.team_name)}</td>
         <td><b>${esc(x.label)}</b></td>
         <td class="num">${x.current.toLocaleString()} / ${x.threshold.toLocaleString()}</td>
@@ -909,10 +1028,10 @@ async function loadMilestones() {
 
   document.getElementById("msPreseasonBody").innerHTML = pre.previews.length
     ? pre.previews.map((p) => `
-      <tr class="row-tier-${esc(p.tier)}">
+      <tr class="row-tier-${esc(p.tier)} ${p.is_watched ? "row-watched" : ""}">
         <td>${tierBadge(p.tier)}</td>
         <td><span class="tag tag-neutral">${esc(p.league_abbr)}</span></td>
-        <td><span class="player-link" onclick="openPlayer(${p.player_id})">${esc(p.player_name)}</span></td>
+        <td>${watchStarHtml(p.is_watched)}<span class="player-link" onclick="openPlayer(${p.player_id})">${esc(p.player_name)}</span></td>
         <td>${esc(p.team_name)}</td>
         <td><b>${esc(p.label)}</b></td>
         <td class="num">${p.current.toLocaleString()}</td>
@@ -929,19 +1048,25 @@ async function loadPlayers() {
   const reqSeq = ++_playersReqSeq;
   const q = document.getElementById("playerSearch").value.trim();
   const retiredOnly = document.getElementById("retiredOnlyCheck").checked;
+  const watchedOnly = Boolean(document.getElementById("watchedOnlyCheck")?.checked);
   const countEl = document.getElementById("playersRowCount");
   if (countEl) countEl.textContent = "검색 중...";
-  const data = await api("/api/players" + activeScopeParams({ q, retired_only: retiredOnly ? "true" : "", limit: 200 }));
+  const data = await api("/api/players" + activeScopeParams({
+    q,
+    retired_only: retiredOnly ? "true" : "",
+    watched_only: watchedOnly ? "true" : "",
+    limit: 200,
+  }));
   if (reqSeq !== _playersReqSeq) return;
 
   if (countEl) countEl.textContent = `${data.players.length} rows`;
 
   document.getElementById("playersBody").innerHTML = data.players.length
     ? data.players.map((p) => `
-      <tr class="${state.selectedPlayerId === p.player_id ? "selected-row" : ""}" style="cursor:pointer;" onclick="openPlayer(${p.player_id})">
+      <tr class="${state.selectedPlayerId === p.player_id ? "selected-row" : ""} ${p.is_watched ? "row-watched" : ""}" style="cursor:pointer;" onclick="openPlayer(${p.player_id})">
         <td class="num muted">${p.player_id}</td>
         <td>
-          <span class="player-link">${esc(p.name)}</span>
+          ${watchStarHtml(p.is_watched)}<span class="player-link">${esc(p.name)}</span>
           ${state.useKorean && p.english_name && p.english_name !== p.name ? `<span class="sub-en">${esc(p.english_name)}</span>` : ""}
         </td>
         <td class="muted">${esc(p.team_name || "")}</td>
@@ -1012,17 +1137,26 @@ async function openPlayer(playerId, opts = {}) {
       orgStripHtml = `<div class="player-org-strip">${pieces.join('<span class="org-strip-sep">|</span>')}</div>`;
     }
 
+    const isWatched = Boolean(p.is_watched);
     let html = `
       <div class="player-hero">
         <div>
           <h3>
+            <span id="playerHeroWatchStar" class="watch-star" style="${isWatched ? "" : "display:none;"}">★</span>
             ${esc(p.name)}
             ${state.useKorean && p.english_name && p.english_name !== p.name ? `<span class="sub-en" style="font-size:12px;">${esc(p.english_name)}</span>` : ""}
             ${p.is_retired ? '<span class="tag tag-neutral">은퇴</span>' : '<span class="tag tag-green">현역</span>'}
           </h3>
           <div class="muted">${esc(p.team_name || "무소속")} · ${esc(p.league_abbr || p.league_name || "")} · ${esc(p.position || "-")}</div>
         </div>
-        <span class="mono muted">#${p.player_id}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <button id="btnWatchToggle" class="btn btn-watch ${isWatched ? "active" : ""}" data-pid="${p.player_id}"
+            onclick="toggleWatchlistPlayer(${p.player_id}, event)"
+            title="${isWatched ? "관심선수 해제" : "관심선수로 등록 (대시보드 집중 표시 · 타팀 포함)"}">
+            ${isWatched ? `<span class="watch-star">★</span> 관심선수` : `<span>☆</span> 관심선수`}
+          </button>
+          <span class="mono muted">#${p.player_id}</span>
+        </div>
       </div>
       ${orgStripHtml}
     `;
@@ -1201,7 +1335,13 @@ async function openPlayer(playerId, opts = {}) {
 /* ---------- 4. League Chronicle ---------- */
 async function loadEvents() {
   const q = document.getElementById("eventSearch").value.trim();
-  const data = await api("/api/events" + activeScopeParams({ event_type: state.eventType, q, limit: 250 }));
+  const watchedOnly = Boolean(document.getElementById("evWatchedOnlyCheck")?.checked);
+  const data = await api("/api/events" + activeScopeParams({
+    event_type: state.eventType,
+    watched_only: watchedOnly ? "true" : "",
+    q,
+    limit: 250,
+  }));
   state.eventsCache = data.events || [];
 
   const chipsEl = document.getElementById("eventChips");
@@ -1216,11 +1356,11 @@ async function loadEvents() {
 
   document.getElementById("eventsBody").innerHTML = state.eventsCache.length
     ? state.eventsCache.map((e) => `
-      <tr class="${state.selectedEventId === e.message_id ? "selected-row" : ""}" style="cursor:pointer;" onclick="openEvent(${e.message_id})">
+      <tr class="${state.selectedEventId === e.message_id ? "selected-row" : ""} ${e.is_watched ? "row-watched" : ""} ${e.event_type === "injury" ? "row-injury" : ""}" style="cursor:pointer;" onclick="openEvent(${e.message_id})">
         <td class="num muted">${e.message_id}</td>
         <td><span class="tag ${EVENT_TAGS[e.event_type] || "tag-neutral"}">${esc(EVENT_LABELS[e.event_type] || e.event_type)}</span></td>
         <td class="mono muted">${esc(e.league_abbr || "-")}</td>
-        <td class="wrap">${esc(e.title)}</td>
+        <td class="wrap">${watchStarHtml(e.is_watched)}${esc(e.title)}</td>
       </tr>`).join("")
     : `<tr><td colspan="4" class="empty-state">조건에 맞는 리그 소식이 없습니다.</td></tr>`;
 
@@ -1254,7 +1394,8 @@ async function openEvent(msgId, rerenderSelection = true) {
   }
   meta.textContent = `MSG #${ev.message_id}${ev.event_date ? ` · ${ev.event_date}` : ""}`;
   panel.innerHTML = `
-    <div style="display:flex;align-items:center;gap:6px;">
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+      ${ev.is_watched ? `<span class="tag tag-gold">★ 관심선수</span>` : ""}
       <span class="tag ${EVENT_TAGS[ev.event_type] || "tag-neutral"}">${esc(EVENT_LABELS[ev.event_type] || ev.event_type)}</span>
       <span class="mono muted">${esc(ev.league_abbr || "")}</span>
       ${ev.event_date ? `<span class="mono muted">· ${esc(ev.event_date)}</span>` : ""}
@@ -3400,9 +3541,12 @@ function debounce(fn) {
   searchTimer = setTimeout(fn, 240);
 }
 document.getElementById("msSearch").addEventListener("input", () => debounce(loadMilestones));
+document.getElementById("msWatchedOnlyCheck")?.addEventListener("change", loadMilestones);
 document.getElementById("playerSearch").addEventListener("input", () => debounce(loadPlayers));
 document.getElementById("retiredOnlyCheck").addEventListener("change", loadPlayers);
+document.getElementById("watchedOnlyCheck")?.addEventListener("change", loadPlayers);
 document.getElementById("eventSearch").addEventListener("input", () => debounce(loadEvents));
+document.getElementById("evWatchedOnlyCheck")?.addEventListener("change", loadEvents);
 document.getElementById("locSearch").addEventListener("input", () => debounce(() => { state.locPage = 1; loadLocalizationTable(); }));
 document.getElementById("locActiveOnlyCheck").addEventListener("change", () => { state.locPage = 1; loadLocalizationTable(); });
 

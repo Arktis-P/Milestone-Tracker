@@ -287,6 +287,47 @@ class ManualMilestoneCreateReq(BaseModel):
     context: str = ""
 
 
+class WatchlistToggleReq(BaseModel):
+    player_id: int
+
+
+def _get_watchlist_ids(conn, save_id: int) -> set:
+    return {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT player_id FROM watchlist_players WHERE save_id = ?", (save_id,)
+        )
+    }
+
+
+def _event_matches_watchlist(ev_dict: Dict[str, Any], watch_ids: set) -> bool:
+    if not watch_ids:
+        return False
+    ppid = ev_dict.get("primary_player_id")
+    if ppid and int(ppid) in watch_ids:
+        return True
+    pjson = ev_dict.get("player_ids_json")
+    if pjson:
+        try:
+            pids = json.loads(pjson)
+            if isinstance(pids, list) and any(int(x) in watch_ids for x in pids if x is not None):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _event_watch_sql(watch_ids: List[int], prefix: str = "e.") -> tuple[str, List[Any]]:
+    """Builds an OR-able SQL clause matching league_events for any watched player_id."""
+    if not watch_ids:
+        return "0=1", []
+    ph = ",".join("?" for _ in watch_ids)
+    like_parts = " OR ".join(f"{prefix}player_ids_json LIKE ?" for _ in watch_ids)
+    sql = f"({prefix}primary_player_id IN ({ph}) OR {like_parts})"
+    params: List[Any] = list(watch_ids) + [f"%{pid}%" for pid in watch_ids]
+    return sql, params
+
+
 def _require_active_save():
     active = get_active_save()
     if not active:
@@ -1359,6 +1400,7 @@ def api_milestones_unified(
     subject: Optional[str] = None,   # "" | batting | pitching | team
     tier: Optional[str] = None,      # "" | legendary | epic | rare | common
     q: Optional[str] = None,
+    watched_only: bool = False,
     limit: int = Query(250, le=600),
 ):
     active = _require_active_save()
@@ -1368,6 +1410,8 @@ def api_milestones_unified(
 
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
+        watch_ids = _get_watchlist_ids(conn, sid)
+        watch_list = sorted(watch_ids)
         q_low = (q or "").strip().lower()
 
         s_sql = "SELECT DISTINCT season FROM games WHERE save_id = ?"
@@ -1395,8 +1439,19 @@ def api_milestones_unified(
             params: List[Any] = [sid]
             if league_id:
                 sql += " AND m.league_id = ?"; params.append(league_id)
-            if team_id:
-                sql += " AND m.team_id = ?"; params.append(team_id)
+            if watched_only:
+                if not watch_list:
+                    sql += " AND 0=1"
+                else:
+                    ph = ",".join("?" for _ in watch_list)
+                    sql += f" AND m.player_id IN ({ph})"; params.extend(watch_list)
+            elif team_id:
+                if watch_list:
+                    ph = ",".join("?" for _ in watch_list)
+                    sql += f" AND (m.team_id = ? OR m.player_id IN ({ph}))"
+                    params.append(team_id); params.extend(watch_list)
+                else:
+                    sql += " AND m.team_id = ?"; params.append(team_id)
             if season:
                 sql += " AND m.season = ?"; params.append(season)
             if scope in ("career", "season", "streak", "ps_career", "ps_season", "ps_streak"):
@@ -1470,8 +1525,19 @@ def api_milestones_unified(
                 sql += " AND COALESCE(g.is_postseason, 0) = 0"
             if league_id:
                 sql += " AND f.league_id = ?"; params.append(league_id)
-            if team_id:
-                sql += " AND f.team_id = ?"; params.append(team_id)
+            if watched_only:
+                if not watch_list:
+                    sql += " AND 0=1"
+                else:
+                    ph = ",".join("?" for _ in watch_list)
+                    sql += f" AND f.player_id IN ({ph})"; params.extend(watch_list)
+            elif team_id:
+                if watch_list:
+                    ph = ",".join("?" for _ in watch_list)
+                    sql += f" AND (f.team_id = ? OR f.player_id IN ({ph}))"
+                    params.append(team_id); params.extend(watch_list)
+                else:
+                    sql += " AND f.team_id = ?"; params.append(team_id)
             if season:
                 sql += " AND f.season = ?"; params.append(season)
             if subject in ("batting", "pitching", "team"):
@@ -1559,13 +1625,27 @@ def api_milestones_unified(
             if season:
                 sql += " AND (e.season = ? OR substr(COALESCE(e.event_date, ''), 1, 4) = ?)"
                 params.extend([season, str(season)])
-            if team_id:
-                if filter_team_en:
-                    sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ? OR e.body LIKE ?)"
-                    params.extend([team_id, f"%{team_id}%", f"%{filter_team_en}%"])
+            if watched_only:
+                if not watch_list:
+                    sql += " AND 0=1"
                 else:
-                    sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
-                    params.extend([team_id, f"%{team_id}%"])
+                    w_sql, w_params = _event_watch_sql(watch_list, "e.")
+                    sql += f" AND {w_sql}"
+                    params.extend(w_params)
+            elif team_id:
+                if filter_team_en:
+                    t_clause = "(e.primary_team_id = ? OR e.team_ids_json LIKE ? OR e.body LIKE ?)"
+                    t_params: List[Any] = [team_id, f"%{team_id}%", f"%{filter_team_en}%"]
+                else:
+                    t_clause = "(e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
+                    t_params = [team_id, f"%{team_id}%"]
+                if watch_list:
+                    w_sql, w_params = _event_watch_sql(watch_list, "e.")
+                    sql += f" AND ({t_clause} OR {w_sql})"
+                    params.extend(t_params); params.extend(w_params)
+                else:
+                    sql += f" AND {t_clause}"
+                    params.extend(t_params)
             ev_limit = 8000 if (q_low or season or tier == "legendary" or scope == "history") else min(limit, 300)
             sql += " ORDER BY COALESCE(e.event_date, '') DESC, e.message_id DESC LIMIT ?"
             params.append(ev_limit)
@@ -1627,10 +1707,12 @@ def api_milestones_unified(
                         parse_trade_events(d, known_teams, player_name_to_id, loc_p, loc_t, default_date=default_ev_date)
                     )
                 elif et == "award":
+                    ev_has_watch = _event_matches_watchlist(d, watch_ids)
                     parsed_list.extend(
                         parse_award_events(
                             d, player_name_to_id, loc_p, loc_t,
-                            filter_team_name_en=filter_team_en, default_date=default_ev_date,
+                            filter_team_name_en=None if (watched_only or ev_has_watch) else filter_team_en,
+                            default_date=default_ev_date,
                         )
                     )
                 elif et == "championship":
@@ -1687,6 +1769,15 @@ def api_milestones_unified(
                         continue
                     if subject and pit["subject"] != subject:
                         continue
+                    pit_pid = pit.get("player_id")
+                    pit_watched = bool(pit_pid and int(pit_pid) in watch_ids)
+                    if watched_only and not pit_watched:
+                        continue
+                    if team_id and not watched_only and et == "award" and not pit_watched and filter_team_en:
+                        # Keep award item only if it belongs to our team or a watched player
+                        t_disp_filter = loc_t(filter_team_en)
+                        if (pit.get("team_name") or "") != t_disp_filter and filter_team_en.lower() not in (pit.get("context") or "").lower():
+                            continue
                     items.append(pit)
 
         # 4. Manual Milestones (User-added)
@@ -1694,8 +1785,19 @@ def api_milestones_unified(
         m_params: List[Any] = [sid]
         if league_id:
             m_sql += " AND (league_id IS NULL OR league_id = ?)"; m_params.append(league_id)
-        if team_id:
-            m_sql += " AND (team_id IS NULL OR team_id = ?)"; m_params.append(team_id)
+        if team_id and not watched_only:
+            if watch_list:
+                ph = ",".join("?" for _ in watch_list)
+                m_sql += f" AND (team_id IS NULL OR team_id = ? OR player_id IN ({ph}))"
+                m_params.append(team_id); m_params.extend(watch_list)
+            else:
+                m_sql += " AND (team_id IS NULL OR team_id = ?)"; m_params.append(team_id)
+        elif watched_only:
+            if not watch_list:
+                m_sql += " AND 0=1"
+            else:
+                ph = ",".join("?" for _ in watch_list)
+                m_sql += f" AND player_id IN ({ph})"; m_params.extend(watch_list)
         if scope:
             m_sql += " AND scope = ?"; m_params.append(scope)
         if subject:
@@ -1747,6 +1849,8 @@ def api_milestones_unified(
             if ov.get("custom_context") is not None:
                 it["context"] = ov["custom_context"]
             it["is_edited"] = True
+        pid = it.get("player_id")
+        it["is_watched"] = bool(pid and int(pid) in watch_ids)
         filtered_items.append(it)
     items = filtered_items
 
@@ -2055,15 +2159,30 @@ def api_delete_rule(rule_id: int):
 def api_countdowns(
     league_id: Optional[int] = None,
     team_id: Optional[int] = None,
+    watched_only: bool = False,
     limit: int = Query(50, le=200),
 ):
     active = _require_active_save()
-    rows = get_countdowns(active["id"], league_id=league_id, team_id=team_id, limit=limit)
+    sid = active["id"]
+    with get_conn() as conn:
+        watch_ids = _get_watchlist_ids(conn, sid)
+    watch_list = sorted(watch_ids)
+    if watched_only:
+        rows = get_countdowns(sid, player_ids=watch_list, limit=limit) if watch_list else []
+    else:
+        rows = get_countdowns(
+            sid,
+            league_id=league_id,
+            team_id=team_id,
+            limit=limit,
+            include_player_ids=watch_list if team_id else None,
+        )
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
         for r in rows:
-            r["player_name"] = loc_p(r["player_name"])
+            r["player_name"] = loc_p(r["player_name"], r.get("player_id"))
             r["team_name"] = loc_t(r["team_name"])
+            r["is_watched"] = bool(r.get("player_id") and int(r["player_id"]) in watch_ids)
     return {"countdowns": rows}
 
 
@@ -2071,16 +2190,35 @@ def api_countdowns(
 def api_preseason_preview(
     league_id: Optional[int] = None,
     team_id: Optional[int] = None,
+    watched_only: bool = False,
     limit: int = Query(40, le=200),
 ):
     active = _require_active_save()
-    rows = get_preseason_preview(active["id"], league_id=league_id, team_id=team_id, limit=limit)
+    sid = active["id"]
+    with get_conn() as conn:
+        watch_ids = _get_watchlist_ids(conn, sid)
+    watch_list = sorted(watch_ids)
+    rows = get_preseason_preview(
+        sid,
+        league_id=league_id,
+        team_id=team_id,
+        limit=limit * 2 if watched_only else limit,
+        include_player_ids=watch_list if team_id else None,
+    )
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
+        out = []
         for r in rows:
-            r["player_name"] = loc_p(r["player_name"])
+            is_w = bool(r.get("player_id") and int(r["player_id"]) in watch_ids)
+            if watched_only and not is_w:
+                continue
+            r["player_name"] = loc_p(r["player_name"], r.get("player_id"))
             r["team_name"] = loc_t(r["team_name"])
-    return {"previews": rows}
+            r["is_watched"] = is_w
+            out.append(r)
+            if len(out) >= limit:
+                break
+    return {"previews": out}
 
 
 @app.get("/api/feats")
@@ -2135,6 +2273,7 @@ def api_events(
     team_id: Optional[int] = None,
     event_type: Optional[str] = None,
     notable_only: bool = False,
+    watched_only: bool = False,
     q: Optional[str] = None,
     limit: int = Query(120, le=500),
 ):
@@ -2142,6 +2281,8 @@ def api_events(
     sid = active["id"]
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
+        watch_ids = _get_watchlist_ids(conn, sid)
+        watch_list = sorted(watch_ids)
         sql = """
             SELECT e.*, t.name AS team_name, p.name AS player_name, l.abbr AS league_abbr
             FROM league_events e
@@ -2153,9 +2294,20 @@ def api_events(
         params: List[Any] = [sid]
         if league_id:
             sql += " AND e.league_id = ?"; params.append(league_id)
-        if team_id:
-            sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
-            params.extend([team_id, f"%{team_id}%"])
+        if watched_only:
+            if not watch_list:
+                sql += " AND 0=1"
+            else:
+                w_sql, w_params = _event_watch_sql(watch_list, "e.")
+                sql += f" AND {w_sql}"; params.extend(w_params)
+        elif team_id:
+            if watch_list:
+                w_sql, w_params = _event_watch_sql(watch_list, "e.")
+                sql += f" AND (e.primary_team_id = ? OR e.team_ids_json LIKE ? OR {w_sql})"
+                params.extend([team_id, f"%{team_id}%"]); params.extend(w_params)
+            else:
+                sql += " AND (e.primary_team_id = ? OR e.team_ids_json LIKE ?)"
+                params.extend([team_id, f"%{team_id}%"])
         if notable_only:
             sql += " AND e.event_type IN ('award','championship','trade','signing','retirement')"
         if event_type:
@@ -2165,14 +2317,18 @@ def api_events(
             like = f"%{q}%"
             params.extend([like, like])
         sql += " ORDER BY e.message_id DESC LIMIT ?"
-        params.append(limit * 2 if notable_only else limit)
+        params.append(limit * 2 if (notable_only or watched_only) else limit)
         rows = []
         for r in conn.execute(sql, params):
             d = dict(r)
             if notable_only and is_fluff_event(d.get("title", ""), d.get("body", "")):
                 continue
+            is_w = _event_matches_watchlist(d, watch_ids)
+            if watched_only and not is_w:
+                continue
+            d["is_watched"] = is_w
             d["team_name"] = loc_t(d["team_name"])
-            d["player_name"] = loc_p(d["player_name"])
+            d["player_name"] = loc_p(d["player_name"], d.get("primary_player_id"))
             rows.append(d)
             if len(rows) >= limit:
                 break
@@ -2181,9 +2337,20 @@ def api_events(
         tc_params: List[Any] = [sid]
         if league_id:
             tc_sql += " AND league_id = ?"; tc_params.append(league_id)
-        if team_id:
-            tc_sql += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"
-            tc_params.extend([team_id, f"%{team_id}%"])
+        if watched_only:
+            if not watch_list:
+                tc_sql += " AND 0=1"
+            else:
+                w_sql, w_params = _event_watch_sql(watch_list, "")
+                tc_sql += f" AND {w_sql}"; tc_params.extend(w_params)
+        elif team_id:
+            if watch_list:
+                w_sql, w_params = _event_watch_sql(watch_list, "")
+                tc_sql += f" AND (primary_team_id = ? OR team_ids_json LIKE ? OR {w_sql})"
+                tc_params.extend([team_id, f"%{team_id}%"]); tc_params.extend(w_params)
+            else:
+                tc_sql += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"
+                tc_params.extend([team_id, f"%{team_id}%"])
         tc_sql += " GROUP BY event_type ORDER BY cnt DESC"
         type_counts = [dict(r) for r in conn.execute(tc_sql, tc_params)]
     return {"events": rows, "type_counts": type_counts}
@@ -2255,12 +2422,22 @@ def api_dashboard_highlights(
     """Returns imminent career milestones, major season race counters, and recent notable highlights."""
     active = _require_active_save()
     sid = active["id"]
-    all_cd = get_countdowns(sid, league_id=league_id, team_id=team_id, limit=80)
+    with get_conn() as conn:
+        watch_ids = _get_watchlist_ids(conn, sid)
+    watch_list = sorted(watch_ids)
+    all_cd = get_countdowns(
+        sid,
+        league_id=league_id,
+        team_id=team_id,
+        limit=80,
+        include_player_ids=watch_list if team_id else None,
+    )
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
         for c in all_cd:
-            c["player_name"] = loc_p(c["player_name"])
+            c["player_name"] = loc_p(c["player_name"], c.get("player_id"))
             c["team_name"] = loc_t(c["team_name"])
+            c["is_watched"] = bool(c.get("player_id") and int(c["player_id"]) in watch_ids)
 
         imminent_career = [c for c in all_cd if c["scope"] == "career"][:9]
         # Major season milestones (200H, 30/40/50HR, 100RBI, 100R, 40SB, 180/200IP, 200K, 15/20W, 30/40SV)
@@ -2364,10 +2541,17 @@ def api_dashboard_highlights(
             candidates.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
             major_season.extend(candidates[: 6 - len(major_season)])
 
-        active_streaks = get_active_streaks(sid, league_id=league_id, team_id=team_id, limit=9)
+        active_streaks = get_active_streaks(
+            sid,
+            league_id=league_id,
+            team_id=team_id,
+            limit=9,
+            include_player_ids=watch_list if team_id else None,
+        )
         for s in active_streaks:
-            s["player_name"] = loc_p(s["player_name"])
+            s["player_name"] = loc_p(s["player_name"], s.get("player_id"))
             s["team_name"] = loc_t(s["team_name"])
+            s["is_watched"] = bool(s.get("player_id") and int(s["player_id"]) in watch_ids)
 
     # Prioritize career milestone cards first (up to 9); only pad remaining slots with major season cards if needed
     career_cards = []
@@ -2397,6 +2581,286 @@ def api_dashboard_highlights(
         "race_cards": race_cards,
         "active_streaks": active_streaks,
     }
+
+
+# ---------- Watchlist (관심선수) ----------
+@app.get("/api/watchlist")
+def api_get_watchlist():
+    active = _require_active_save()
+    sid = active["id"]
+    with get_conn() as conn:
+        ids = [
+            int(r[0])
+            for r in conn.execute(
+                "SELECT player_id FROM watchlist_players WHERE save_id = ? ORDER BY created_at ASC",
+                (sid,),
+            )
+        ]
+    return {"player_ids": ids, "count": len(ids)}
+
+
+@app.post("/api/watchlist/toggle")
+def api_toggle_watchlist(req: WatchlistToggleReq):
+    active = _require_active_save()
+    sid = active["id"]
+    pid = int(req.player_id)
+    now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with get_conn() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM watchlist_players WHERE save_id = ? AND player_id = ?",
+            (sid, pid),
+        ).fetchone()
+        if exists:
+            conn.execute(
+                "DELETE FROM watchlist_players WHERE save_id = ? AND player_id = ?",
+                (sid, pid),
+            )
+            is_watched = False
+        else:
+            conn.execute(
+                "INSERT INTO watchlist_players (save_id, player_id, created_at) VALUES (?, ?, ?)",
+                (sid, pid, now_iso),
+            )
+            is_watched = True
+        cnt = conn.execute(
+            "SELECT COUNT(*) FROM watchlist_players WHERE save_id = ?",
+            (sid,),
+        ).fetchone()[0]
+    return {"player_id": pid, "is_watched": is_watched, "count": int(cnt)}
+
+
+@app.get("/api/dashboard/watchlist")
+def api_dashboard_watchlist():
+    """Returns dedicated dashboard summary for watched players (including other teams),
+    prioritizing players closest to milestones."""
+    active = _require_active_save()
+    sid = active["id"]
+    focus_tid = active.get("focus_team_id")
+
+    with get_conn() as conn:
+        watch_rows = conn.execute(
+            "SELECT player_id, created_at FROM watchlist_players WHERE save_id = ? ORDER BY created_at ASC",
+            (sid,),
+        ).fetchall()
+        watch_ids = [int(r["player_id"]) for r in watch_rows]
+        if not watch_ids:
+            return {"count": 0, "players": []}
+
+        _, loc_p, loc_t = _loc_helpers(conn)
+        ph = ",".join("?" for _ in watch_ids)
+
+        # Player basic info
+        p_meta: Dict[int, Dict[str, Any]] = {}
+        for r in conn.execute(
+            f"""SELECT p.player_id, p.name, p.position, p.is_retired, p.current_team_id, p.league_id,
+                       t.name AS team_name, l.abbr AS league_abbr
+                FROM players p
+                LEFT JOIN teams t ON t.save_id = p.save_id AND t.team_id = p.current_team_id
+                LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
+                WHERE p.save_id = ? AND p.player_id IN ({ph})""",
+            [sid] + watch_ids,
+        ):
+            d = dict(r)
+            d["player_name"] = loc_p(d["name"], d["player_id"])
+            d["team_name"] = loc_t(d["team_name"])
+            p_meta[int(d["player_id"])] = d
+
+        # Latest season batting & pitching stats per watched player
+        bat_latest: Dict[int, Dict[str, Any]] = {}
+        for r in conn.execute(
+            f"""SELECT player_id, season,
+                       SUM(g) AS g, SUM(ab) AS ab, SUM(h) AS h, SUM(doubles) AS doubles,
+                       SUM(triples) AS triples, SUM(hr) AS hr, SUM(rbi) AS rbi,
+                       SUM(r) AS r, SUM(bb) AS bb, SUM(hbp) AS hbp, SUM(sf) AS sf, SUM(sb) AS sb
+                FROM player_season_batting
+                WHERE save_id = ? AND player_id IN ({ph}) AND g > 0
+                GROUP BY player_id, season
+                ORDER BY season DESC""",
+            [sid] + watch_ids,
+        ):
+            pid = int(r["player_id"])
+            if pid not in bat_latest:
+                bat_latest[pid] = dict(r)
+
+        pit_latest: Dict[int, Dict[str, Any]] = {}
+        for r in conn.execute(
+            f"""SELECT player_id, season,
+                       SUM(g) AS g, SUM(gs) AS gs, SUM(w) AS w, SUM(l) AS l,
+                       SUM(sv) AS sv, SUM(hld) AS hld, SUM(outs) AS outs,
+                       SUM(h) AS h, SUM(er) AS er, SUM(bb) AS bb, SUM(k) AS k
+                FROM player_season_pitching
+                WHERE save_id = ? AND player_id IN ({ph}) AND g > 0
+                GROUP BY player_id, season
+                ORDER BY season DESC""",
+            [sid] + watch_ids,
+        ):
+            pid = int(r["player_id"])
+            if pid not in pit_latest:
+                pit_latest[pid] = dict(r)
+
+        # Career totals (season summaries + baselines)
+        bat_career: Dict[int, Dict[str, int]] = {}
+        for r in conn.execute(
+            f"""SELECT psb.player_id,
+                       SUM(psb.h) + COALESCE(MAX(cb.h), 0) AS h,
+                       SUM(psb.hr) + COALESCE(MAX(cb.hr), 0) AS hr,
+                       SUM(psb.rbi) + COALESCE(MAX(cb.rbi), 0) AS rbi
+                FROM player_season_batting psb
+                LEFT JOIN career_baseline_batting cb
+                  ON cb.save_id = psb.save_id AND cb.player_id = psb.player_id AND cb.league_id = psb.league_id
+                WHERE psb.save_id = ? AND psb.player_id IN ({ph})
+                GROUP BY psb.player_id""",
+            [sid] + watch_ids,
+        ):
+            bat_career[int(r["player_id"])] = {"h": r["h"] or 0, "hr": r["hr"] or 0, "rbi": r["rbi"] or 0}
+
+        pit_career: Dict[int, Dict[str, int]] = {}
+        for r in conn.execute(
+            f"""SELECT psp.player_id,
+                       SUM(psp.w) + COALESCE(MAX(cp.w), 0) AS w,
+                       SUM(psp.sv) + COALESCE(MAX(cp.sv), 0) AS sv,
+                       SUM(psp.k) + COALESCE(MAX(cp.k), 0) AS k
+                FROM player_season_pitching psp
+                LEFT JOIN career_baseline_pitching cp
+                  ON cp.save_id = psp.save_id AND cp.player_id = psp.player_id AND cp.league_id = psp.league_id
+                WHERE psp.save_id = ? AND psp.player_id IN ({ph})
+                GROUP BY psp.player_id""",
+            [sid] + watch_ids,
+        ):
+            pit_career[int(r["player_id"])] = {"w": r["w"] or 0, "sv": r["sv"] or 0, "k": r["k"] or 0}
+
+    # Imminent countdowns (strict & relaxed) and active streaks for watched players
+    strict_cds = get_countdowns(sid, player_ids=watch_ids, limit=80, relax_threshold=False)
+    relaxed_cds = get_countdowns(sid, player_ids=watch_ids, limit=160, relax_threshold=True)
+    streaks = get_active_streaks(sid, limit=40, include_player_ids=watch_ids)
+
+    strict_by_pid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for c in strict_cds:
+        strict_by_pid[int(c["player_id"])].append(c)
+    relaxed_by_pid: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
+    for c in relaxed_cds:
+        if c.get("scope") == "career":
+            relaxed_by_pid[int(c["player_id"])].append(c)
+    streak_by_pid: Dict[int, Dict[str, Any]] = {}
+    for s in streaks:
+        pid = int(s["player_id"])
+        if pid in p_meta and pid not in streak_by_pid:
+            streak_by_pid[pid] = s
+
+    def _fmt_rate3(v: Optional[float]) -> str:
+        if v is None:
+            return "-"
+        s = f"{v:.3f}"
+        return s[1:] if 0 <= v < 1 else s
+
+    cards: List[Dict[str, Any]] = []
+    for pid in watch_ids:
+        meta = p_meta.get(pid)
+        if not meta:
+            continue
+        pos = (meta.get("position") or "").upper()
+        is_pitcher_pos = pos in ("SP", "RP", "CL", "P")
+        bl = bat_latest.get(pid)
+        pl = pit_latest.get(pid)
+        use_pit = (is_pitcher_pos and pl is not None) or (pl is not None and bl is None)
+
+        season_year = None
+        season_summary = ""
+        career_summary = ""
+        if use_pit and pl:
+            season_year = pl["season"]
+            outs = pl["outs"] or 0
+            ip_str = f"{outs // 3}.{outs % 3}"
+            era = (pl["er"] * 27.0 / outs) if outs > 0 else 0.0
+            parts = []
+            if (pl["sv"] or 0) >= 3 and (pl["gs"] or 0) == 0:
+                parts.append(f"{pl['sv']}SV")
+            else:
+                parts.append(f"{pl['w']}승 {pl['l']}패")
+            parts.append(f"ERA {era:.2f}")
+            parts.append(f"{ip_str}IP")
+            parts.append(f"{pl['k']}K")
+            season_summary = " · ".join(parts)
+            pc = pit_career.get(pid, {})
+            if pc:
+                if (pc.get("sv") or 0) >= 20 and (pc.get("w") or 0) < 50:
+                    career_summary = f"통산 {pc['sv']:,}SV · {pc['k']:,}K"
+                else:
+                    career_summary = f"통산 {pc['w']:,}승 · {pc['k']:,}K"
+        elif bl:
+            season_year = bl["season"]
+            ab = bl["ab"] or 0
+            h = bl["h"] or 0
+            avg = h / ab if ab > 0 else None
+            obp_den = ab + (bl["bb"] or 0) + (bl["hbp"] or 0) + (bl["sf"] or 0)
+            obp = (h + (bl["bb"] or 0) + (bl["hbp"] or 0)) / obp_den if obp_den > 0 else None
+            tb = h + (bl["doubles"] or 0) + 2 * (bl["triples"] or 0) + 3 * (bl["hr"] or 0)
+            slg = tb / ab if ab > 0 else None
+            ops = (obp + slg) if (obp is not None and slg is not None) else None
+            season_summary = f"{_fmt_rate3(avg)} · {bl['hr']}HR · {bl['rbi']}RBI · OPS {_fmt_rate3(ops)}"
+            bc = bat_career.get(pid, {})
+            if bc:
+                career_summary = f"통산 {bc['h']:,}H · {bc['hr']:,}HR · {bc['rbi']:,}RBI"
+
+        s_list = strict_by_pid.get(pid, [])
+        r_list = relaxed_by_pid.get(pid, [])
+        best_ms = None
+        is_near = False
+        if s_list:
+            # Prefer career imminent first, then highest progress_pct
+            s_list.sort(key=lambda x: (0 if x.get("scope") == "career" else 1, -x["progress_pct"], x["remaining"]))
+            best_ms = s_list[0]
+            is_near = True
+        elif r_list:
+            r_list.sort(key=lambda x: (-x["progress_pct"], x["remaining"]))
+            best_ms = r_list[0]
+            is_near = False
+
+        st_obj = streak_by_pid.get(pid)
+        cur_tid = meta.get("current_team_id")
+        is_other_team = bool(focus_tid and cur_tid and int(cur_tid) != int(focus_tid))
+
+        cards.append({
+            "player_id": pid,
+            "player_name": meta["player_name"],
+            "team_id": cur_tid,
+            "team_name": meta["team_name"] or "",
+            "is_other_team": is_other_team,
+            "league_abbr": meta["league_abbr"] or "",
+            "position": meta["position"] or "",
+            "is_retired": bool(meta["is_retired"]),
+            "season_year": season_year,
+            "season_summary": season_summary,
+            "career_summary": career_summary,
+            "imminent": {
+                "label": best_ms["label"],
+                "scope": best_ms["scope"],
+                "tier": best_ms["tier"],
+                "current": best_ms["current"],
+                "threshold": best_ms["threshold"],
+                "remaining": best_ms["remaining"],
+                "progress_pct": best_ms["progress_pct"],
+                "pace_text": best_ms.get("pace_text") or "",
+                "is_near": is_near,
+            } if best_ms else None,
+            "active_streak": {
+                "label": st_obj["label"],
+                "tier": st_obj["tier"],
+            } if st_obj else None,
+        })
+
+    # Sort: active with near milestone first (highest progress), then active streak, then closest career goal, then retired
+    def _sort_key(c: Dict[str, Any]):
+        ret = 1 if c["is_retired"] else 0
+        im = c["imminent"]
+        has_near = 0 if (im and im["is_near"]) else 1
+        has_streak = 0 if c["active_streak"] else 1
+        pct = -(im["progress_pct"] if im else 0.0)
+        rem = im["remaining"] if im else 999999
+        return (ret, has_near, has_streak if has_near else 0, pct, rem, c["player_name"])
+
+    cards.sort(key=_sort_key)
+    return {"count": len(cards), "players": cards}
 
 
 def _compute_step_milestone_bar(
@@ -3237,12 +3701,14 @@ def api_players(
     team_id: Optional[int] = None,
     q: Optional[str] = None,
     retired_only: bool = False,
+    watched_only: bool = False,
     limit: int = Query(150, le=300),
 ):
     active = _require_active_save()
     sid = active["id"]
     with get_conn() as conn:
         _, loc_p, loc_t = _loc_helpers(conn)
+        watch_ids = _get_watchlist_ids(conn, sid)
         sql = """
             SELECT p.*, t.name AS team_name, l.abbr AS league_abbr
             FROM players p
@@ -3251,10 +3717,17 @@ def api_players(
             WHERE p.save_id = ?
         """
         params: List[Any] = [sid]
-        if league_id:
-            sql += " AND p.league_id = ?"; params.append(league_id)
-        if team_id:
-            sql += " AND p.current_team_id = ?"; params.append(team_id)
+        if watched_only:
+            if not watch_ids:
+                return {"players": []}
+            ph = ",".join("?" for _ in watch_ids)
+            sql += f" AND p.player_id IN ({ph})"
+            params.extend(sorted(watch_ids))
+        else:
+            if league_id:
+                sql += " AND p.league_id = ?"; params.append(league_id)
+            if team_id:
+                sql += " AND p.current_team_id = ?"; params.append(team_id)
         if retired_only:
             sql += " AND p.is_retired = 1"
 
@@ -3384,9 +3857,10 @@ def api_players(
             d["career_k"] = pk
             d["milestones_cnt"] = ms_map.get(key, 0)
             d["feats_cnt"] = feat_map.get(key, 0)
+            d["is_watched"] = int(d["player_id"]) in watch_ids
 
         candidates.sort(
-            key=lambda x: (x["milestones_cnt"] + x["feats_cnt"], x["career_h"] + x["career_k"]),
+            key=lambda x: (1 if x["is_watched"] else 0, x["milestones_cnt"] + x["feats_cnt"], x["career_h"] + x["career_k"]),
             reverse=True,
         )
         rows = candidates[:limit]
@@ -3414,6 +3888,12 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
         p_dict["english_name"] = p_dict["name"]
         p_dict["name"] = loc_p(p_dict["name"], p_dict["player_id"])
         p_dict["team_name"] = loc_t(p_dict["team_name"])
+        p_dict["is_watched"] = bool(
+            conn.execute(
+                "SELECT 1 FROM watchlist_players WHERE save_id = ? AND player_id = ?",
+                (sid, player_id),
+            ).fetchone()
+        )
         target_lid = league_id or player["league_id"]
 
         # Optional 1-line Front Office profile summary from CSV org roster (if available)

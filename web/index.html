@@ -184,6 +184,17 @@
             </div>
           </div>
 
+          <!-- Dedicated Watchlist Tracking Panel -->
+          <div class="panel watchlist-panel" id="dashWatchlistPanel">
+            <div class="panel-head">
+              <h2><span class="watch-star">★</span> 관심선수 트래킹</h2>
+              <span class="panel-meta" id="dashWatchlistMeta">등록된 관심선수 없음 · 타팀 포함</span>
+            </div>
+            <div class="watchlist-grid" id="dashWatchlistGrid">
+              <div class="empty-state" style="grid-column:1/-1;padding:14px;">선수 DB에서 선수를 선택해 <b>★ 관심선수</b>로 등록하면, 타팀 선수 포함 임박한 마일스톤과 시즌 기록이 이곳에 집중 표시됩니다.</div>
+            </div>
+          </div>
+
           <!-- Team Season Cumulative Milestone Progress (Batters & Pitchers stacked) -->
           <div id="dashTeamSeasonSection" class="dash-season-stack">
             <div class="panel" id="dashTeamSeasonEmpty" style="display:none;">
@@ -276,6 +287,9 @@
                 <button class="subtab-btn" data-subtab="ms-preseason">프리시즌 예측</button>
               </div>
               <input id="msSearch" class="ctrl-input" placeholder="선수, 팀, 마일스톤, 상대 검색" />
+              <label class="checkbox-label" title="관심선수로 등록된 선수의 기록만 표시합니다 (타팀 포함)">
+                <input type="checkbox" id="msWatchedOnlyCheck" /> <span class="watch-star">★</span> 관심선수만
+              </label>
               <button id="btnAddManualMs" class="btn btn-primary">+ 기록 추가</button>
             </div>
             <div class="toolbar-right">
@@ -401,6 +415,9 @@
               <label class="checkbox-label">
                 <input type="checkbox" id="retiredOnlyCheck" /> 은퇴 선수만
               </label>
+              <label class="checkbox-label" title="관심선수로 등록된 선수만 표시합니다 (타팀 포함)">
+                <input type="checkbox" id="watchedOnlyCheck" /> <span class="watch-star">★</span> 관심선수만
+              </label>
             </div>
             <div class="toolbar-right">
               <span class="panel-meta" id="playersRowCount">0 rows</span>
@@ -473,6 +490,9 @@
               <div class="chip-bar" id="eventChips"></div>
             </div>
             <div class="toolbar-right">
+              <label class="checkbox-label" title="관심선수로 등록된 선수의 소식만 표시합니다 (타팀 포함)">
+                <input type="checkbox" id="evWatchedOnlyCheck" /> <span class="watch-star">★</span> 관심선수만
+              </label>
               <input id="eventSearch" class="ctrl-input" placeholder="트레이드, FA, 수상, 부상 검색" />
               <span class="panel-meta" id="eventsRowCount">0 rows</span>
             </div>

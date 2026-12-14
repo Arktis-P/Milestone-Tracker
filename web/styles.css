@@ -4743,3 +4743,199 @@ tr:hover .tbl-fav-btn {
   color: var(--accent);
   white-space: nowrap;
 }
+
+/* ==========================================================================
+   WATCHLIST (관심선수) — Star Badge, Dashboard Panel, Global Row Highlight
+   ========================================================================== */
+.watch-star {
+  display: inline-block;
+  color: #f59e0b;
+  font-style: normal;
+  font-weight: 700;
+  margin-right: 3px;
+  line-height: 1;
+  text-shadow: 0 0 6px rgba(245, 158, 11, 0.28);
+}
+
+[data-theme="dark"] .watch-star {
+  color: #fbbf24;
+}
+
+.btn-watch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, var(--surface));
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: background 0.12s, border-color 0.12s, color 0.12s;
+}
+
+.btn-watch:hover {
+  border-color: rgba(245, 158, 11, 0.55);
+  color: var(--text);
+}
+
+.btn-watch.active {
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #b45309;
+}
+
+[data-theme="dark"] .btn-watch.active {
+  background: rgba(251, 191, 36, 0.16);
+  border-color: rgba(251, 191, 36, 0.5);
+  color: #fde68a;
+}
+
+.btn-watch .watch-star {
+  margin-right: 0;
+}
+
+/* Dashboard Watchlist Panel */
+.watchlist-panel {
+  flex-shrink: 0;
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.watchlist-panel .panel-head {
+  height: 28px;
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.09) 0%, transparent 55%);
+}
+
+.watchlist-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(255px, 1fr));
+  gap: 8px;
+  padding: 10px;
+}
+
+.watch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  border-left: 3px solid rgba(245, 158, 11, 0.65);
+}
+
+.watch-card-near {
+  border-left-color: #f59e0b;
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.08) 0%, var(--surface) 55%);
+}
+
+[data-theme="dark"] .watch-card-near {
+  background: linear-gradient(135deg, rgba(251, 191, 36, 0.10) 0%, var(--surface) 58%);
+}
+
+.watch-card-hl {
+  /* Watched player in general race/streak grid: star badge is sufficient; no full card tint */
+}
+
+.watch-pos {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--surface-2, var(--surface));
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.watch-team {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 96px;
+}
+
+.watch-team.other-team {
+  padding: 0 5px;
+  border-radius: 3px;
+  background: rgba(99, 102, 241, 0.13);
+  color: #4f46e5;
+}
+
+[data-theme="dark"] .watch-team.other-team {
+  background: rgba(129, 140, 248, 0.18);
+  color: #a5b4fc;
+}
+
+.watch-stat-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text);
+  padding-top: 2px;
+  border-top: 1px dashed var(--border-subtle, rgba(128, 128, 128, 0.18));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.watch-stat-yr {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  background: var(--surface-2, var(--surface));
+  padding: 0 4px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.watch-career-line {
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.watch-no-ms {
+  font-size: 11px;
+  padding: 2px 0;
+}
+
+.watch-streak-row {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* Selective Row Emphasis for Watched Players:
+   Ordinary rows use only the ★ star next to the name; full-row tint is reserved
+   for high-tier milestones (Legendary/Epic) and serious injury news. */
+.data-table tbody tr.row-watched.row-tier-legendary {
+  background: rgba(245, 158, 11, 0.11);
+}
+.data-table tbody tr.row-watched.row-tier-epic {
+  background: rgba(139, 92, 246, 0.09);
+}
+.data-table tbody tr.row-watched.row-injury {
+  background: rgba(239, 68, 68, 0.11);
+}
+.data-table tbody tr.row-watched.row-injury td:first-child {
+  box-shadow: inset 3px 0 0 #ef4444;
+}
+
+[data-theme="dark"] .data-table tbody tr.row-watched.row-tier-legendary {
+  background: rgba(251, 191, 36, 0.12);
+}
+[data-theme="dark"] .data-table tbody tr.row-watched.row-tier-epic {
+  background: rgba(167, 139, 250, 0.11);
+}
+[data-theme="dark"] .data-table tbody tr.row-watched.row-injury {
+  background: rgba(248, 113, 113, 0.13);
+}
+[data-theme="dark"] .data-table tbody tr.row-watched.row-injury td:first-child {
+  box-shadow: inset 3px 0 0 #f87171;
+}

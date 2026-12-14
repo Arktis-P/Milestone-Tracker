@@ -4875,6 +4875,9 @@ def get_countdowns(
     league_id: Optional[int] = None,
     team_id: Optional[int] = None,
     limit: int = 40,
+    player_ids: Optional[List[int]] = None,
+    include_player_ids: Optional[List[int]] = None,
+    relax_threshold: bool = False,
 ) -> List[Dict[str, Any]]:
     """
     Returns players closest to upcoming enabled career & season milestones.
@@ -4904,16 +4907,29 @@ def get_countdowns(
                    LEFT JOIN leagues l ON l.save_id = p.save_id AND l.league_id = p.league_id
                    WHERE p.save_id = ? AND p.is_retired = 0"""
         p_params: List[Any] = [save_id]
-        if league_id:
-            p_sql += " AND p.league_id = ?"; p_params.append(league_id)
-        if team_id:
-            p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
+        if player_ids is not None:
+            if not player_ids:
+                return []
+            ph = ",".join("?" for _ in player_ids)
+            p_sql += f" AND p.player_id IN ({ph})"
+            p_params.extend(player_ids)
+        else:
+            if league_id:
+                p_sql += " AND p.league_id = ?"; p_params.append(league_id)
+            if team_id:
+                if include_player_ids:
+                    ph = ",".join("?" for _ in include_player_ids)
+                    p_sql += f" AND (p.current_team_id = ? OR p.player_id IN ({ph}))"
+                    p_params.append(team_id)
+                    p_params.extend(include_player_ids)
+                else:
+                    p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
         players_map = {r["player_id"]: dict(r) for r in conn.execute(p_sql, p_params)}
         if not players_map:
             return []
 
-        lid_filter = "AND psb.league_id = ?" if league_id else ""
-        lid_params = (save_id, league_id) if league_id else (save_id,)
+        lid_filter = "AND psb.league_id = ?" if (league_id and player_ids is None) else ""
+        lid_params = (save_id, league_id) if (league_id and player_ids is None) else (save_id,)
 
         # Batting career & current season totals (regular season only, from materialized summary)
         bat_rows = conn.execute(
@@ -4940,7 +4956,7 @@ def get_countdowns(
             lid_params,
         ).fetchall()
 
-        lid_filter_p = "AND psp.league_id = ?" if league_id else ""
+        lid_filter_p = "AND psp.league_id = ?" if (league_id and player_ids is None) else ""
         pit_rows = conn.execute(
             f"""SELECT psp.player_id, psp.league_id,
                        SUM(psp.g) + COALESCE(cp.g, 0) AS c_g,
@@ -5026,13 +5042,16 @@ def get_countdowns(
             pinfo = players_map.get(row["player_id"])
             if not pinfo or pinfo["is_retired"]:
                 continue
-            if league_id and pinfo.get("league_id") and pinfo["league_id"] != league_id:
-                continue
-            if team_id and pinfo["current_team_id"] != team_id:
-                continue
-            # Exclude players who have not played a single game in cur_season once the season is underway (>= 20 team games)
-            if max_league_team_g >= 20 and (row["s_g"] or 0) <= 0:
-                continue
+            if player_ids is None:
+                if league_id and pinfo.get("league_id") and pinfo["league_id"] != league_id:
+                    continue
+                if team_id and pinfo["current_team_id"] != team_id and (
+                    not include_player_ids or row["player_id"] not in include_player_ids
+                ):
+                    continue
+                # Exclude players who have not played a single game in cur_season once the season is underway (>= 20 team games)
+                if max_league_team_g >= 20 and (row["s_g"] or 0) <= 0:
+                    continue
             for r in side_rules:
                 # Hide single-season milestone countdowns once that league's regular season has finished
                 if r["scope"] == "season" and (row["league_id"], cur_season) in comp_seasons:
@@ -5047,13 +5066,14 @@ def get_countdowns(
                     continue
                 pct = val / thresh
                 cd_start = r.get("countdown_start")
-                if cd_start is not None:
-                    if val < cd_start:
-                        continue
-                else:
-                    min_pct = 0.85 if r["scope"] == "career" else 0.75
-                    if pct < min_pct:
-                        continue
+                if not relax_threshold:
+                    if cd_start is not None:
+                        if val < cd_start:
+                            continue
+                    else:
+                        min_pct = 0.85 if r["scope"] == "career" else 0.75
+                        if pct < min_pct:
+                            continue
                 rem = thresh - val
                 est_date, pace_text = _estimate_eta(row, pinfo, r["stat_key"], r["scope"], rem)
                 results.append({
@@ -5088,6 +5108,7 @@ def get_preseason_preview(
     league_id: Optional[int] = None,
     team_id: Optional[int] = None,
     limit: int = 35,
+    include_player_ids: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Projects which active players are likely to reach career milestones in the upcoming/next season
@@ -5111,7 +5132,13 @@ def get_preseason_preview(
         if league_id:
             p_sql += " AND p.league_id = ?"; p_params.append(league_id)
         if team_id:
-            p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
+            if include_player_ids:
+                ph = ",".join("?" for _ in include_player_ids)
+                p_sql += f" AND (p.current_team_id = ? OR p.player_id IN ({ph}))"
+                p_params.append(team_id)
+                p_params.extend(include_player_ids)
+            else:
+                p_sql += " AND p.current_team_id = ?"; p_params.append(team_id)
         players_map = {r["player_id"]: dict(r) for r in conn.execute(p_sql, p_params)}
         if not players_map:
             return []
@@ -5211,6 +5238,7 @@ def get_active_streaks(
     league_id: Optional[int] = None,
     team_id: Optional[int] = None,
     limit: int = 8,
+    include_player_ids: Optional[List[int]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Returns currently active (unbroken) regular-season streaks for active players,
@@ -5244,8 +5272,14 @@ def get_active_streaks(
             sql += " AND s.league_id = ? AND p.league_id = ?"
             params.extend([league_id, league_id])
         if team_id:
-            sql += " AND s.team_id = ? AND p.current_team_id = ?"
-            params.extend([team_id, team_id])
+            if include_player_ids:
+                ph = ",".join("?" for _ in include_player_ids)
+                sql += f" AND ((s.team_id = ? AND p.current_team_id = ?) OR s.player_id IN ({ph}))"
+                params.extend([team_id, team_id])
+                params.extend(include_player_ids)
+            else:
+                sql += " AND s.team_id = ? AND p.current_team_id = ?"
+                params.extend([team_id, team_id])
 
         rows = conn.execute(sql, params).fetchall()
 

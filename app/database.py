@@ -620,6 +620,15 @@ CREATE TABLE IF NOT EXISTS org_player_favorites (
 );
 CREATE INDEX IF NOT EXISTS idx_org_fav_org ON org_player_favorites(save_id, org_team_id);
 
+CREATE TABLE IF NOT EXISTS watchlist_players (
+    save_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (save_id, player_id),
+    FOREIGN KEY (save_id) REFERENCES saves(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_watchlist_save ON watchlist_players(save_id);
+
 CREATE TABLE IF NOT EXISTS org_gm_boards (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     save_id INTEGER NOT NULL,
