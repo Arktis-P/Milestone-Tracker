@@ -53,6 +53,25 @@ CLASSIC_MLB_TEAMS_KO = {
 
 DEFAULT_TRACKED_LEAGUE_KEYWORDS = ("MAJOR LEAGUE BASEBALL", "메이저리그", "KBO")
 _RE_ABBR_EN = re.compile(r"^[A-Z]\.\s+")
+_RE_OFFSEASON_SIGNAL_TITLE = re.compile(
+    r"The\s+Offseason\s+Begins|오프시즌\s*시작|Winter\s+Meetings|윈터\s*미팅",
+    re.IGNORECASE,
+)
+
+# In-process file mtime caches to skip re-opening unchanged untracked box scores and processed messages
+_SKIPPED_BOX_MTIME_CACHE: Dict[Tuple[int, str, bool], float] = {}
+_SKIPPED_MSG_MTIME_CACHE: Dict[Tuple[int, str], float] = {}
+
+
+def _invalidate_scan_caches(save_id: Optional[int] = None) -> None:
+    if save_id is None:
+        _SKIPPED_BOX_MTIME_CACHE.clear()
+        _SKIPPED_MSG_MTIME_CACHE.clear()
+        return
+    for k in [k for k in _SKIPPED_BOX_MTIME_CACHE if k[0] == save_id]:
+        _SKIPPED_BOX_MTIME_CACHE.pop(k, None)
+    for k in [k for k in _SKIPPED_MSG_MTIME_CACHE if k[0] == save_id]:
+        _SKIPPED_MSG_MTIME_CACHE.pop(k, None)
 
 
 def _should_keep_existing_en_name(existing: Optional[str], incoming: str) -> bool:
@@ -761,7 +780,8 @@ def rollback_save_to_date(
         )
         reconcile_player_teams(conn, save_id)
 
-    # Recompute all milestones & game feats cleanly from remaining games
+    # Invalidate scan mtime caches and recompute all milestones & game feats cleanly
+    _invalidate_scan_caches(save_id)
     milestones_total = recalculate_milestones(save_id)
 
     return {
@@ -791,10 +811,15 @@ def clear_rollback_cutoff(save_id: int) -> Dict[str, Any]:
             "UPDATE saves SET rollback_cutoff_date = NULL, rollback_cutoff_inclusive = 0, rollback_cutoff_mtime = NULL WHERE id = ?",
             (save_id,),
         )
+    _invalidate_scan_caches(save_id)
     return {"save_id": save_id, "cleared": True}
 
 
-def reconcile_player_teams(conn: sqlite3.Connection, save_id: int) -> int:
+def reconcile_player_teams(
+    conn: sqlite3.Connection,
+    save_id: int,
+    player_ids: Optional[Set[int]] = None,
+) -> int:
     """
     Reconciles each player's `current_team_id` (and `league_id`) chronologically across:
       1. Latest box-score appearance (`game_batting` / `game_pitching`)
@@ -855,23 +880,47 @@ def reconcile_player_teams(conn: sqlite3.Connection, save_id: int) -> int:
 
     # 1. Latest box-score appearance per player: pid -> (game_date, game_id, team_id, league_id)
     best: Dict[int, Tuple[str, int, int, int]] = {}
+    target_pids_list = sorted(player_ids) if player_ids is not None else None
+    if target_pids_list is not None and not target_pids_list:
+        return 0
     for tbl in ("game_batting", "game_pitching"):
-        for r in conn.execute(
-            f"""SELECT player_id, game_date, game_id, team_id, league_id
-                FROM {tbl}
-                WHERE save_id = ?""",
-            (save_id,),
-        ):
-            pid = int(r["player_id"])
-            tid = int(r["team_id"])
-            if tid not in team_league:
-                continue
-            dt = r["game_date"] or ""
-            gid = int(r["game_id"])
-            lid = int(r["league_id"]) if r["league_id"] is not None else team_league[tid]
-            prev = best.get(pid)
-            if prev is None or (dt, gid) > (prev[0], prev[1]):
-                best[pid] = (dt, gid, tid, lid)
+        if target_pids_list is not None:
+            for i in range(0, len(target_pids_list), 500):
+                chunk = target_pids_list[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                for r in conn.execute(
+                    f"""SELECT player_id, game_date, game_id, team_id, league_id
+                        FROM {tbl}
+                        WHERE save_id = ? AND player_id IN ({ph})""",
+                    [save_id, *chunk],
+                ):
+                    pid = int(r["player_id"])
+                    tid = int(r["team_id"])
+                    if tid not in team_league:
+                        continue
+                    dt = r["game_date"] or ""
+                    gid = int(r["game_id"])
+                    lid = int(r["league_id"]) if r["league_id"] is not None else team_league[tid]
+                    prev = best.get(pid)
+                    if prev is None or (dt, gid) > (prev[0], prev[1]):
+                        best[pid] = (dt, gid, tid, lid)
+        else:
+            for r in conn.execute(
+                f"""SELECT player_id, game_date, game_id, team_id, league_id
+                    FROM {tbl}
+                    WHERE save_id = ?""",
+                (save_id,),
+            ):
+                pid = int(r["player_id"])
+                tid = int(r["team_id"])
+                if tid not in team_league:
+                    continue
+                dt = r["game_date"] or ""
+                gid = int(r["game_id"])
+                lid = int(r["league_id"]) if r["league_id"] is not None else team_league[tid]
+                prev = best.get(pid)
+                if prev is None or (dt, gid) > (prev[0], prev[1]):
+                    best[pid] = (dt, gid, tid, lid)
 
     # 2. Export season stats (only when latest season export has strictly more games than box scores,
     #    proving the player appeared for a newer team after our latest box score)
@@ -992,6 +1041,8 @@ def reconcile_player_teams(conn: sqlite3.Connection, save_id: int) -> int:
 
     # Apply transaction if its date is on or after the player's latest box-score/export date
     for pid, (tx_dt, tx_mid, tx_tid, tx_lid) in latest_tx.items():
+        if player_ids is not None and pid not in player_ids:
+            continue
         prev = best.get(pid)
         if prev is None or tx_dt >= prev[0]:
             best[pid] = (tx_dt, tx_mid, tx_tid, tx_lid)
@@ -1049,10 +1100,16 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
         cutoff_inclusive = bool(save_row["rollback_cutoff_inclusive"])
         cutoff_mtime = save_row["rollback_cutoff_mtime"]
 
-        existing_box_info: Dict[Tuple[str, str], Tuple[int, Optional[float]]] = {
-            (r["box_file"], r["game_date"]): (r["game_id"], r["box_mtime"])
-            for r in conn.execute("SELECT box_file, game_date, game_id, box_mtime FROM games WHERE save_id = ?", (save_id,))
-        }
+        existing_box_info: Dict[Tuple[str, str], Tuple[int, Optional[float]]] = {}
+        existing_box_mtime_by_file: Dict[str, float] = {}
+        for r in conn.execute("SELECT box_file, game_date, game_id, box_mtime FROM games WHERE save_id = ?", (save_id,)):
+            bf = r["box_file"]
+            bm = r["box_mtime"]
+            existing_box_info[(bf, r["game_date"])] = (r["game_id"], bm)
+            if bf and bm is not None:
+                prev_bm = existing_box_mtime_by_file.get(bf)
+                if prev_bm is None or bm > prev_bm:
+                    existing_box_mtime_by_file[bf] = bm
         existing_gid_season = {
             r["game_id"]: r["season"]
             for r in conn.execute("SELECT game_id, season FROM games WHERE save_id = ?", (save_id,))
@@ -1077,6 +1134,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
         org_minor_league_ids: Set[int] = set()
         org_minor_team_ids: Set[int] = set()
         existing_minor_box_info: Dict[Tuple[str, str], Tuple[int, Optional[float]]] = {}
+        existing_minor_mtime_by_file: Dict[str, float] = {}
         existing_minor_gid_season: Dict[int, int] = {}
         if live_minor_box:
             for r in conn.execute(
@@ -1088,13 +1146,17 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 if r["team_id"]:
                     org_minor_team_ids.add(int(r["team_id"]))
             if org_minor_team_ids:
-                existing_minor_box_info = {
-                    (r["box_file"], r["game_date"]): (r["game_id"], r["box_mtime"])
-                    for r in conn.execute(
-                        "SELECT box_file, game_date, game_id, box_mtime FROM org_minor_games WHERE save_id = ?",
-                        (save_id,),
-                    )
-                }
+                for r in conn.execute(
+                    "SELECT box_file, game_date, game_id, box_mtime FROM org_minor_games WHERE save_id = ?",
+                    (save_id,),
+                ):
+                    bf = r["box_file"]
+                    bm = r["box_mtime"]
+                    existing_minor_box_info[(bf, r["game_date"])] = (r["game_id"], bm)
+                    if bf and bm is not None:
+                        prev_bm = existing_minor_mtime_by_file.get(bf)
+                        if prev_bm is None or bm > prev_bm:
+                            existing_minor_mtime_by_file[bf] = bm
                 existing_minor_gid_season = {
                     r["game_id"]: r["season"]
                     for r in conn.execute(
@@ -1123,7 +1185,23 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 continue
             try:
                 entry_mtime = entry.stat().st_mtime
-                head = entry.open("r", encoding="utf-8", errors="ignore").read(2800)
+            except OSError:
+                continue
+            # Fast stat-only skip: unchanged files already ingested or previously identified as untracked
+            if not include_all_leagues:
+                if _SKIPPED_BOX_MTIME_CACHE.get((save_id, entry.name, live_minor_box)) == entry_mtime:
+                    skipped_untracked += 1
+                    continue
+            ex_file_mtime = existing_box_mtime_by_file.get(entry.name)
+            if ex_file_mtime is not None and entry_mtime <= ex_file_mtime + 1.5:
+                continue
+            if live_minor_box:
+                ex_minor_mtime = existing_minor_mtime_by_file.get(entry.name)
+                if ex_minor_mtime is not None and entry_mtime <= ex_minor_mtime + 1.5:
+                    continue
+            try:
+                with entry.open("r", encoding="utf-8", errors="ignore") as f:
+                    head = f.read(2800)
             except OSError:
                 continue
             m_td = re_title_date.search(head)
@@ -1179,11 +1257,14 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                                     mbox.game_id = mbox.season * 100000 + mbox.game_id
                                 parsed_minor_boxes.append((mbox, entry_mtime, minor_replace_gid))
                         else:
+                            _SKIPPED_BOX_MTIME_CACHE[(save_id, entry.name, live_minor_box)] = entry_mtime
                             skipped_untracked += 1
                         continue
 
             box = parse_box_score_file(entry)
             if not box or box.is_exhibition:
+                if not include_all_leagues:
+                    _SKIPPED_BOX_MTIME_CACHE[(save_id, entry.name, live_minor_box)] = entry_mtime
                 continue
             if _is_blocked_by_rollback_cutoff(box.game_date, entry_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
                 skipped_cutoff_boxes += 1
@@ -1370,62 +1451,119 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                     if cur.rowcount > 0:
                         new_feats_count += 1
 
+    # Track affected entities for fast incremental post-processing
+    affected_seasons: Set[int] = set()
+    affected_game_ids: Set[int] = set()
+    affected_player_ids: Set[int] = set()
+    has_retirement_msg = False
+    if parsed_boxes:
+        for box, _, _ in parsed_boxes:
+            if box.season:
+                affected_seasons.add(int(box.season))
+            affected_game_ids.add(int(box.game_id))
+            for b in box.away_batting:
+                affected_player_ids.add(int(b.player_id))
+            for b in box.home_batting:
+                affected_player_ids.add(int(b.player_id))
+            for p in box.away_pitching:
+                affected_player_ids.add(int(p.player_id))
+            for p in box.home_pitching:
+                affected_player_ids.add(int(p.player_id))
+
     # Sync messages (trades, FA signings, injuries, awards, championships, retirements)
     msg_dir = save_path / "messages"
     new_events_count = 0
+    new_event_row_ids: List[int] = []
     re_mid = re.compile(r"message(\d+)\.txt$", re.IGNORECASE)
     if msg_dir.exists():
-        # Load known team -> league map to filter/tag messages with league_id
-        with get_conn() as conn:
-            team_league = {
-                r["team_id"]: r["league_id"]
-                for r in conn.execute("SELECT team_id, league_id FROM teams WHERE save_id = ?", (save_id,))
-            }
-            player_league = {
-                r["player_id"]: r["league_id"]
-                for r in conn.execute("SELECT player_id, league_id FROM players WHERE save_id = ?", (save_id,))
-            }
-            known_players = set(player_league.keys())
-            league_by_key: Dict[str, int] = {}
-            for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,)):
-                ab = (r["abbr"] or "").strip().upper()
-                nm = (r["name"] or "").strip().upper()
-                if ab == "MLB" or "MAJOR LEAGUE" in nm:
-                    league_by_key["MLB"] = r["league_id"]
-                elif ab == "KBO" or "KBO" in nm:
-                    league_by_key["KBO"] = r["league_id"]
-
-        anchor_mtimes: Dict[int, float] = {}
-        date_anchors = scan_message_date_anchors(msg_dir, anchor_mtimes=anchor_mtimes)
-        parsed_msgs = []
+        # Fast stat-only pre-filter: skip unchanged message files already processed in this session
+        candidate_msg_entries: List[Tuple[Path, int, float]] = []
         for entry in msg_dir.iterdir():
             m = re_mid.match(entry.name)
             if not m:
                 continue
-            raw_mid = int(m.group(1))
-            known_sigs = existing_sigs_by_raw_mid.get(raw_mid)
-            if known_sigs:
-                # Fast peek: skip if identical (title, body prefix) was already ingested;
-                # if OOTP reused/overwrote this message file for a newer season, parse it!
-                try:
-                    with entry.open("r", encoding="utf-8", errors="ignore") as f:
-                        peek = f.read(600)
-                except OSError:
+            try:
+                msg_mtime = entry.stat().st_mtime
+            except OSError:
+                continue
+            if _SKIPPED_MSG_MTIME_CACHE.get((save_id, entry.name)) == msg_mtime:
+                continue
+            candidate_msg_entries.append((entry, int(m.group(1)), msg_mtime))
+
+        if candidate_msg_entries:
+            # Load known team -> league map to filter/tag messages with league_id
+            with get_conn() as conn:
+                team_league = {
+                    r["team_id"]: r["league_id"]
+                    for r in conn.execute("SELECT team_id, league_id FROM teams WHERE save_id = ?", (save_id,))
+                }
+                player_league = {
+                    r["player_id"]: r["league_id"]
+                    for r in conn.execute("SELECT player_id, league_id FROM players WHERE save_id = ?", (save_id,))
+                }
+                known_players = set(player_league.keys())
+                league_by_key: Dict[str, int] = {}
+                for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,)):
+                    ab = (r["abbr"] or "").strip().upper()
+                    nm = (r["name"] or "").strip().upper()
+                    if ab == "MLB" or "MAJOR LEAGUE" in nm:
+                        league_by_key["MLB"] = r["league_id"]
+                    elif ab == "KBO" or "KBO" in nm:
+                        league_by_key["KBO"] = r["league_id"]
+
+            anchor_mtimes: Dict[int, float] = {}
+            date_anchors: Optional[List[Tuple[int, str]]] = None
+            parsed_msgs = []
+            detected_offseason_seasons: Set[int] = set()
+            for entry, raw_mid, msg_mtime in candidate_msg_entries:
+                known_sigs = existing_sigs_by_raw_mid.get(raw_mid)
+                if known_sigs:
+                    # Fast peek: skip if identical (title, body prefix) was already ingested;
+                    # if OOTP reused/overwrote this message file for a newer season, parse it!
+                    try:
+                        with entry.open("r", encoding="utf-8", errors="ignore") as f:
+                            peek = f.read(600)
+                    except OSError:
+                        continue
+                    peek_lines = peek.splitlines()
+                    if not peek_lines:
+                        _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
+                        continue
+                    peek_title = _clean_ootp_tags(peek_lines[0].strip())
+                    peek_body = _clean_ootp_tags("\n".join(peek_lines[1:]).strip())[:120]
+                    if (peek_title, peek_body) in known_sigs:
+                        _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
+                        continue
+                pm = parse_message_file(entry)
+                if not pm:
+                    # Even though routine offseason announcements are excluded from league_events,
+                    # detect them to trigger the season-end Export reminder immediately.
+                    try:
+                        with entry.open("r", encoding="utf-8", errors="ignore") as f:
+                            raw_head = f.read(600)
+                        first_ln = raw_head.splitlines()[0].strip() if raw_head else ""
+                        if first_ln and _RE_OFFSEASON_SIGNAL_TITLE.search(first_ln):
+                            off_dt = extract_date_from_text(raw_head)
+                            if not off_dt:
+                                if date_anchors is None:
+                                    date_anchors = scan_message_date_anchors(msg_dir, anchor_mtimes=anchor_mtimes)
+                                off_dt = resolve_message_date(
+                                    raw_mid,
+                                    date_anchors,
+                                    entry_mtime=msg_mtime,
+                                    anchor_mtimes=anchor_mtimes,
+                                )
+                            if off_dt and len(off_dt) >= 4 and off_dt[:4].isdigit():
+                                off_yr = int(off_dt[:4])
+                                off_mo = int(off_dt[5:7]) if len(off_dt) >= 7 and off_dt[5:7].isdigit() else 11
+                                detected_offseason_seasons.add(off_yr - 1 if off_mo <= 2 else off_yr)
+                    except OSError:
+                        pass
+                    _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
                     continue
-                peek_lines = peek.splitlines()
-                if not peek_lines:
-                    continue
-                peek_title = _clean_ootp_tags(peek_lines[0].strip())
-                peek_body = _clean_ootp_tags("\n".join(peek_lines[1:]).strip())[:120]
-                if (peek_title, peek_body) in known_sigs:
-                    continue
-            pm = parse_message_file(entry)
-            if pm:
-                try:
-                    msg_mtime = entry.stat().st_mtime
-                except OSError:
-                    msg_mtime = 0.0
                 if not pm.event_date:
+                    if date_anchors is None:
+                        date_anchors = scan_message_date_anchors(msg_dir, anchor_mtimes=anchor_mtimes)
                     pm.event_date = resolve_message_date(
                         raw_mid,
                         date_anchors,
@@ -1443,14 +1581,10 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                         interp_yr = int(pm.event_date[:4])
                         interp_mo = int(pm.event_date[5:7]) if len(pm.event_date) >= 7 and pm.event_date[5:7].isdigit() else 0
                         if is_hof and interp_mo in (9, 10, 11, 12):
-                            # OOTP Hall of Fame inductions happen in January; when synced mid-Jan
-                            # before any new-year dated anchors exist, mtime fallback pulls them to
-                            # late Sep-Dec of the prior season. Normalize to Jan of the following year.
                             pm.event_date = f"{interp_yr + 1}-01-15"
                         elif m_yr:
                             explicit_yr = int(m_yr.group(1))
                             if explicit_yr != interp_yr and abs(explicit_yr - interp_yr) <= 5:
-                                # If offseason award was pulled into Jan/Feb of next year, normalize to Nov of explicit_yr
                                 if not is_hof and interp_mo in (1, 2) and explicit_yr == interp_yr - 1:
                                     pm.event_date = f"{explicit_yr}-11-15"
                                 else:
@@ -1459,7 +1593,6 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                             "Total Points:value_bold#" in pm.body
                             or re.search(r"수상|Award|사이영상|신인상|신인왕|구원\s*투수|글러브|스틱", pm.title, re.IGNORECASE)
                         ):
-                            # Undated season-end award interpolated into Jan/Feb belongs to the just-finished season
                             pm.event_date = f"{interp_yr - 1}-11-15"
                 if pm.event_date and not pm.season:
                     pm.season = int(pm.event_date[:4])
@@ -1475,234 +1608,209 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 pm.message_id = stored_mid
                 existing_msg_ids.add(stored_mid)
                 existing_sigs_by_raw_mid[raw_mid].add((pm.title, pm.clean_body[:120]))
+                _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
                 parsed_msgs.append(pm)
 
-        with get_conn() as conn:
+            if detected_offseason_seasons:
+                with get_conn() as conn:
+                    for off_yr in detected_offseason_seasons:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, '1')",
+                            (f"offseason_detected_{save_id}_{off_yr}",),
+                        )
+
             if parsed_msgs:
-                msg_player_names = {
-                    r["player_id"]: r["name"]
-                    for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
-                }
-                for pm in parsed_msgs:
-                    # Upgrade player full names whenever a tracked player appears in a message!
-                    for pid, pname in pm.players:
-                        if pid in known_players and (" " in pname or contains_hangul(pname)):
-                            if not _should_keep_existing_en_name(msg_player_names.get(pid), pname):
+                with get_conn() as conn:
+                    msg_player_names = {
+                        r["player_id"]: r["name"]
+                        for r in conn.execute("SELECT player_id, name FROM players WHERE save_id = ?", (save_id,))
+                    }
+                    for pm in parsed_msgs:
+                        # Upgrade player full names whenever a tracked player appears in a message!
+                        for pid, pname in pm.players:
+                            if pid in known_players and (" " in pname or contains_hangul(pname)):
+                                if not _should_keep_existing_en_name(msg_player_names.get(pid), pname):
+                                    conn.execute(
+                                        "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
+                                        (pname, save_id, pid),
+                                    )
+                                    msg_player_names[pid] = pname
+                            if pm.event_type == "retirement" and pid in known_players:
+                                has_retirement_msg = True
                                 conn.execute(
-                                    "UPDATE players SET name = ? WHERE save_id = ? AND player_id = ?",
-                                    (pname, save_id, pid),
+                                    "UPDATE players SET is_retired = 1, retired_date = COALESCE(retired_date, ?) WHERE save_id = ? AND player_id = ?",
+                                    (pm.event_date, save_id, pid),
                                 )
-                                msg_player_names[pid] = pname
-                        if pm.event_type == "retirement" and pid in known_players:
-                            conn.execute(
-                                "UPDATE players SET is_retired = 1, retired_date = COALESCE(retired_date, ?) WHERE save_id = ? AND player_id = ?",
-                                (pm.event_date, save_id, pid),
-                            )
+                            if pm.event_type in ("trade", "signing"):
+                                affected_player_ids.add(int(pid))
 
-                    # Auto-match any manually pre-registered expansion team from message team tags
-                    for tid, tname in pm.teams:
-                        m_row = conn.execute(
-                            "SELECT team_id, league_id FROM teams WHERE save_id = ? AND team_id < 0 AND LOWER(name) = LOWER(?)",
-                            (save_id, tname),
-                        ).fetchone()
-                        if m_row:
-                            old_tid = m_row["team_id"]
-                            m_lid = m_row["league_id"]
-                            conn.execute(
-                                """INSERT OR IGNORE INTO teams (save_id, team_id, league_id, name, is_expansion)
-                                   VALUES (?, ?, ?, ?, 1)""",
-                                (save_id, tid, m_lid, tname),
-                            )
-                            conn.execute(
-                                "UPDATE saves SET focus_team_id = ? WHERE id = ? AND focus_team_id = ?",
-                                (tid, save_id, old_tid),
-                            )
-                            conn.execute("DELETE FROM teams WHERE save_id = ? AND team_id = ?", (save_id, old_tid))
-                            team_league[tid] = m_lid
+                        # Auto-match any manually pre-registered expansion team from message team tags
+                        for tid, tname in pm.teams:
+                            m_row = conn.execute(
+                                "SELECT team_id, league_id FROM teams WHERE save_id = ? AND team_id < 0 AND LOWER(name) = LOWER(?)",
+                                (save_id, tname),
+                            ).fetchone()
+                            if m_row:
+                                old_tid = m_row["team_id"]
+                                m_lid = m_row["league_id"]
+                                conn.execute(
+                                    """INSERT OR IGNORE INTO teams (save_id, team_id, league_id, name, is_expansion)
+                                       VALUES (?, ?, ?, ?, 1)""",
+                                    (save_id, tid, m_lid, tname),
+                                )
+                                conn.execute(
+                                    "UPDATE saves SET focus_team_id = ? WHERE id = ? AND focus_team_id = ?",
+                                    (tid, save_id, old_tid),
+                                )
+                                conn.execute("DELETE FROM teams WHERE save_id = ? AND team_id = ?", (save_id, old_tid))
+                                team_league[tid] = m_lid
 
-                    # Determine league_id from tagged teams, then HOF/award text, then primary player
-                    lid = None
-                    for tid, _ in pm.teams:
-                        if tid in team_league:
-                            lid = team_league[tid]
-                            break
+                        # Determine league_id from tagged teams, then HOF/award text, then primary player
+                        lid = None
+                        for tid, _ in pm.teams:
+                            if tid in team_league:
+                                lid = team_league[tid]
+                                break
 
-                    primary_pid = pm.players[0][0] if pm.players else None
-                    primary_tid = pm.teams[0][0] if pm.teams else None
+                        primary_pid = pm.players[0][0] if pm.players else None
+                        primary_tid = pm.teams[0][0] if pm.teams else None
 
-                    if lid is None:
-                        head_txt = f"{pm.title} {(pm.clean_body or '')[:500]}"
-                        if re.search(r"Major\s+League\s+Baseball\s+Hall\s+of\s+Fame|\bMLB\s*(?:Hall\s+of\s+Fame|명예의\s*전당)|메이저리그\s*명예의\s*전당", head_txt, re.IGNORECASE):
-                            lid = league_by_key.get("MLB")
-                        elif re.search(r"KBO(?:\s+League)?\s*(?:Hall\s+of\s+Fame|명예의\s*전당)", head_txt, re.IGNORECASE):
-                            lid = league_by_key.get("KBO")
-                        elif re.search(
-                            r"Honkbal|혼크발|Pioneer|파이오니아|American\s+Association|아메리칸\s*어소시에이션|"
-                            r"Atlantic\s+League|애틀랜틱\s*리그|Frontier\s+League|프런티어\s*리그|"
-                            r"British\s+National|영국\s*내셔널|\b(?:HH|PIO|AA|ALPB|FL)\s+(?:명예의\s*전당|선수|이주의\s*선수)",
-                            head_txt,
-                            re.IGNORECASE,
-                        ):
-                            lid = None
-                        elif re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
-                            # Exhibition All-Star teams (e.g. AL/NL All-Stars) are not stored in `teams`
-                            # because exhibition games are skipped; infer tracked league from subleague/league text.
-                            if (
-                                (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
-                                or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
-                                or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
-                            ):
+                        if lid is None:
+                            head_txt = f"{pm.title} {(pm.clean_body or '')[:500]}"
+                            if re.search(r"Major\s+League\s+Baseball\s+Hall\s+of\s+Fame|\bMLB\s*(?:Hall\s+of\s+Fame|명예의\s*전당)|메이저리그\s*명예의\s*전당", head_txt, re.IGNORECASE):
                                 lid = league_by_key.get("MLB")
-                            elif (
-                                (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
-                                or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
-                                or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
-                            ):
+                            elif re.search(r"KBO(?:\s+League)?\s*(?:Hall\s+of\s+Fame|명예의\s*전당)", head_txt, re.IGNORECASE):
                                 lid = league_by_key.get("KBO")
-                        elif not pm.teams and primary_pid and primary_pid in player_league:
-                            # Only fall back to player's league when the message has NO team tag
-                            # (e.g. retirement/HOF/FA). Never override minor/independent league team events.
-                            lid = player_league[primary_pid]
+                            elif re.search(
+                                r"Honkbal|혼크발|Pioneer|파이오니아|American\s+Association|아메리칸\s*어소시에이션|"
+                                r"Atlantic\s+League|애틀랜틱\s*리그|Frontier\s+League|프런티어\s*리그|"
+                                r"British\s+National|영국\s*내셔널|\b(?:HH|PIO|AA|ALPB|FL)\s+(?:명예의\s*전당|선수|이주의\s*선수)",
+                                head_txt,
+                                re.IGNORECASE,
+                            ):
+                                lid = None
+                            elif re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
+                                if (
+                                    (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
+                                    or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
+                                    or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
+                                ):
+                                    lid = league_by_key.get("MLB")
+                                elif (
+                                    (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
+                                    or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
+                                    or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
+                                ):
+                                    lid = league_by_key.get("KBO")
+                            elif not pm.teams and primary_pid and primary_pid in player_league:
+                                lid = player_league[primary_pid]
 
-                    cur = conn.execute(
-                        """INSERT OR IGNORE INTO league_events (
-                             save_id, message_id, event_type, title, body, event_date, season,
-                             league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
-                           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            save_id, pm.message_id, pm.event_type, pm.title, pm.clean_body,
-                            pm.event_date, pm.season, lid, primary_pid, primary_tid,
-                            json.dumps([p[0] for p in pm.players]),
-                            json.dumps([t[0] for t in pm.teams]),
-                        ),
-                    )
-                    if cur.rowcount > 0:
-                        new_events_count += 1
+                        cur = conn.execute(
+                            """INSERT OR IGNORE INTO league_events (
+                                 save_id, message_id, event_type, title, body, event_date, season,
+                                 league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
+                               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                            (
+                                save_id, pm.message_id, pm.event_type, pm.title, pm.clean_body,
+                                pm.event_date, pm.season, lid, primary_pid, primary_tid,
+                                json.dumps([p[0] for p in pm.players]),
+                                json.dumps([t[0] for t in pm.teams]),
+                            ),
+                        )
+                        if cur.rowcount > 0:
+                            new_events_count += 1
+                            if cur.lastrowid:
+                                new_event_row_ids.append(int(cur.lastrowid))
 
-            # Backfill missing event_date, normalize season to event_date year, fix misclassified signing/elimination events & purge fluff
-            fluff_ids = []
-            date_updates = []
-            type_updates = []
-            league_updates = []
-            for er in conn.execute(
-                "SELECT id, message_id, event_type, title, body, event_date, season, league_id FROM league_events WHERE save_id = ?",
-                (save_id,),
-            ):
-                if is_fluff_event(er["title"], er["body"], er["event_type"]):
-                    fluff_ids.append((er["id"],))
-                    continue
-                if er["league_id"] is None and er["event_type"] == "award":
-                    head_txt = f"{er['title'] or ''} {(er['body'] or '')[:500]}"
-                    if re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
-                        inferred_lid = None
-                        if (
-                            (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
-                            or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
-                            or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
-                        ):
-                            inferred_lid = league_by_key.get("MLB")
-                        elif (
-                            (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
-                            or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
-                            or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
-                        ):
-                            inferred_lid = league_by_key.get("KBO")
-                        if inferred_lid is not None:
-                            league_updates.append((inferred_lid, er["id"]))
-                dt = er["event_date"] or extract_date_from_text(er["body"]) or resolve_message_date(er["message_id"], date_anchors)
-                if dt:
-                    yr = int(dt[:4])
-                    mo = int(dt[5:7]) if len(dt) >= 7 and dt[5:7].isdigit() else 0
-                    if (
-                        er["event_type"] == "award"
-                        and mo in (9, 10, 11, 12)
-                        and re.search(r"Hall of Fame|명예의\s*전당", er["title"] or "", re.IGNORECASE)
-                        and not re.search(r"입성할까|Will\s+.+?\s+Be\s+Elected", er["title"] or "", re.IGNORECASE)
-                    ):
-                        yr = yr + 1
-                        dt = f"{yr}-01-15"
-                    if er["event_date"] != dt or er["season"] != yr:
-                        date_updates.append((dt, yr, er["id"]))
-                if er["event_type"] == "championship":
-                    t_low = (er["title"] or "").lower()
-                    if "agreement reached" in t_low or "signs" in t_low or "signed" in t_low:
-                        type_updates.append(("signing", er["id"]))
-                    elif any(k in t_low for k in (
-                        "elimination", "out of playoff race",
-                        "플레이오프 진출 실패", "플레이오프 진출 경쟁에서 탈락", "플레이오프 좌절", "플레이오프 탈락",
-                        "포스트시즌 진출 실패", "포스트시즌 진출 경쟁에서 탈락", "포스트시즌 탈락", "포스트시즌 좌절",
-                        "가을야구 탈락", "가을야구 좌절",
-                    )):
-                        fluff_ids.append((er["id"],))
-                    elif re.search(r"\d[\d,]*\s*(?:번째\s*)?(?:안타|홈런|타점|득점|도루|승|탈삼진|삼진|세이브|이닝|경기)?\s*달성", t_low):
-                        type_updates.append(("milestone", er["id"]))
-                    elif any(k in t_low for k in ("top gloves", "best gloves", "best glovemen", "top glovemen", "best fielders", "platinum stick", "silver slugger", "great glove", "gold glove")):
-                        type_updates.append(("award", er["id"]))
-                elif er["event_type"] == "injury":
-                    t_low = (er["title"] or "").lower()
-                    if any(k in t_low for k in ("와일드카드 우승", "플레이오프 시작", "플레이오프 우승")):
-                        type_updates.append(("championship", er["id"]))
-            if fluff_ids:
-                conn.executemany("DELETE FROM league_events WHERE id = ?", fluff_ids)
-            if date_updates:
-                conn.executemany(
-                    "UPDATE league_events SET event_date = ?, season = ? WHERE id = ?",
-                    date_updates,
-                )
-            if type_updates:
-                conn.executemany(
-                    "UPDATE league_events SET event_type = ? WHERE id = ?",
-                    type_updates,
-                )
-            if league_updates:
-                conn.executemany(
-                    "UPDATE league_events SET league_id = ? WHERE id = ?",
-                    league_updates,
-                )
-
-    # Resolve any abbreviated ('A. Kelly') or surname-only ('Tatis Jr.', 'De La Cruz', 'Scott II', 'bin Umayr')
-    # box-score names via import_export/*_rosters.txt PID lookup
-    with get_conn() as conn:
-        roster_names = parse_roster_names(save_path / "import_export")
-        if roster_names:
-            cand_rows = conn.execute(
-                "SELECT player_id, name FROM players WHERE save_id = ? AND name IS NOT NULL AND name != ''",
-                (save_id,),
-            ).fetchall()
-            _re_abbr = re.compile(r"^[A-Z]\.\s+")
-            _re_partial_suffix = re.compile(r"^[A-Za-z'’-]+\s+(?:Jr\.|Sr\.|II|III|IV)$")
-            _re_partial_prefix = re.compile(r"^(?:De|La|Del|Dos|Van|Von|bin)\s+", re.IGNORECASE)
-            for ar in cand_rows:
-                cur_nm = (ar["name"] or "").strip()
-                if not (
-                    _re_abbr.match(cur_nm)
-                    or _re_partial_suffix.match(cur_nm)
-                    or (_re_partial_prefix.match(cur_nm) and len(cur_nm.split()) <= 3)
-                ):
-                    continue
-                full = roster_names.get(ar["player_id"])
-                if full and full != cur_nm and not _re_abbr.match(full):
-                    conn.execute(
-                        "UPDATE players SET name = ?, short_name = COALESCE(short_name, ?) WHERE save_id = ? AND player_id = ?",
-                        (full, cur_nm, save_id, ar["player_id"]),
-                    )
-                    conn.execute(
-                        "UPDATE special_feats SET player_name = ? WHERE save_id = ? AND player_id = ? AND player_name = ?",
-                        (full, save_id, ar["player_id"], cur_nm),
-                    )
-
-    # Reconcile player current_team_id chronologically across box scores, exports, and trade/FA news
-    with get_conn() as conn:
-        reconcile_player_teams(conn, save_id)
-        world_info = read_save_world_info(save_path)
-        world_season: Optional[int] = None
-        if world_info and world_info.get("world_date"):
-            try:
-                world_season = int(str(world_info["world_date"])[:4])
-            except ValueError:
-                world_season = None
-        sync_season_park_factors(conn, save_id, save_path, current_season_hint=world_season)
-        compute_and_store_league_contexts(conn, save_id)
+                    # Normalize only newly inserted events (and any rows still missing event_date)
+                    if new_event_row_ids:
+                        fluff_ids = []
+                        date_updates = []
+                        type_updates = []
+                        league_updates = []
+                        ph_ev = ",".join("?" for _ in new_event_row_ids)
+                        ev_rows = conn.execute(
+                            f"""SELECT id, message_id, event_type, title, body, event_date, season, league_id
+                                FROM league_events
+                                WHERE save_id = ? AND (id IN ({ph_ev}) OR event_date IS NULL OR event_date = '')""",
+                            [save_id, *new_event_row_ids],
+                        ).fetchall()
+                        for er in ev_rows:
+                            if is_fluff_event(er["title"], er["body"], er["event_type"]):
+                                fluff_ids.append((er["id"],))
+                                continue
+                            if er["league_id"] is None and er["event_type"] == "award":
+                                head_txt = f"{er['title'] or ''} {(er['body'] or '')[:500]}"
+                                if re.search(r"All-Star|올스타", head_txt, re.IGNORECASE):
+                                    inferred_lid = None
+                                    if (
+                                        (re.search(r"American\s+League", head_txt, re.IGNORECASE) and re.search(r"National\s+League", head_txt, re.IGNORECASE))
+                                        or (re.search(r"아메리칸\s*리그", head_txt) and re.search(r"내셔널\s*리그", head_txt))
+                                        or re.search(r"(?:American|National)\s+League\s+All-Stars|(?:아메리칸|내셔널)\s*리그\s*올스타|\bMLB\b|Major\s+League\s+Baseball", head_txt, re.IGNORECASE)
+                                    ):
+                                        inferred_lid = league_by_key.get("MLB")
+                                    elif (
+                                        (re.search(r"\bDream\b", head_txt, re.IGNORECASE) and re.search(r"\bNanum\b", head_txt, re.IGNORECASE))
+                                        or (re.search(r"드림", head_txt) and re.search(r"나눔", head_txt))
+                                        or re.search(r"\bKBO\b", head_txt, re.IGNORECASE)
+                                    ):
+                                        inferred_lid = league_by_key.get("KBO")
+                                    if inferred_lid is not None:
+                                        league_updates.append((inferred_lid, er["id"]))
+                            dt = er["event_date"] or extract_date_from_text(er["body"])
+                            if not dt:
+                                if date_anchors is None:
+                                    date_anchors = scan_message_date_anchors(msg_dir, anchor_mtimes=anchor_mtimes)
+                                dt = resolve_message_date(er["message_id"], date_anchors)
+                            if dt:
+                                yr = int(dt[:4])
+                                mo = int(dt[5:7]) if len(dt) >= 7 and dt[5:7].isdigit() else 0
+                                if (
+                                    er["event_type"] == "award"
+                                    and mo in (9, 10, 11, 12)
+                                    and re.search(r"Hall of Fame|명예의\s*전당", er["title"] or "", re.IGNORECASE)
+                                    and not re.search(r"입성할까|Will\s+.+?\s+Be\s+Elected", er["title"] or "", re.IGNORECASE)
+                                ):
+                                    yr = yr + 1
+                                    dt = f"{yr}-01-15"
+                                if er["event_date"] != dt or er["season"] != yr:
+                                    date_updates.append((dt, yr, er["id"]))
+                            if er["event_type"] == "championship":
+                                t_low = (er["title"] or "").lower()
+                                if "agreement reached" in t_low or "signs" in t_low or "signed" in t_low:
+                                    type_updates.append(("signing", er["id"]))
+                                elif any(k in t_low for k in (
+                                    "elimination", "out of playoff race",
+                                    "플레이오프 진출 실패", "플레이오프 진출 경쟁에서 탈락", "플레이오프 좌절", "플레이오프 탈락",
+                                    "포스트시즌 진출 실패", "포스트시즌 진출 경쟁에서 탈락", "포스트시즌 탈락", "포스트시즌 좌절",
+                                    "가을야구 탈락", "가을야구 좌절",
+                                )):
+                                    fluff_ids.append((er["id"],))
+                                elif re.search(r"\d[\d,]*\s*(?:번째\s*)?(?:안타|홈런|타점|득점|도루|승|탈삼진|삼진|세이브|이닝|경기)?\s*달성", t_low):
+                                    type_updates.append(("milestone", er["id"]))
+                                elif any(k in t_low for k in ("top gloves", "best gloves", "best glovemen", "top glovemen", "best fielders", "platinum stick", "silver slugger", "great glove", "gold glove")):
+                                    type_updates.append(("award", er["id"]))
+                            elif er["event_type"] == "injury":
+                                t_low = (er["title"] or "").lower()
+                                if any(k in t_low for k in ("와일드카드 우승", "플레이오프 시작", "플레이오프 우승")):
+                                    type_updates.append(("championship", er["id"]))
+                        if fluff_ids:
+                            conn.executemany("DELETE FROM league_events WHERE id = ?", fluff_ids)
+                        if date_updates:
+                            conn.executemany(
+                                "UPDATE league_events SET event_date = ?, season = ? WHERE id = ?",
+                                date_updates,
+                            )
+                        if type_updates:
+                            conn.executemany(
+                                "UPDATE league_events SET event_type = ? WHERE id = ?",
+                                type_updates,
+                            )
+                        if league_updates:
+                            conn.executemany(
+                                "UPDATE league_events SET league_id = ? WHERE id = ?",
+                                league_updates,
+                            )
 
     # Persist live minor league box scores for org affiliates (isolated from MLB milestones)
     if parsed_minor_boxes:
@@ -1752,12 +1860,98 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 if minor_replace_gid is None:
                     new_minor_games_count += 1
 
-    # Recompute milestones (career, season, and rule-based game feats) + sync localization
-    new_milestones = recalculate_milestones(save_id)
-
+    has_box_changes = bool(parsed_boxes or ex_gids)
+    has_msg_changes = bool(new_events_count > 0)
+    has_minor_changes = bool(parsed_minor_boxes)
     now_iso = datetime.now().isoformat(timespec="seconds")
+
+    # Fast early exit when no new/updated games, messages, or minor games were detected
+    if not has_box_changes and not has_msg_changes and not has_minor_changes:
+        with get_conn() as conn:
+            new_milestones = conn.execute(
+                "SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ?", (save_id,)
+            ).fetchone()[0]
+            conn.execute("UPDATE saves SET last_synced_at = ? WHERE id = ?", (now_iso, save_id))
+        return {
+            "save_id": save_id,
+            "new_games": 0,
+            "updated_games": 0,
+            "new_minor_games": 0,
+            "skipped_untracked_games": skipped_untracked,
+            "skipped_cutoff_boxes": skipped_cutoff_boxes,
+            "new_feats": 0,
+            "new_events": 0,
+            "milestones_total": new_milestones,
+            "new_unlocalized": 0,
+            "total_unlocalized": 0,
+            "active_save_unlocalized": 0,
+            "synced_at": now_iso,
+        }
+
+    # Resolve any abbreviated ('A. Kelly') or surname-only box-score names via import_export/*_rosters.txt
+    if has_box_changes:
+        with get_conn() as conn:
+            roster_names = parse_roster_names(save_path / "import_export")
+            if roster_names:
+                cand_rows = conn.execute(
+                    "SELECT player_id, name FROM players WHERE save_id = ? AND name IS NOT NULL AND name != ''",
+                    (save_id,),
+                ).fetchall()
+                _re_abbr = re.compile(r"^[A-Z]\.\s+")
+                _re_partial_suffix = re.compile(r"^[A-Za-z'’-]+\s+(?:Jr\.|Sr\.|II|III|IV)$")
+                _re_partial_prefix = re.compile(r"^(?:De|La|Del|Dos|Van|Von|bin)\s+", re.IGNORECASE)
+                for ar in cand_rows:
+                    cur_nm = (ar["name"] or "").strip()
+                    if not (
+                        _re_abbr.match(cur_nm)
+                        or _re_partial_suffix.match(cur_nm)
+                        or (_re_partial_prefix.match(cur_nm) and len(cur_nm.split()) <= 3)
+                    ):
+                        continue
+                    full = roster_names.get(ar["player_id"])
+                    if full and full != cur_nm and not _re_abbr.match(full):
+                        conn.execute(
+                            "UPDATE players SET name = ?, short_name = COALESCE(short_name, ?) WHERE save_id = ? AND player_id = ?",
+                            (full, cur_nm, save_id, ar["player_id"]),
+                        )
+                        conn.execute(
+                            "UPDATE special_feats SET player_name = ? WHERE save_id = ? AND player_id = ? AND player_name = ?",
+                            (full, save_id, ar["player_id"], cur_nm),
+                        )
+
+    # Reconcile player current_team_id (incrementally for affected players when possible)
+    if has_box_changes or has_msg_changes:
+        with get_conn() as conn:
+            target_pids = affected_player_ids if (not ex_gids and affected_player_ids) else None
+            reconcile_player_teams(conn, save_id, player_ids=target_pids)
+            if has_box_changes:
+                world_info = read_save_world_info(save_path)
+                world_season: Optional[int] = None
+                if world_info and world_info.get("world_date"):
+                    try:
+                        world_season = int(str(world_info["world_date"])[:4])
+                    except ValueError:
+                        world_season = None
+                sync_season_park_factors(conn, save_id, save_path, current_season_hint=world_season)
+                compute_and_store_league_contexts(conn, save_id)
+
+    # Recompute milestones (incremental for affected seasons/games during routine sync; full on purge/retirement)
+    if ex_gids or has_retirement_msg:
+        new_milestones = recalculate_milestones(save_id)
+    elif parsed_boxes and affected_seasons:
+        new_milestones = recalculate_milestones(
+            save_id,
+            incremental_seasons=affected_seasons,
+            incremental_game_ids=affected_game_ids,
+        )
+    else:
+        with get_conn() as conn:
+            new_milestones = conn.execute(
+                "SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ?", (save_id,)
+            ).fetchone()[0]
+
     with get_conn() as conn:
-        loc_res = sync_localization_from_db(conn)
+        loc_res = sync_localization_from_db(conn) if (has_box_changes or has_msg_changes) else {}
         conn.execute("UPDATE saves SET last_synced_at = ? WHERE id = ?", (now_iso, save_id))
 
     return {
@@ -1803,11 +1997,16 @@ def _format_pitcher_line(row) -> str:
     return " ".join(parts)
 
 
-def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
+def recalculate_game_feats(
+    save_id: int,
+    conn: sqlite3.Connection,
+    game_ids: Optional[Set[int]] = None,
+) -> int:
     """
     Recalculates single-game milestones & special feats from game_batting / game_pitching / games
     strictly according to enabled `milestone_rules` where scope IN ('game', 'ps_game').
     Supports exclusive groups (e.g., game_hits: 4/5/6/7+안타 -> only highest matched tier recorded).
+    When `game_ids` is provided, recalculates only those games incrementally.
     """
     game_rules = [
         dict(r)
@@ -1815,15 +2014,35 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
             "SELECT * FROM milestone_rules WHERE enabled = 1 AND scope IN ('game', 'ps_game') ORDER BY threshold DESC"
         )
     ]
-    conn.execute("DELETE FROM special_feats WHERE save_id = ?", (save_id,))
+    target_gids = sorted(game_ids) if game_ids is not None else None
+    if target_gids is not None:
+        if not target_gids:
+            return 0
+        for i in range(0, len(target_gids), 500):
+            chunk = target_gids[i : i + 500]
+            ph = ",".join("?" for _ in chunk)
+            conn.execute(
+                f"DELETE FROM special_feats WHERE save_id = ? AND game_id IN ({ph})",
+                [save_id, *chunk],
+            )
+    else:
+        conn.execute("DELETE FROM special_feats WHERE save_id = ?", (save_id,))
     if not game_rules:
         return 0
 
+    def _iter_by_gids(sql_base: str, suffix: str = ""):
+        if target_gids is None:
+            yield from conn.execute(f"{sql_base} {suffix}", (save_id,))
+        else:
+            for i in range(0, len(target_gids), 500):
+                chunk = target_gids[i : i + 500]
+                ph = ",".join("?" for _ in chunk)
+                yield from conn.execute(f"{sql_base} AND game_id IN ({ph}) {suffix}", [save_id, *chunk])
+
     games_map = {
         r["game_id"]: dict(r)
-        for r in conn.execute(
-            "SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score, away_hits, home_hits, COALESCE(is_postseason, 0) AS is_postseason FROM games WHERE save_id = ?",
-            (save_id,),
+        for r in _iter_by_gids(
+            "SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score, away_hits, home_hits, COALESCE(is_postseason, 0) AS is_postseason FROM games WHERE save_id = ?"
         )
     }
     players_name = {
@@ -1863,7 +2082,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
     # 1. Batting game records + Cycle + Team all-starters / all-batters feats
     game_team_starters: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
     game_team_all_batters: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
-    for b in conn.execute("SELECT * FROM game_batting WHERE save_id = ?", (save_id,)):
+    for b in _iter_by_gids("SELECT * FROM game_batting WHERE save_id = ?"):
         gid = b["game_id"]
         g = games_map.get(gid)
         if not g:
@@ -1954,7 +2173,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
 
     # 2. Pitching game records + No-Hitter / Perfect Game / Team No-Hitter / Maddux
     game_team_pitchers: Dict[Tuple[int, int], List[sqlite3.Row]] = defaultdict(list)
-    for p in conn.execute("SELECT * FROM game_pitching WHERE save_id = ? ORDER BY pitch_order ASC", (save_id,)):
+    for p in _iter_by_gids("SELECT * FROM game_pitching WHERE save_id = ?", "ORDER BY pitch_order ASC"):
         gid = p["game_id"]
         g = games_map.get(gid)
         if not g:
@@ -2060,7 +2279,7 @@ def recalculate_game_feats(save_id: int, conn: sqlite3.Connection) -> int:
         reverse=True,
     )
     if any(k in special_rule_map for k in pbp_keys) or b2b_rules:
-        for pr in conn.execute("SELECT game_id, pbp_json FROM game_pbp_summary WHERE save_id = ?", (save_id,)):
+        for pr in _iter_by_gids("SELECT game_id, pbp_json FROM game_pbp_summary WHERE save_id = ?"):
             gid = pr["game_id"]
             g = games_map.get(gid)
             if not g or not pr["pbp_json"] or pr["pbp_json"] == "{}":
@@ -2184,12 +2403,17 @@ NON_CUMULATIVE_KEYS = RATE_STAT_KEYS | TITLE_STAT_KEYS | COMBO_STAT_KEYS | EVENT
 FIP_CONSTANT = 3.10
 
 
-def _mark_postseason_games(conn: sqlite3.Connection, save_id: int) -> int:
+def _mark_postseason_games(
+    conn: sqlite3.Connection,
+    save_id: int,
+    seasons: Optional[Set[int]] = None,
+) -> int:
     """
     Separates Postseason games from Regular Season games with 100% precision:
     For each (league_id, season), teams play exactly `sched` regular-season games
     (162 for MLB, 144 for KBO). Any game chronologically after either team reaches
     `sched` games is marked `is_postseason = 1`.
+    When `seasons` is provided, only evaluates games in those seasons.
     """
     league_abbrs = {
         r["league_id"]: (r["abbr"] or r["name"] or "").upper()
@@ -2199,12 +2423,26 @@ def _mark_postseason_games(conn: sqlite3.Connection, save_id: int) -> int:
     updates: List[Tuple[int, int, int]] = []
     ps_count = 0
 
-    for g in conn.execute(
-        """SELECT game_id, league_id, season, away_team_id, home_team_id, is_postseason
-           FROM games WHERE save_id = ?
-           ORDER BY season ASC, game_date ASC, game_id ASC""",
-        (save_id,),
-    ):
+    if seasons is not None:
+        s_list = sorted(int(s) for s in seasons)
+        if not s_list:
+            return 0
+        ph = ",".join("?" for _ in s_list)
+        g_cur = conn.execute(
+            f"""SELECT game_id, league_id, season, away_team_id, home_team_id, is_postseason
+                FROM games WHERE save_id = ? AND season IN ({ph})
+                ORDER BY season ASC, game_date ASC, game_id ASC""",
+            [save_id, *s_list],
+        )
+    else:
+        g_cur = conn.execute(
+            """SELECT game_id, league_id, season, away_team_id, home_team_id, is_postseason
+               FROM games WHERE save_id = ?
+               ORDER BY season ASC, game_date ASC, game_id ASC""",
+            (save_id,),
+        )
+
+    for g in g_cur:
         lid = g["league_id"]
         season = g["season"]
         abbr = league_abbrs.get(lid, "")
@@ -2335,8 +2573,17 @@ def _get_completed_seasons(conn: sqlite3.Connection, save_id: int) -> Dict[Tuple
         """SELECT league_id, season, event_date FROM league_events
            WHERE save_id = ? AND league_id IS NOT NULL AND season IS NOT NULL
              AND (
-               (event_type = 'championship' AND (title LIKE '%World Series%' OR title LIKE '%Korean Series%'))
-               OR (event_type = 'award' AND (title LIKE '%MVP%' OR body LIKE '%Most Valuable Player%' OR title LIKE '%Cy Young%'))
+               (event_type = 'championship' AND (
+                   title LIKE '%World Series%' OR title LIKE '%Korean Series%'
+                   OR title LIKE '%월드시리즈%' OR title LIKE '%월드 시리즈%'
+                   OR title LIKE '%한국시리즈%' OR title LIKE '%한국 시리즈%'
+                   OR title LIKE '%우승%'
+               ))
+               OR (event_type = 'award' AND (
+                   title LIKE '%MVP%' OR body LIKE '%Most Valuable Player%'
+                   OR title LIKE '%Cy Young%' OR title LIKE '%사이영상%'
+                   OR title LIKE '%최우수 선수%'
+               ))
              )""",
         (save_id,),
     ):
@@ -2366,6 +2613,7 @@ def _evaluate_rate_and_team_milestones(
     save_id: int,
     rules: List[dict],
     target_seasons: Optional[Set[int]] = None,
+    include_team_wins: bool = False,
 ) -> List[tuple]:
     """
     Evaluates:
@@ -2375,7 +2623,7 @@ def _evaluate_rate_and_team_milestones(
       3) Retired career rate milestones (Career PA >= 3,000, Career IP >= 1,000.0)
       4) Season-end League Titles & Triple Crowns
     When `target_seasons` is provided, restricts season-end rate & title evaluation to those seasons only
-    and skips team wins / retired career rates (used for fast incremental export calibration).
+    and skips retired career rates (team wins are evaluated for `target_seasons` if `include_team_wins=True`).
     Returns list of tuples ready for `milestones_achieved`.
     """
     rows_out: List[tuple] = []
@@ -2383,15 +2631,26 @@ def _evaluate_rate_and_team_milestones(
     # --- 1. Team Season Wins ---
     team_win_rules = (
         [r for r in rules if r["stat_type"] == "team" and r["scope"] == "season" and r["stat_key"] == "w"]
-        if target_seasons is None else []
+        if (target_seasons is None or include_team_wins) else []
     )
     if team_win_rules:
         team_wins: Dict[Tuple[int, int, int], int] = defaultdict(int)
-        for g in conn.execute(
-            """SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score
-               FROM games WHERE save_id = ? AND is_postseason = 0 ORDER BY game_date ASC, game_id ASC""",
-            (save_id,),
-        ):
+        if target_seasons is not None:
+            ts_list = sorted(int(s) for s in target_seasons)
+            ph_ts = ",".join("?" for _ in ts_list)
+            tw_cur = conn.execute(
+                f"""SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score
+                    FROM games WHERE save_id = ? AND is_postseason = 0 AND season IN ({ph_ts})
+                    ORDER BY game_date ASC, game_id ASC""",
+                [save_id, *ts_list],
+            )
+        else:
+            tw_cur = conn.execute(
+                """SELECT game_id, league_id, season, game_date, away_team_id, home_team_id, away_score, home_score
+                   FROM games WHERE save_id = ? AND is_postseason = 0 ORDER BY game_date ASC, game_id ASC""",
+                (save_id,),
+            )
+        for g in tw_cur:
             if g["away_score"] == g["home_score"]:
                 continue
             win_tid = g["away_team_id"] if g["away_score"] > g["home_score"] else g["home_team_id"]
@@ -3214,14 +3473,16 @@ def _sync_pbp_summaries(conn: sqlite3.Connection, save_id: int, save_path: Optio
     if not missing_games:
         return 0
 
-    # Preload expected player_ids per missing game for season-overwrite validation
-    missing_gids = {r["game_id"] for r in missing_games}
+    # Preload expected player_ids per missing game (chunked IN query instead of full table scan)
+    missing_gids_list = sorted({r["game_id"] for r in missing_games})
     game_pids: Dict[int, Set[int]] = defaultdict(set)
-    for r in conn.execute(
-        "SELECT game_id, player_id FROM game_batting WHERE save_id = ?",
-        (save_id,),
-    ):
-        if r["game_id"] in missing_gids:
+    for i in range(0, len(missing_gids_list), 500):
+        chunk = missing_gids_list[i : i + 500]
+        ph = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"SELECT game_id, player_id FROM game_batting WHERE save_id = ? AND game_id IN ({ph})",
+            [save_id, *chunk],
+        ):
             game_pids[r["game_id"]].add(r["player_id"])
 
     to_insert: List[Tuple[int, int, str]] = []
@@ -3253,6 +3514,7 @@ def _process_streaks(
     rules: List[dict],
     game_opps: Dict[int, Tuple[int, int]],
     is_postseason: int,
+    target_seasons: Optional[Set[int]] = None,
 ) -> List[tuple]:
     """
     Computes regular-season (`scope='streak'`) or postseason (`scope='ps_streak'`)
@@ -3261,11 +3523,20 @@ def _process_streaks(
       - Batting: streak_h, streak_hr, streak_r, streak_rbi, streak_ob, streak_sb, streak_g, consec_ab_h, consec_ab_hr
       - Pitching: consec_ab_k, streak_scoreless_ip, streak_nohit_ip, streak_perfect_ip,
                   streak_w (no L), streak_sv (no BS), streak_hld (no BS/L), streak_qs, streak_qs_plus
+    When `target_seasons` is provided, scans from `min(target_seasons) - 1` (to preserve cross-season streaks)
+    and emits only streaks broken in `target_seasons`.
     """
     target_scope = "ps_streak" if is_postseason else "streak"
     s_rules = [r for r in rules if r["scope"] == target_scope]
     if not s_rules:
         return []
+
+    min_scan_season: Optional[int] = (min(target_seasons) - 1) if target_seasons else None
+    season_clause_gb = " AND gb.season >= ?" if min_scan_season is not None else ""
+    season_clause_gp = " AND gp.season >= ?" if min_scan_season is not None else ""
+    season_clause_g = " AND g.season >= ?" if min_scan_season is not None else ""
+    season_clause_plain = " AND season >= ?" if min_scan_season is not None else ""
+    season_param = (min_scan_season,) if min_scan_season is not None else ()
 
     bat_rules_by_key: Dict[str, List[dict]] = defaultdict(list)
     pit_rules_by_key: Dict[str, List[dict]] = defaultdict(list)
@@ -3292,6 +3563,8 @@ def _process_streaks(
         if not rules_desc or final_len <= 0 or meta is None:
             return
         pid, tid, lid, season, gid, gdate, opp_tid = meta
+        if target_seasons is not None and season not in target_seasons:
+            return
         for r in rules_desc:
             if final_len >= r["threshold"]:
                 out_rows.append((
@@ -3307,13 +3580,13 @@ def _process_streaks(
         cur_streak: Dict[Tuple[int, int, str], int] = defaultdict(int)
         cur_meta: Dict[Tuple[int, int, str], Tuple[int, int, int, int, int, str, int]] = {}
         for row in conn.execute(
-            """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
+            f"""SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
                       gb.ab, gb.r, gb.h, gb.hr, gb.rbi, gb.bb, gb.hbp, gb.sf, gb.sb
                FROM game_batting gb
                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
-               WHERE gb.save_id = ?
+               WHERE gb.save_id = ?{season_clause_gb}
                ORDER BY gb.game_date ASC, gb.game_id ASC""",
-            (is_postseason, save_id),
+            (is_postseason, save_id, *season_param),
         ):
             pid, lid, season, tid, gid, gdate = (
                 row["player_id"], row["league_id"], row["season"],
@@ -3349,10 +3622,10 @@ def _process_streaks(
     if "streak_g" in bat_rules_by_key:
         team_games: Dict[Tuple[int, int], List[Tuple[int, int, str, int]]] = defaultdict(list)
         for g in conn.execute(
-            """SELECT game_id, league_id, season, game_date, away_team_id, home_team_id
-               FROM games WHERE save_id = ? AND is_postseason = ?
+            f"""SELECT game_id, league_id, season, game_date, away_team_id, home_team_id
+               FROM games WHERE save_id = ? AND is_postseason = ?{season_clause_plain}
                ORDER BY game_date ASC, game_id ASC""",
-            (save_id, is_postseason),
+            (save_id, is_postseason, *season_param),
         ):
             team_games[(g["league_id"], g["away_team_id"])].append((g["game_id"], g["season"], g["game_date"], g["home_team_id"]))
             team_games[(g["league_id"], g["home_team_id"])].append((g["game_id"], g["season"], g["game_date"], g["away_team_id"]))
@@ -3368,12 +3641,12 @@ def _process_streaks(
         # (pid, lid) -> (last_tid, last_idx, streak_len, last_meta)
         p_last_state: Dict[Tuple[int, int], Tuple[int, int, int, Tuple[int, int, int, int, int, str, int]]] = {}
         for row in conn.execute(
-            """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date
+            f"""SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date
                FROM game_batting gb
                JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
-               WHERE gb.save_id = ?
+               WHERE gb.save_id = ?{season_clause_gb}
                ORDER BY gb.game_date ASC, gb.game_id ASC""",
-            (is_postseason, save_id),
+            (is_postseason, save_id, *season_param),
         ):
             pid, lid, tid, gid, season, gdate = (
                 row["player_id"], row["league_id"], row["team_id"],
@@ -3415,11 +3688,11 @@ def _process_streaks(
             gb_team_map = {
                 (r["game_id"], r["player_id"]): r["team_id"]
                 for r in conn.execute(
-                    """SELECT gb.game_id, gb.player_id, gb.team_id
+                    f"""SELECT gb.game_id, gb.player_id, gb.team_id
                        FROM game_batting gb
                        JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = ?
-                       WHERE gb.save_id = ?""",
-                    (is_postseason, save_id),
+                       WHERE gb.save_id = ?{season_clause_gb}""",
+                    (is_postseason, save_id, *season_param),
                 )
             }
         gp_team_map: Dict[Tuple[int, int], int] = {}
@@ -3427,21 +3700,21 @@ def _process_streaks(
             gp_team_map = {
                 (r["game_id"], r["player_id"]): r["team_id"]
                 for r in conn.execute(
-                    """SELECT gp.game_id, gp.player_id, gp.team_id
+                    f"""SELECT gp.game_id, gp.player_id, gp.team_id
                        FROM game_pitching gp
                        JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = ?
-                       WHERE gp.save_id = ?""",
-                    (is_postseason, save_id),
+                       WHERE gp.save_id = ?{season_clause_gp}""",
+                    (is_postseason, save_id, *season_param),
                 )
             }
 
         for row in conn.execute(
-            """SELECT g.game_id, g.league_id, g.season, g.game_date, p.pbp_json
+            f"""SELECT g.game_id, g.league_id, g.season, g.game_date, p.pbp_json
                FROM game_pbp_summary p
                JOIN games g ON g.save_id = p.save_id AND g.game_id = p.game_id AND g.is_postseason = ?
-               WHERE p.save_id = ? AND p.pbp_json != '{}'
+               WHERE p.save_id = ? AND p.pbp_json != '{{}}'{season_clause_g}
                ORDER BY g.game_date ASC, g.game_id ASC""",
-            (is_postseason, save_id),
+            (is_postseason, save_id, *season_param),
         ):
             try:
                 pbp = json.loads(row["pbp_json"])
@@ -3506,14 +3779,14 @@ def _process_streaks(
         p_streak: Dict[Tuple[int, int, str], int] = defaultdict(int)
         p_meta: Dict[Tuple[int, int, str], Tuple[int, int, int, int, int, str, int]] = {}
         for row in conn.execute(
-            """SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
+            f"""SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
                       gp.is_starter, gp.outs, gp.h, gp.r, gp.er, gp.bb, gp.hbp, gp.bf,
                       gp.decision, gp.w, gp.l, gp.sv, gp.hld
                FROM game_pitching gp
                JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = ?
-               WHERE gp.save_id = ?
+               WHERE gp.save_id = ?{season_clause_gp}
                ORDER BY gp.game_date ASC, gp.game_id ASC""",
-            (is_postseason, save_id),
+            (is_postseason, save_id, *season_param),
         ):
             pid, lid, season, tid, gid, gdate = (
                 row["player_id"], row["league_id"], row["season"],
@@ -3629,11 +3902,17 @@ def _process_streaks(
     return out_rows
 
 
-def recalculate_milestones(save_id: int) -> int:
+def recalculate_milestones(
+    save_id: int,
+    incremental_seasons: Optional[Set[int]] = None,
+    incremental_game_ids: Optional[Set[int]] = None,
+) -> int:
     """
     Scans career_baseline + chronological game_batting / game_pitching / games to detect exact
     dates, games, and play-by-play opponent context where players/teams cross enabled milestone rules.
     Also evaluates season-end & retired rate stats and recalculates rule-driven single-game feats.
+    When `incremental_seasons` covers the latest contiguous season(s) and materialized season
+    summaries already exist, recomputes only those seasons incrementally for fast live sync.
     """
     with get_conn() as conn:
         save_row = conn.execute("SELECT path FROM saves WHERE id = ?", (save_id,)).fetchone()
@@ -3656,28 +3935,76 @@ def recalculate_milestones(save_id: int) -> int:
         else:
             conn.execute("DELETE FROM milestones_achieved WHERE save_id = ?", (save_id,))
 
-        existing_ctx = {
-            (r["rule_id"], r["player_id"], r["season"]): (
-                r["opponent_player_id"], r["opponent_player_name"], r["play_context"]
+        # Determine whether incremental mode is safe and applicable
+        inc_seasons: Optional[List[int]] = None
+        if incremental_seasons:
+            cand_seasons = sorted({int(s) for s in incremental_seasons if s})
+            if cand_seasons:
+                is_contiguous = (cand_seasons[-1] - cand_seasons[0] + 1) == len(cand_seasons)
+                db_max_s = conn.execute(
+                    "SELECT MAX(season) FROM games WHERE save_id = ?", (save_id,)
+                ).fetchone()[0]
+                has_summaries = (
+                    conn.execute(
+                        "SELECT 1 FROM player_season_batting WHERE save_id = ? LIMIT 1", (save_id,)
+                    ).fetchone() is not None
+                    or conn.execute(
+                        "SELECT 1 FROM player_season_pitching WHERE save_id = ? LIMIT 1", (save_id,)
+                    ).fetchone() is not None
+                )
+                if is_contiguous and has_summaries and (db_max_s is None or cand_seasons[-1] >= int(db_max_s)):
+                    inc_seasons = cand_seasons
+        inc_seasons_set: Optional[Set[int]] = set(inc_seasons) if inc_seasons else None
+
+        if inc_seasons:
+            ph_inc = ",".join("?" for _ in inc_seasons)
+            existing_ctx = {
+                (r["rule_id"], r["player_id"], r["season"]): (
+                    r["opponent_player_id"], r["opponent_player_name"], r["play_context"]
+                )
+                for r in conn.execute(
+                    f"SELECT rule_id, player_id, season, opponent_player_id, opponent_player_name, play_context "
+                    f"FROM milestones_achieved WHERE save_id = ? AND season IN ({ph_inc}) AND opponent_player_id IS NOT NULL",
+                    [save_id, *inc_seasons],
+                )
+            }
+            conn.execute(
+                f"DELETE FROM milestones_achieved WHERE save_id = ? AND season IN ({ph_inc})",
+                [save_id, *inc_seasons],
             )
-            for r in conn.execute(
-                "SELECT rule_id, player_id, season, opponent_player_id, opponent_player_name, play_context "
-                "FROM milestones_achieved WHERE save_id = ? AND opponent_player_id IS NOT NULL",
-                (save_id,),
-            )
-        }
-        # Clear before full recompute (preserves PBP context via existing_ctx; removes stale/purged games)
-        conn.execute("DELETE FROM milestones_achieved WHERE save_id = ?", (save_id,))
+        else:
+            existing_ctx = {
+                (r["rule_id"], r["player_id"], r["season"]): (
+                    r["opponent_player_id"], r["opponent_player_name"], r["play_context"]
+                )
+                for r in conn.execute(
+                    "SELECT rule_id, player_id, season, opponent_player_id, opponent_player_name, play_context "
+                    "FROM milestones_achieved WHERE save_id = ? AND opponent_player_id IS NOT NULL",
+                    (save_id,),
+                )
+            }
+            # Clear before full recompute (preserves PBP context via existing_ctx; removes stale/purged games)
+            conn.execute("DELETE FROM milestones_achieved WHERE save_id = ?", (save_id,))
 
         # Ensure postseason flags, team subleagues (AL/NL/KBO), and PBP summaries are up to date
-        _mark_postseason_games(conn, save_id)
+        _mark_postseason_games(conn, save_id, seasons=inc_seasons_set)
         _sync_team_subleagues(conn, save_id)
         _sync_pbp_summaries(conn, save_id, save_path)
 
-        game_opps = {
-            r["game_id"]: (r["away_team_id"], r["home_team_id"])
-            for r in conn.execute("SELECT game_id, away_team_id, home_team_id FROM games WHERE save_id = ?", (save_id,))
-        }
+        if inc_seasons:
+            min_opps_season = inc_seasons[0] - 1
+            game_opps = {
+                r["game_id"]: (r["away_team_id"], r["home_team_id"])
+                for r in conn.execute(
+                    "SELECT game_id, away_team_id, home_team_id FROM games WHERE save_id = ? AND season >= ?",
+                    (save_id, min_opps_season),
+                )
+            }
+        else:
+            game_opps = {
+                r["game_id"]: (r["away_team_id"], r["home_team_id"])
+                for r in conn.execute("SELECT game_id, away_team_id, home_team_id FROM games WHERE save_id = ?", (save_id,))
+            }
 
         bat_rules = [r for r in rules if r["stat_type"] == "batting" and r["scope"] in ("career", "season") and (r["stat_key"] not in NON_CUMULATIVE_KEYS or r["stat_key"] == "club_hr_sb")]
         pit_rules = [r for r in rules if r["stat_type"] == "pitching" and r["scope"] in ("career", "season") and r["stat_key"] not in NON_CUMULATIVE_KEYS]
@@ -3714,6 +4041,20 @@ def recalculate_milestones(save_id: int) -> int:
                 for k in base_cols:
                     b[k] = row[k] or 0
 
+            # In incremental mode, fold all completed prior seasons (< inc_seasons[0]) from
+            # materialized player_season_* tables into baselines so we only scan inc_seasons rows.
+            if inc_seasons:
+                min_inc = inc_seasons[0]
+                summary_tbl = "player_season_batting" if stat_type == "batting" else "player_season_pitching"
+                sum_sql = ", ".join(f"SUM({c}) AS {c}" for c in base_cols)
+                for row in conn.execute(
+                    f"SELECT player_id, league_id, {sum_sql} FROM {summary_tbl} WHERE save_id = ? AND season < ? GROUP BY player_id, league_id",
+                    (save_id, min_inc),
+                ):
+                    b = baselines[(row["player_id"], row["league_id"])]
+                    for k in base_cols:
+                        b[k] = b[k] + (row[k] or 0)
+
             career_totals: Dict[Tuple[int, int], Dict[str, int]] = defaultdict(lambda: defaultdict(int))
             career_start_w: Dict[Tuple[int, int], int] = defaultdict(int)
             for key, bdict in baselines.items():
@@ -3733,25 +4074,49 @@ def recalculate_milestones(save_id: int) -> int:
 
             achieved_rows: List[tuple] = []
             if stat_type == "batting":
-                cur = conn.execute(
-                    """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
-                              1 AS g, gb.ab, gb.r, gb.h, gb.doubles, gb.triples, gb.hr, gb.rbi, gb.bb, gb.sb
-                       FROM game_batting gb
-                       JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
-                       WHERE gb.save_id = ?
-                       ORDER BY gb.game_date ASC, gb.game_id ASC""",
-                    (save_id,),
-                )
+                if inc_seasons:
+                    ph_s = ",".join("?" for _ in inc_seasons)
+                    cur = conn.execute(
+                        f"""SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
+                                   1 AS g, gb.ab, gb.r, gb.h, gb.doubles, gb.triples, gb.hr, gb.rbi, gb.bb, gb.sb
+                            FROM game_batting gb
+                            JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                            WHERE gb.save_id = ? AND gb.season IN ({ph_s})
+                            ORDER BY gb.game_date ASC, gb.game_id ASC""",
+                        [save_id, *inc_seasons],
+                    )
+                else:
+                    cur = conn.execute(
+                        """SELECT gb.game_id, gb.player_id, gb.team_id, gb.league_id, gb.season, gb.game_date,
+                                  1 AS g, gb.ab, gb.r, gb.h, gb.doubles, gb.triples, gb.hr, gb.rbi, gb.bb, gb.sb
+                           FROM game_batting gb
+                           JOIN games g ON g.save_id = gb.save_id AND g.game_id = gb.game_id AND g.is_postseason = 0
+                           WHERE gb.save_id = ?
+                           ORDER BY gb.game_date ASC, gb.game_id ASC""",
+                        (save_id,),
+                    )
             else:
-                cur = conn.execute(
-                    """SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
-                              1 AS g, gp.is_starter AS gs, gp.outs, gp.h, gp.er, gp.bb, gp.k, gp.pitches, gp.w, gp.sv, gp.hld
-                       FROM game_pitching gp
-                       JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
-                       WHERE gp.save_id = ?
-                       ORDER BY gp.game_date ASC, gp.game_id ASC""",
-                    (save_id,),
-                )
+                if inc_seasons:
+                    ph_s = ",".join("?" for _ in inc_seasons)
+                    cur = conn.execute(
+                        f"""SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
+                                   1 AS g, gp.is_starter AS gs, gp.outs, gp.h, gp.er, gp.bb, gp.k, gp.pitches, gp.w, gp.sv, gp.hld
+                            FROM game_pitching gp
+                            JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                            WHERE gp.save_id = ? AND gp.season IN ({ph_s})
+                            ORDER BY gp.game_date ASC, gp.game_id ASC""",
+                        [save_id, *inc_seasons],
+                    )
+                else:
+                    cur = conn.execute(
+                        """SELECT gp.game_id, gp.player_id, gp.team_id, gp.league_id, gp.season, gp.game_date,
+                                  1 AS g, gp.is_starter AS gs, gp.outs, gp.h, gp.er, gp.bb, gp.k, gp.pitches, gp.w, gp.sv, gp.hld
+                           FROM game_pitching gp
+                           JOIN games g ON g.save_id = gp.save_id AND g.game_id = gp.game_id AND g.is_postseason = 0
+                           WHERE gp.save_id = ?
+                           ORDER BY gp.game_date ASC, gp.game_id ASC""",
+                        (save_id,),
+                    )
 
             for row in cur:
                 pid = row["player_id"]
@@ -3980,6 +4345,16 @@ def recalculate_milestones(save_id: int) -> int:
                             ))
             return out_rows
 
+        has_inc_ps_games = True
+        if inc_seasons:
+            ph_ps = ",".join("?" for _ in inc_seasons)
+            has_inc_ps_games = (
+                conn.execute(
+                    f"SELECT 1 FROM games WHERE save_id = ? AND is_postseason = 1 AND season IN ({ph_ps}) LIMIT 1",
+                    [save_id, *inc_seasons],
+                ).fetchone() is not None
+            )
+
         bat_achieved = _process_side(
             "batting", bat_rules, "career_baseline_batting", "game_batting",
             ["g", "h", "hr", "rbi", "r", "sb", "bb", "doubles", "triples"],
@@ -3990,17 +4365,32 @@ def recalculate_milestones(save_id: int) -> int:
             ["g", "gs", "w", "sv", "hld", "k", "ip"],
             has_pit_baseline,
         )
-        ps_bat_achieved = _process_postseason_side(
-            "batting", ps_bat_rules,
-            ["g", "h", "hr", "rbi", "r", "sb", "bb", "doubles", "triples"],
+        if has_inc_ps_games:
+            ps_bat_achieved = _process_postseason_side(
+                "batting", ps_bat_rules,
+                ["g", "h", "hr", "rbi", "r", "sb", "bb", "doubles", "triples"],
+            )
+            ps_pit_achieved = _process_postseason_side(
+                "pitching", ps_pit_rules,
+                ["g", "gs", "w", "sv", "hld", "k", "ip"],
+            )
+            if inc_seasons_set is not None:
+                ps_bat_achieved = [r for r in ps_bat_achieved if r[5] in inc_seasons_set]
+                ps_pit_achieved = [r for r in ps_pit_achieved if r[5] in inc_seasons_set]
+        else:
+            ps_bat_achieved = []
+            ps_pit_achieved = []
+
+        extra_achieved = _evaluate_rate_and_team_milestones(
+            conn, save_id, rules,
+            target_seasons=inc_seasons_set,
+            include_team_wins=(inc_seasons_set is not None),
         )
-        ps_pit_achieved = _process_postseason_side(
-            "pitching", ps_pit_rules,
-            ["g", "gs", "w", "sv", "hld", "k", "ip"],
+        reg_streaks = _process_streaks(conn, save_id, rules, game_opps, is_postseason=0, target_seasons=inc_seasons_set)
+        ps_streaks = (
+            _process_streaks(conn, save_id, rules, game_opps, is_postseason=1, target_seasons=inc_seasons_set)
+            if has_inc_ps_games else []
         )
-        extra_achieved = _evaluate_rate_and_team_milestones(conn, save_id, rules)
-        reg_streaks = _process_streaks(conn, save_id, rules, game_opps, is_postseason=0)
-        ps_streaks = _process_streaks(conn, save_id, rules, game_opps, is_postseason=1)
 
         conn.executemany(
             """INSERT INTO milestones_achieved (
@@ -4019,11 +4409,11 @@ def recalculate_milestones(save_id: int) -> int:
             bat_achieved + pit_achieved + ps_bat_achieved + ps_pit_achieved + extra_achieved + reg_streaks + ps_streaks,
         )
 
-        # Also recalculate rule-driven single-game feats
-        recalculate_game_feats(save_id, conn)
+        # Also recalculate rule-driven single-game feats (incrementally when game_ids provided)
+        recalculate_game_feats(save_id, conn, game_ids=incremental_game_ids if inc_seasons else None)
 
         # Refresh materialized season summaries and active streaks cache
-        refresh_player_season_summaries(conn, save_id)
+        refresh_player_season_summaries(conn, save_id, seasons=inc_seasons)
         refresh_active_streaks_cache(conn, save_id)
 
         total = conn.execute(

@@ -1184,9 +1184,10 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
         ev_cnt = conn.execute(f"SELECT COUNT(*) FROM league_events WHERE {e_where}", e_params).fetchone()[0]
 
         # Detect completed regular seasons not yet covered by Export stats
-        # Only prompt once postseason is finished / offseason has arrived (so OOTP can actually export the season)
+        # Prompt once postseason is finished / offseason has arrived (via world.dat date >= Nov 1,
+        # latest DB activity >= Nov 1, or championship/offseason/major-award news in EN or KO)
         # and hide once the next season's games have started!
-        from .tracker import _get_completed_seasons
+        from .tracker import _get_completed_seasons, read_save_world_info
         comp_seasons = _get_completed_seasons(conn, sid)
         latest_by_lid = {
             r["league_id"]: r["ms"]
@@ -1197,19 +1198,99 @@ def api_status(league_id: Optional[int] = None, team_id: Optional[int] = None):
             "SELECT MAX(event_date) FROM league_events WHERE save_id = ? AND event_date IS NOT NULL AND event_date != ''",
             (sid,),
         ).fetchone()[0]
-        global_dates = [d for d in (g_all_game, g_all_ev) if d]
+        world_date_str = None
+        if active.get("path"):
+            try:
+                wi = read_save_world_info(Path(active["path"]))
+                if wi and wi.get("world_date"):
+                    world_date_str = wi["world_date"]
+            except Exception:
+                world_date_str = None
+        global_dates = [d for d in (g_all_game, g_all_ev, world_date_str) if d]
         global_latest_activity_date = max(global_dates) if global_dates else None
+
+        # Detect explicit postseason-end / offseason signals (English & Korean, including spaced '월드 시리즈'/'한국 시리즈')
+        offseason_global_seasons: set = set()
+        offseason_league_seasons: set = set()
+        for r in conn.execute(
+            """SELECT league_id, season, event_type, event_date, title, body
+               FROM league_events
+               WHERE save_id = ? AND season IS NOT NULL
+                 AND (event_date IS NULL OR event_date = '' OR substr(event_date, 6, 2) >= '09')
+                 AND (
+                   title LIKE '%Offseason%' OR title LIKE '%오프시즌%'
+                   OR title LIKE '%Winter Meetings%' OR title LIKE '%윈터 미팅%'
+                   OR title LIKE '%Free Agency%' OR title LIKE '%자유계약%'
+                   OR (event_type = 'championship' AND (
+                       title LIKE '%World Series%' OR title LIKE '%Korean Series%'
+                       OR title LIKE '%월드시리즈%' OR title LIKE '%월드 시리즈%'
+                       OR title LIKE '%한국시리즈%' OR title LIKE '%한국 시리즈%'
+                   ))
+                   OR (event_type = 'award' AND (
+                       title LIKE '%MVP%' OR body LIKE '%Most Valuable Player%'
+                       OR title LIKE '%Cy Young%' OR title LIKE '%사이영상%'
+                       OR title LIKE '%최우수 선수%'
+                   ))
+                 )""",
+            (sid,),
+        ):
+            ev_s = int(r["season"])
+            t_txt = r["title"] or ""
+            if any(k in t_txt for k in ("Offseason", "오프시즌", "Winter Meetings", "윈터 미팅", "Free Agency", "자유계약")):
+                offseason_global_seasons.add(ev_s)
+            elif r["league_id"] is not None:
+                # Ignore "advances to World Series / 월드 시리즈 진출" — only count actual finals completion or major awards
+                if r["event_type"] == "championship" and any(k in t_txt for k in ("진출", "향합니다", "Move on to", "Advance to")):
+                    continue
+                offseason_league_seasons.add((int(r["league_id"]), ev_s))
+
+        # Precompute latest game date & max team games for latest season per league
+        # (allows late-Oct finals completion to trigger even before Nov 1 or before OOTP saves messages)
+        latest_season_max_dt: Dict[Tuple[int, int], str] = {}
+        latest_season_max_team_g: Dict[Tuple[int, int], int] = {}
+        if latest_by_lid:
+            for r in conn.execute(
+                """SELECT league_id, season, MAX(game_date) AS mdt
+                   FROM games WHERE save_id = ?
+                   GROUP BY league_id, season""",
+                (sid,),
+            ):
+                if r["season"] == latest_by_lid.get(r["league_id"]):
+                    latest_season_max_dt[(r["league_id"], r["season"])] = r["mdt"] or ""
+            for r in conn.execute(
+                """SELECT league_id, season, MAX(g) AS mg FROM (
+                     SELECT league_id, season, team_id, COUNT(*) AS g FROM (
+                       SELECT league_id, season, away_team_id AS team_id FROM games WHERE save_id = ?
+                       UNION ALL
+                       SELECT league_id, season, home_team_id AS team_id FROM games WHERE save_id = ?
+                     ) GROUP BY league_id, season, team_id
+                   ) GROUP BY league_id, season""",
+                (sid, sid),
+            ):
+                if r["season"] == latest_by_lid.get(r["league_id"]):
+                    latest_season_max_team_g[(r["league_id"], r["season"])] = int(r["mg"] or 0)
 
         unverified_seasons = []
         lid_to_abbr = {l["league_id"]: (l["abbr"] or l["name"]) for l in leagues}
-        for (c_lid, c_yr), (end_dt, _sched) in sorted(comp_seasons.items(), key=lambda x: (-x[0][1], x[0][0])):
+        for (c_lid, c_yr), (end_dt, sched_g) in sorted(comp_seasons.items(), key=lambda x: (-x[0][1], x[0][0])):
             if league_id and c_lid != league_id:
                 continue
             if c_yr < latest_by_lid.get(c_lid, c_yr):
                 continue
-            # Wait until postseason/offseason rollover (Nov 1+) before prompting, since OOTP does not archive
-            # the completed season into player_*_stats.txt while playoffs are still underway.
-            if global_latest_activity_date and global_latest_activity_date < f"{c_yr}-11-01":
+            # Check late-Oct postseason finals completion (e.g. Oct 25+ with finals-level game counts)
+            ps_finals_threshold = (sched_g + 6) if sched_g <= 144 else (sched_g + 11)
+            late_oct_finals_done = (
+                latest_season_max_dt.get((c_lid, c_yr), "") >= f"{c_yr}-10-25"
+                and latest_season_max_team_g.get((c_lid, c_yr), 0) >= ps_finals_threshold
+            )
+            in_offseason = (
+                (global_latest_activity_date is not None and global_latest_activity_date >= f"{c_yr}-11-01")
+                or (settings.get(f"offseason_detected_{sid}_{c_yr}") == "1")
+                or (c_yr in offseason_global_seasons)
+                or ((c_lid, c_yr) in offseason_league_seasons)
+                or late_oct_finals_done
+            )
+            if not in_offseason:
                 continue
             max_ver = int(settings.get(f"export_max_season_{sid}_{c_lid}", "0") or 0)
             if c_yr > max_ver:

@@ -24,6 +24,8 @@ const state = {
   selectedPlayerId: null,
   selectedEventId: null,
   lastSyncSignature: "",
+  isVerifyingExport: false,
+  verifyExportForceFull: false,
   expandedRuleGroups: new Set(),
   orgLevel: "",
   orgPos: "",
@@ -2590,16 +2592,43 @@ document.getElementById("btnSync").addEventListener("click", async () => {
   }
 });
 
-document.getElementById("btnVerifyExport").addEventListener("click", async (ev) => {
+function _syncExportVerifyButtons() {
   const btn = document.getElementById("btnVerifyExport");
   const bannerBtn = document.getElementById("btnBannerVerifyExport");
-  const forceFull = Boolean(ev && ev.shiftKey);
-  btn.disabled = true;
-  btn.textContent = forceFull ? "전체 재적재 중..." : "확인 · 갱신 중...";
-  if (bannerBtn) {
-    bannerBtn.disabled = true;
-    bannerBtn.textContent = "확인 · 갱신 중...";
+  if (state.isVerifyingExport) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = state.verifyExportForceFull ? "전체 재적재 중..." : "확인 · 갱신 중...";
+    }
+    if (bannerBtn) {
+      bannerBtn.disabled = true;
+      bannerBtn.textContent = state.verifyExportForceFull ? "전체 재적재 중..." : "확인 · 갱신 중...";
+    }
+  } else {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = "스탯 파일 갱신";
+    }
+    if (bannerBtn) {
+      bannerBtn.disabled = false;
+      bannerBtn.textContent = bannerBtn.dataset.label || "새 스탯 파일 확인 · 갱신";
+    }
   }
+}
+
+async function executeExportVerify(forceFull = false) {
+  if (state.isVerifyingExport) {
+    showToast("스탯 파일 확인 · 갱신이 이미 진행 중입니다. 잠시만 기다려주세요...", 3000);
+    return;
+  }
+  state.isVerifyingExport = true;
+  state.verifyExportForceFull = Boolean(forceFull);
+  _syncExportVerifyButtons();
+  const slowNoticeTimer = setTimeout(() => {
+    if (state.isVerifyingExport) {
+      showToast("백그라운드 동기화 완료 후 스탯 파일을 확인 중입니다...", 4000);
+    }
+  }, 2500);
   try {
     const url = forceFull ? "/api/verify-exports?force_full=true" : "/api/verify-exports";
     const r = await api(url, { method: "POST" });
@@ -2642,14 +2671,15 @@ document.getElementById("btnVerifyExport").addEventListener("click", async (ev) 
   } catch (err) {
     showToast("검증 오류: " + err.message, 5000);
   } finally {
-    btn.disabled = false;
-    btn.textContent = "스탯 파일 갱신";
-    const b2 = document.getElementById("btnBannerVerifyExport");
-    if (b2) {
-      b2.disabled = false;
-      b2.textContent = b2.dataset.label || "새 스탯 파일 확인 · 갱신";
-    }
+    clearTimeout(slowNoticeTimer);
+    state.isVerifyingExport = false;
+    state.verifyExportForceFull = false;
+    _syncExportVerifyButtons();
   }
+}
+
+document.getElementById("btnVerifyExport").addEventListener("click", (ev) => {
+  executeExportVerify(Boolean(ev && ev.shiftKey));
 });
 
 document.getElementById("ruleSearch")?.addEventListener("input", () => renderGroupedRules());
@@ -3114,10 +3144,11 @@ function renderExportBanner(st) {
       </div>
       <div class="banner-actions">
         <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
-        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify()">${btnLabel}</button>
+        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify(event)">${btnLabel}</button>
         <button class="btn btn-secondary" onclick="dismissExportBanner(${top.league_id}, ${top.season})">닫기</button>
       </div>`;
     banner.classList.remove("hidden");
+    _syncExportVerifyButtons();
     return;
   }
 
@@ -3133,10 +3164,11 @@ function renderExportBanner(st) {
       </div>
       <div class="banner-actions">
         <button class="btn btn-secondary" onclick="openExportGuide()">Export 방법 안내</button>
-        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify()">${btnLabel}</button>
+        <button id="btnBannerVerifyExport" class="btn btn-primary" data-label="${btnLabel}" onclick="runExportVerify(event)">${btnLabel}</button>
         <button class="btn btn-secondary" onclick="dismissInitialExportBanner(${saveId})">닫기</button>
       </div>`;
     banner.classList.remove("hidden");
+    _syncExportVerifyButtons();
     return;
   }
 
@@ -3154,10 +3186,9 @@ function dismissInitialExportBanner(saveId) {
   localStorage.setItem(`dismiss_initial_export_${saveId}`, "1");
   document.getElementById("seasonEndBanner").classList.add("hidden");
 }
-function runExportVerify() {
+function runExportVerify(ev) {
   closeSetupGuide();
-  const btn = document.getElementById("btnVerifyExport");
-  if (btn) btn.click();
+  executeExportVerify(Boolean(ev && ev.shiftKey));
 }
 document.getElementById("btnRunExportFromGuide").addEventListener("click", runExportVerify);
 
