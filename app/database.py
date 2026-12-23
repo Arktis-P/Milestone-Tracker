@@ -893,6 +893,8 @@ def init_db(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, "historical_seasons_pitching", "bb", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "export_season_pitching", "r", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "games", "is_postseason", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "games", "box_record_games", "INTEGER")
+        _ensure_column(conn, "games", "box_is_playoff", "INTEGER")
         _ensure_column(conn, "teams", "subleague", "TEXT")
         _ensure_column(conn, "historical_seasons_pitching", "hr", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "export_season_batting", "ibb", "INTEGER NOT NULL DEFAULT 0")
@@ -908,6 +910,16 @@ def init_db(db_path: Path = DB_PATH) -> None:
         _ensure_column(conn, "localization_names", "first_seen_at", "TEXT")
         conn.execute("UPDATE localization_names SET source = 'manual' WHERE is_manual = 1 AND source != 'manual'")
         conn.execute("UPDATE localization_names SET first_seen_at = updated_at WHERE first_seen_at IS NULL AND updated_at IS NOT NULL")
+
+        # Clean up any duplicate league_events rows caused by message_id >= 100000 modulo mismatch
+        conn.execute(
+            """DELETE FROM league_events
+               WHERE id NOT IN (
+                   SELECT MIN(id)
+                   FROM league_events
+                   GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+               )"""
+        )
 
         # Seed / migrate default milestone rules
         preset_row = conn.execute(

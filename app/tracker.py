@@ -1,3 +1,4 @@
+import csv
 import json
 import re
 import shutil
@@ -5,7 +6,7 @@ import sqlite3
 import struct
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
@@ -1081,10 +1082,20 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                    LEFT JOIN teams th ON th.save_id = g.save_id AND th.team_id = g.home_team_id
                    WHERE g.save_id = ?
                      AND (LOWER(COALESCE(g.ballpark, '')) LIKE '%spring%'
+                          OR COALESCE(g.ballpark, '') LIKE '%시범경기%'
+                          OR COALESCE(g.ballpark, '') LIKE '%스프링%'
                           OR LOWER(COALESCE(ta.name, '')) LIKE '%all-stars%'
                           OR LOWER(COALESCE(th.name, '')) LIKE '%all-stars%'
                           OR LOWER(COALESCE(ta.name, '')) LIKE '%future stars%'
-                          OR LOWER(COALESCE(th.name, '')) LIKE '%future stars%')""",
+                          OR LOWER(COALESCE(th.name, '')) LIKE '%future stars%'
+                          OR COALESCE(ta.name, '') LIKE '%올스타%'
+                          OR COALESCE(th.name, '') LIKE '%올스타%'
+                          OR COALESCE(ta.name, '') LIKE '%퓨처스%'
+                          OR COALESCE(th.name, '') LIKE '%퓨처스%'
+                          OR COALESCE(ta.name, '') LIKE '%미래의 스타%'
+                          OR COALESCE(th.name, '') LIKE '%미래의 스타%'
+                          OR COALESCE(ta.name, '') LIKE '%미래의 별%'
+                          OR COALESCE(th.name, '') LIKE '%미래의 별%')""",
                 (save_id,),
             )
         ]
@@ -1114,15 +1125,29 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
             r["game_id"]: r["season"]
             for r in conn.execute("SELECT game_id, season FROM games WHERE save_id = ?", (save_id,))
         }
+        # Clean up any legacy duplicate league_events rows before loading signatures
+        deduplicate_league_events(conn, save_id=save_id)
+
         existing_msg_ids: Set[int] = set()
         existing_sigs_by_raw_mid: Dict[int, Set[Tuple[str, str]]] = defaultdict(set)
+        existing_event_sigs: Set[Tuple[str, str, str, str]] = set()
         for r in conn.execute(
-            "SELECT message_id, title, substr(body, 1, 120) AS bhead FROM league_events WHERE save_id = ?",
+            "SELECT message_id, event_type, event_date, title, substr(COALESCE(body, ''), 1, 120) AS bhead FROM league_events WHERE save_id = ?",
             (save_id,),
         ):
-            mid_val = r["message_id"]
+            mid_val = int(r["message_id"])
+            title_s = r["title"] or ""
+            bhead_s = r["bhead"] or ""
+            sig_tb = (title_s, bhead_s)
             existing_msg_ids.add(mid_val)
-            existing_sigs_by_raw_mid[mid_val % 100000].add((r["title"] or "", r["bhead"] or ""))
+            # Index by exact message_id (handles raw_mid >= 100,000 directly!)
+            existing_sigs_by_raw_mid[mid_val].add(sig_tb)
+            # Also index synthetic year-prefixed IDs back to their raw file number
+            if mid_val >= 1_900_000_000:
+                existing_sigs_by_raw_mid[mid_val % 1_000_000].add(sig_tb)
+            elif mid_val >= 190_000_000:
+                existing_sigs_by_raw_mid[mid_val % 100_000].add(sig_tb)
+            existing_event_sigs.add((r["event_type"] or "", r["event_date"] or "", title_s, bhead_s))
         tracked_leagues_map = {
             r["league_id"]: r["tracked"]
             for r in conn.execute("SELECT league_id, tracked FROM leagues WHERE save_id = ?", (save_id,))
@@ -1358,14 +1383,16 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                          save_id, game_id, league_id, game_date, season,
                          away_team_id, home_team_id, away_score, home_score,
                          away_hits, home_hits, away_errors, home_errors,
-                         innings, ballpark, attendance, potg_player_id, potg_name, box_file, box_mtime
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         innings, ballpark, attendance, potg_player_id, potg_name,
+                         box_file, box_mtime, box_record_games, box_is_playoff
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         save_id, box.game_id, box.league_id, box.game_date, box.season,
                         box.away_team_id, box.home_team_id, box.away_score, box.home_score,
                         box.away_hits, box.home_hits, box.away_errors, box.home_errors,
                         box.innings, box.ballpark, box.attendance, box.potg_player_id,
                         box.potg_name, box.box_file, entry_mtime,
+                        box.box_record_games, box.box_is_playoff,
                     ),
                 )
                 if replace_gid is not None:
@@ -1519,10 +1546,10 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 known_sigs = existing_sigs_by_raw_mid.get(raw_mid)
                 if known_sigs:
                     # Fast peek: skip if identical (title, body prefix) was already ingested;
-                    # if OOTP reused/overwrote this message file for a newer season, parse it!
+                    # read 2000 chars so long OOTP tags don't truncate body below 120 clean chars.
                     try:
                         with entry.open("r", encoding="utf-8", errors="ignore") as f:
-                            peek = f.read(600)
+                            peek = f.read(2000).strip()
                     except OSError:
                         continue
                     peek_lines = peek.splitlines()
@@ -1598,16 +1625,25 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                     pm.season = int(pm.event_date[:4])
                 if _is_blocked_by_rollback_cutoff(pm.event_date, msg_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
                     continue
+                # Post-parse content-based deduplication: prevents duplicates even when
+                # raw_mid >= 100,000, peek text differed, or OOTP wrote duplicate news files.
+                pm_tb_sig = (pm.title, pm.clean_body[:120])
+                pm_ev_sig = (pm.event_type, pm.event_date or "", pm.title, pm.clean_body[:120])
+                if (known_sigs and pm_tb_sig in known_sigs) or (pm_ev_sig in existing_event_sigs):
+                    _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
+                    continue
                 # Avoid colliding with an older season's event that used the same file number
                 stored_mid = raw_mid
                 if stored_mid in existing_msg_ids:
                     base_yr = pm.season or 2026
-                    stored_mid = base_yr * 100000 + raw_mid
+                    stride = 1_000_000 if raw_mid >= 100_000 else 1_000_000
+                    stored_mid = base_yr * stride + raw_mid
                     while stored_mid in existing_msg_ids:
-                        stored_mid += 100000
+                        stored_mid += stride
                 pm.message_id = stored_mid
                 existing_msg_ids.add(stored_mid)
-                existing_sigs_by_raw_mid[raw_mid].add((pm.title, pm.clean_body[:120]))
+                existing_sigs_by_raw_mid[raw_mid].add(pm_tb_sig)
+                existing_event_sigs.add(pm_ev_sig)
                 _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
                 parsed_msgs.append(pm)
 
@@ -1865,8 +1901,27 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
     has_minor_changes = bool(parsed_minor_boxes)
     now_iso = datetime.now().isoformat(timespec="seconds")
 
-    # Fast early exit when no new/updated games, messages, or minor games were detected
-    if not has_box_changes and not has_msg_changes and not has_minor_changes:
+    # One-time automatic repair for saves upgraded from the old hardcoded 144/162 postseason rule
+    recheck_changed_seasons: Set[int] = set()
+    with get_conn() as conn:
+        recheck_key = f"postseason_recheck_v1_{save_id}"
+        if not conn.execute("SELECT 1 FROM app_settings WHERE key = ?", (recheck_key,)).fetchone():
+            _mark_postseason_games(
+                conn,
+                save_id,
+                save_path=save_path,
+                changed_seasons_out=recheck_changed_seasons,
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, '1')",
+                (recheck_key,),
+            )
+
+    if recheck_changed_seasons:
+        affected_seasons.update(recheck_changed_seasons)
+
+    # Fast early exit when no new/updated games, messages, minor games, or postseason fixes occurred
+    if not has_box_changes and not has_msg_changes and not has_minor_changes and not recheck_changed_seasons:
         with get_conn() as conn:
             new_milestones = conn.execute(
                 "SELECT COUNT(*) FROM milestones_achieved WHERE save_id = ?", (save_id,)
@@ -1938,11 +1993,11 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
     # Recompute milestones (incremental for affected seasons/games during routine sync; full on purge/retirement)
     if ex_gids or has_retirement_msg:
         new_milestones = recalculate_milestones(save_id)
-    elif parsed_boxes and affected_seasons:
+    elif (parsed_boxes or recheck_changed_seasons) and affected_seasons:
         new_milestones = recalculate_milestones(
             save_id,
             incremental_seasons=affected_seasons,
-            incremental_game_ids=affected_game_ids,
+            incremental_game_ids=affected_game_ids if not recheck_changed_seasons else None,
         )
     else:
         with get_conn() as conn:
@@ -2403,18 +2458,293 @@ NON_CUMULATIVE_KEYS = RATE_STAT_KEYS | TITLE_STAT_KEYS | COMBO_STAT_KEYS | EVENT
 FIP_CONSTANT = 3.10
 
 
+def deduplicate_league_events(conn: sqlite3.Connection, save_id: Optional[int] = None) -> int:
+    """
+    Removes duplicate rows in `league_events` sharing the same
+    (save_id, event_type, event_date, title, body[:120]), keeping the earliest row (MIN(id)).
+    Returns the number of deleted duplicate rows.
+    """
+    if save_id is not None:
+        cur = conn.execute(
+            """DELETE FROM league_events
+               WHERE save_id = ?
+                 AND id NOT IN (
+                     SELECT MIN(id)
+                     FROM league_events
+                     WHERE save_id = ?
+                     GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+                 )""",
+            (save_id, save_id),
+        )
+    else:
+        cur = conn.execute(
+            """DELETE FROM league_events
+               WHERE id NOT IN (
+                   SELECT MIN(id)
+                   FROM league_events
+                   GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+               )"""
+        )
+    return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
+
+
+def _read_csv_schedule_lengths(save_path: Optional[Path]) -> Dict[int, Tuple[int, int]]:
+    """
+    Reads optional OOTP `import_export/csv/leagues.csv` if present.
+    Returns {league_id: (season_year, schedule_length)}.
+    """
+    if not save_path:
+        return {}
+    leagues_csv = Path(save_path) / "import_export" / "csv" / "leagues.csv"
+    if not leagues_csv.exists():
+        return {}
+    out: Dict[int, Tuple[int, int]] = {}
+    try:
+        with leagues_csv.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.reader(f)
+            header = next(reader, None)
+            if not header:
+                return {}
+            h = {col.strip().lstrip("\ufeff"): idx for idx, col in enumerate(header)}
+            i_lid = h.get("league_id")
+            i_yr = h.get("season_year")
+            i_sched = h.get("schedule_length")
+            if i_sched is None:
+                i_sched = h.get("games_per_team")
+            if i_lid is None or i_sched is None:
+                return {}
+            for row in reader:
+                if not row or len(row) <= max(i_lid, i_sched):
+                    continue
+                try:
+                    lid = int(float(row[i_lid].strip()))
+                    sched = int(float(row[i_sched].strip()))
+                    yr = int(float(row[i_yr].strip())) if (i_yr is not None and len(row) > i_yr and row[i_yr].strip()) else 0
+                except ValueError:
+                    continue
+                if sched >= 40:
+                    out[lid] = (yr, sched)
+    except OSError:
+        return {}
+    return out
+
+
+def _safe_iso_gap_days(later_iso: str, earlier_iso: str) -> int:
+    try:
+        return (date.fromisoformat(later_iso[:10]) - date.fromisoformat(earlier_iso[:10])).days
+    except (ValueError, TypeError):
+        return 0
+
+
+def _infer_league_season_schedules(
+    conn: sqlite3.Connection,
+    save_id: int,
+    seasons: Optional[Set[int]] = None,
+    save_path: Optional[Path] = None,
+) -> Dict[Tuple[int, int], Dict[str, Any]]:
+    """
+    Dynamically infers regular-season schedule length (`sched`) and mid-season status
+    for each (league_id, season) using multiple signals:
+      1) Optional `import_export/csv/leagues.csv` (`schedule_length`) for the matching season year
+      2) Box-score linescore cumulative W-L(-T) records (`box_record_games`) & explicit playoff headers
+      3) League-wide team game-count & last-game-date distribution (handles League Evolution
+         such as KBO 12-team 154-game, shortened 133-game, or expanded MLB schedules even on
+         already-ingested DB rows without CSV exports)
+      4) Fallback default (144 for KBO, 162 for MLB) for small/synthetic datasets
+    """
+    if save_path is None:
+        srow = conn.execute("SELECT path FROM saves WHERE id = ?", (save_id,)).fetchone()
+        if srow and srow["path"]:
+            save_path = Path(srow["path"])
+
+    league_abbrs = {
+        r["league_id"]: (r["abbr"] or r["name"] or "").upper()
+        for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,))
+    }
+    csv_scheds = _read_csv_schedule_lengths(save_path)
+
+    if seasons is not None:
+        s_list = sorted(int(s) for s in seasons)
+        if not s_list:
+            return {}
+        ph = ",".join("?" for _ in s_list)
+        rows = conn.execute(
+            f"""SELECT league_id, season, game_date, away_team_id, home_team_id,
+                       box_record_games, box_is_playoff
+                FROM games WHERE save_id = ? AND season IN ({ph})""",
+            [save_id, *s_list],
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """SELECT league_id, season, game_date, away_team_id, home_team_id,
+                      box_record_games, box_is_playoff
+               FROM games WHERE save_id = ?""",
+            (save_id,),
+        ).fetchall()
+
+    # Aggregate per (league_id, season)
+    team_g: Dict[Tuple[int, int], Dict[int, int]] = defaultdict(lambda: defaultdict(int))
+    team_last_dt: Dict[Tuple[int, int], Dict[int, str]] = defaultdict(dict)
+    max_box_reg_g: Dict[Tuple[int, int], int] = defaultdict(int)
+    has_box_po: Dict[Tuple[int, int], bool] = defaultdict(bool)
+
+    for r in rows:
+        k = (int(r["league_id"]), int(r["season"]))
+        dt = r["game_date"] or ""
+        at = int(r["away_team_id"])
+        ht = int(r["home_team_id"])
+        team_g[k][at] += 1
+        team_g[k][ht] += 1
+        if dt > team_last_dt[k].get(at, ""):
+            team_last_dt[k][at] = dt
+        if dt > team_last_dt[k].get(ht, ""):
+            team_last_dt[k][ht] = dt
+        bpo = r["box_is_playoff"]
+        brg = r["box_record_games"]
+        if bpo == 1:
+            has_box_po[k] = True
+        elif brg is not None and brg >= 20:
+            if brg > max_box_reg_g[k]:
+                max_box_reg_g[k] = int(brg)
+
+    result: Dict[Tuple[int, int], Dict[str, Any]] = {}
+    for k, tg_map in team_g.items():
+        lid, season = k
+        abbr = league_abbrs.get(lid, "")
+        default_sched = 144 if "KBO" in abbr else 162
+        n_teams = len(tg_map)
+        counts = sorted(tg_map.values())
+        max_g = counts[-1] if counts else 0
+        min_g = counts[0] if counts else 0
+        box_reg = max_box_reg_g.get(k, 0)
+
+        csv_yr, csv_len = csv_scheds.get(lid, (0, 0))
+        csv_confirmed = bool(csv_len >= 40 and (csv_yr == season or csv_yr == 0))
+        csv_sched = csv_len if csv_confirmed else 0
+
+        if n_teams < 4:
+            sched = max(csv_sched or default_sched, box_reg)
+            result[k] = {
+                "sched": sched,
+                "is_in_progress": False,
+                "csv_confirmed": csv_confirmed,
+                "n_teams": n_teams,
+                "has_box_playoff_signal": has_box_po.get(k, False),
+            }
+            continue
+
+        last_dts = team_last_dt[k]
+        season_max_dt = max(last_dts.values()) if last_dts else ""
+        bottom_half = counts[: max(1, n_teams // 2)]
+        bottom_max_g = bottom_half[-1]
+
+        active_within_4d = sum(1 for dt in last_dts.values() if _safe_iso_gap_days(season_max_dt, dt) <= 4)
+        active_on_max_dt = sum(1 for dt in last_dts.values() if dt == season_max_dt)
+        stopped_2d = [tg_map[t] for t in tg_map if _safe_iso_gap_days(season_max_dt, last_dts[t]) >= 2]
+        stopped_1d = [tg_map[t] for t in tg_map if _safe_iso_gap_days(season_max_dt, last_dts[t]) >= 1]
+        min_stopped_teams = max(2, int(n_teams * 0.4 + 0.999))  # ceil(0.4 * n_teams)
+
+        def _pick_stopped_sched(vals: List[int]) -> int:
+            freq = Counter(vals)
+            repeated = [v for v, c in freq.items() if c >= 2]
+            return max(repeated) if repeated else max(vals)
+
+        # 1. Explicit CSV schedule_length for this season year
+        if csv_confirmed:
+            sched = max(csv_sched, box_reg)
+            is_in_progress = bool(
+                active_within_4d > n_teams // 2 and max_g < sched and not has_box_po.get(k, False)
+            )
+            result[k] = {
+                "sched": sched,
+                "is_in_progress": is_in_progress,
+                "csv_confirmed": True,
+                "n_teams": n_teams,
+                "has_box_playoff_signal": has_box_po.get(k, False),
+            }
+            continue
+
+        # 2. Detect clear postseason split (non-playoff teams stopped at S, only <= half continued)
+        split_sched: Optional[int] = None
+        if bottom_max_g >= 60:
+            if (
+                len(stopped_2d) >= min_stopped_teams
+                and active_within_4d <= max(2, n_teams // 2)
+                and max_g > _pick_stopped_sched(stopped_2d)
+            ):
+                split_sched = _pick_stopped_sched(stopped_2d)
+            elif (
+                len(stopped_1d) >= min_stopped_teams
+                and active_on_max_dt <= max(2, n_teams // 2)
+                and max_g > _pick_stopped_sched(stopped_1d)
+                and len(season_max_dt) >= 7
+                and season_max_dt[5:7] in ("09", "10", "11")
+            ):
+                split_sched = _pick_stopped_sched(stopped_1d)
+            elif (
+                bottom_max_g >= 80
+                and max_g >= bottom_max_g + 2
+                and sum(1 for g in counts if g > bottom_max_g) <= max(2, n_teams // 2)
+                and sum(1 for g in counts if abs(g - bottom_max_g) <= 2) >= min_stopped_teams
+            ):
+                split_sched = bottom_max_g
+
+        if split_sched is not None:
+            sched = max(split_sched, box_reg)
+            result[k] = {
+                "sched": sched,
+                "is_in_progress": False,
+                "csv_confirmed": False,
+                "n_teams": n_teams,
+                "has_box_playoff_signal": has_box_po.get(k, False),
+            }
+            continue
+
+        # 3. Active regular season past default_sched (e.g. KBO 12-team 154-game league at game 148)
+        if active_within_4d > n_teams // 2 and (max_g > default_sched or box_reg > default_sched):
+            sched = max(default_sched, max_g, box_reg)
+            result[k] = {
+                "sched": sched,
+                "is_in_progress": True,
+                "csv_confirmed": False,
+                "n_teams": n_teams,
+                "has_box_playoff_signal": has_box_po.get(k, False),
+            }
+            continue
+
+        # 4. Default regular season (in progress <= default_sched, or ended right at default_sched)
+        sched = max(default_sched, box_reg)
+        result[k] = {
+            "sched": sched,
+            "is_in_progress": False,
+            "csv_confirmed": False,
+            "n_teams": n_teams,
+            "has_box_playoff_signal": has_box_po.get(k, False),
+        }
+
+    return result
+
+
 def _mark_postseason_games(
     conn: sqlite3.Connection,
     save_id: int,
     seasons: Optional[Set[int]] = None,
+    save_path: Optional[Path] = None,
+    changed_seasons_out: Optional[Set[int]] = None,
 ) -> int:
     """
-    Separates Postseason games from Regular Season games with 100% precision:
-    For each (league_id, season), teams play exactly `sched` regular-season games
-    (162 for MLB, 144 for KBO). Any game chronologically after either team reaches
-    `sched` games is marked `is_postseason = 1`.
+    Separates Postseason games from Regular Season games using multi-signal detection:
+      1) Explicit box-score playoff header (`box_is_playoff = 1`)
+      2) Box-score linescore W-L(-T) cumulative record (`box_record_games >= 20` -> regular;
+         reset to 0..7 in late season after 60+ team games -> postseason)
+      3) Dynamically inferred per-(league_id, season) schedule length from CSV & team game-count
+         distribution (handles League Evolution such as KBO 154-game or shortened seasons)
+      4) Fallback schedule length (144 for KBO, 162 for MLB)
     When `seasons` is provided, only evaluates games in those seasons.
     """
+    sched_info = _infer_league_season_schedules(
+        conn, save_id, seasons=seasons, save_path=save_path
+    )
     league_abbrs = {
         r["league_id"]: (r["abbr"] or r["name"] or "").upper()
         for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,))
@@ -2429,14 +2759,16 @@ def _mark_postseason_games(
             return 0
         ph = ",".join("?" for _ in s_list)
         g_cur = conn.execute(
-            f"""SELECT game_id, league_id, season, away_team_id, home_team_id, is_postseason
+            f"""SELECT game_id, league_id, season, game_date, away_team_id, home_team_id,
+                       is_postseason, box_record_games, box_is_playoff
                 FROM games WHERE save_id = ? AND season IN ({ph})
                 ORDER BY season ASC, game_date ASC, game_id ASC""",
             [save_id, *s_list],
         )
     else:
         g_cur = conn.execute(
-            """SELECT game_id, league_id, season, away_team_id, home_team_id, is_postseason
+            """SELECT game_id, league_id, season, game_date, away_team_id, home_team_id,
+                      is_postseason, box_record_games, box_is_playoff
                FROM games WHERE save_id = ?
                ORDER BY season ASC, game_date ASC, game_id ASC""",
             (save_id,),
@@ -2446,10 +2778,31 @@ def _mark_postseason_games(
         lid = g["league_id"]
         season = g["season"]
         abbr = league_abbrs.get(lid, "")
-        sched = 144 if "KBO" in abbr else 162
+        info = sched_info.get((lid, season))
+        sched = info["sched"] if info else (144 if "KBO" in abbr else 162)
+        in_progress = bool(info["is_in_progress"]) if info else False
         ka = (lid, season, g["away_team_id"])
         kh = (lid, season, g["home_team_id"])
-        is_ps = 1 if (team_counts[ka] >= sched or team_counts[kh] >= sched) else 0
+        box_is_po = g["box_is_playoff"]
+        box_rec_g = g["box_record_games"]
+        g_md = (g["game_date"] or "")[5:10]
+
+        if box_is_po == 1:
+            is_ps = 1
+        elif box_rec_g is not None and box_rec_g >= 20:
+            is_ps = 0
+        elif (
+            box_rec_g is not None
+            and box_rec_g <= 7
+            and (team_counts[ka] >= 60 or team_counts[kh] >= 60)
+            and g_md >= "08-15"
+        ):
+            is_ps = 1
+        elif in_progress:
+            is_ps = 0
+        else:
+            is_ps = 1 if (team_counts[ka] >= sched or team_counts[kh] >= sched) else 0
+
         if not is_ps:
             team_counts[ka] += 1
             team_counts[kh] += 1
@@ -2457,6 +2810,8 @@ def _mark_postseason_games(
             ps_count += 1
         if (g["is_postseason"] or 0) != is_ps:
             updates.append((is_ps, save_id, g["game_id"]))
+            if changed_seasons_out is not None:
+                changed_seasons_out.add(int(season))
 
     if updates:
         conn.executemany(
@@ -2520,19 +2875,35 @@ def _sync_team_subleagues(conn: sqlite3.Connection, save_id: int) -> Dict[int, s
     return sub_map
 
 
-def _get_completed_seasons(conn: sqlite3.Connection, save_id: int) -> Dict[Tuple[int, int], Tuple[str, int]]:
+def _get_completed_seasons(
+    conn: sqlite3.Connection,
+    save_id: int,
+    save_path: Optional[Path] = None,
+) -> Dict[Tuple[int, int], Tuple[str, int]]:
     """
     Determines which (league_id, season) pairs have finished their regular season.
     Returns {(league_id, season): (end_date, scheduled_games)}.
-    A season is considered completed if:
-      1) A newer season exists in `games` for that league, OR
-      2) A World Series / Korean Series championship or MVP/Cy Young award event exists for that season, OR
-      3) Max games played by a team in (league_id, season) >= 160 (MLB) or >= 140 (KBO) and latest date >= Sep 28.
+    Uses multiple signals:
+      1) A newer season exists in `games` for that league
+      2) Postseason games (`is_postseason = 1`) exist for that (league_id, season)
+      3) Championship / Playoff / Season-end Award / Offseason events exist for that season
+      4) All teams reached the dynamically inferred schedule length (`sched`) and the league
+         is not actively playing past `default_sched` (with late-Sept date guard or CSV confirmation)
+      5) `world.dat` in-game date has advanced 4+ days past the last regular-season game in late Sept/Oct
     """
+    if save_path is None:
+        srow = conn.execute("SELECT path FROM saves WHERE id = ?", (save_id,)).fetchone()
+        if srow and srow["path"]:
+            save_path = Path(srow["path"])
+
     league_abbrs = {
         r["league_id"]: (r["abbr"] or r["name"] or "").upper()
         for r in conn.execute("SELECT league_id, name, abbr FROM leagues WHERE save_id = ?", (save_id,))
     }
+    sched_info = _infer_league_season_schedules(conn, save_id, save_path=save_path)
+    world_info = read_save_world_info(save_path) if save_path else None
+    world_date = (world_info or {}).get("world_date") or ""
+
     seasons_by_league: Dict[int, List[int]] = defaultdict(list)
     season_meta: Dict[Tuple[int, int], Tuple[str, int]] = {}
     for r in conn.execute(
@@ -2561,8 +2932,7 @@ def _get_completed_seasons(conn: sqlite3.Connection, save_id: int) -> Dict[Tuple
         if k not in team_g_min or g_cnt < team_g_min[k]:
             team_g_min[k] = g_cnt
 
-    # Check championship/award completion signals (only real postseason/offseason dates >= Oct 1)
-    # Also check if postseason games already exist for that (league_id, season)
+    # Check postseason games, championship/playoff/award events, and offseason flags
     event_done: Set[Tuple[int, int]] = set()
     for r in conn.execute(
         "SELECT DISTINCT league_id, season FROM games WHERE save_id = ? AND is_postseason = 1",
@@ -2570,41 +2940,80 @@ def _get_completed_seasons(conn: sqlite3.Connection, save_id: int) -> Dict[Tuple
     ):
         event_done.add((r["league_id"], r["season"]))
     for r in conn.execute(
-        """SELECT league_id, season, event_date FROM league_events
+        """SELECT league_id, season, event_type, event_date FROM league_events
            WHERE save_id = ? AND league_id IS NOT NULL AND season IS NOT NULL
              AND (
                (event_type = 'championship' AND (
                    title LIKE '%World Series%' OR title LIKE '%Korean Series%'
+                   OR title LIKE '%Playoff%' OR title LIKE '%Wild Card%'
+                   OR title LIKE '%Division Series%' OR title LIKE '%Championship Series%'
                    OR title LIKE '%월드시리즈%' OR title LIKE '%월드 시리즈%'
                    OR title LIKE '%한국시리즈%' OR title LIKE '%한국 시리즈%'
-                   OR title LIKE '%우승%'
+                   OR title LIKE '%플레이오프%' OR title LIKE '%와일드카드%'
+                   OR title LIKE '%포스트시즌%' OR title LIKE '%우승%'
                ))
                OR (event_type = 'award' AND (
                    title LIKE '%MVP%' OR body LIKE '%Most Valuable Player%'
                    OR title LIKE '%Cy Young%' OR title LIKE '%사이영상%'
-                   OR title LIKE '%최우수 선수%'
+                   OR title LIKE '%최우수 선수%' OR title LIKE '%신인왕%'
+                   OR title LIKE '%골든글러브%' OR title LIKE '%골든 글러브%'
                ))
              )""",
         (save_id,),
     ):
         dt = r["event_date"] or ""
-        if not dt or dt >= f"{r['season']}-10-01":
+        cutoff = f"{r['season']}-09-20" if r["event_type"] == "championship" else f"{r['season']}-10-01"
+        if not dt or dt >= cutoff:
             event_done.add((r["league_id"], r["season"]))
+
+    offseason_seasons: Set[int] = set()
+    off_prefix = f"offseason_detected_{save_id}_"
+    for r in conn.execute(
+        "SELECT key, value FROM app_settings WHERE key LIKE ? AND value = '1'",
+        (f"{off_prefix}%",),
+    ):
+        suf = r["key"][len(off_prefix):]
+        if suf.isdigit():
+            offseason_seasons.add(int(suf))
 
     completed: Dict[Tuple[int, int], Tuple[str, int]] = {}
     for (lid, season), (max_dt, _) in season_meta.items():
         abbr = league_abbrs.get(lid, "")
-        sched = 144 if "KBO" in abbr else 162
+        info = sched_info.get((lid, season))
+        sched = info["sched"] if info else (144 if "KBO" in abbr else 162)
+        in_progress = bool(info["is_in_progress"]) if info else False
+        csv_confirmed = bool(info["csv_confirmed"]) if info else False
+        n_teams = int(info["n_teams"]) if info else 0
+
         max_g = team_g_max.get((lid, season), 0)
         min_g = team_g_min.get((lid, season), 0)
         has_newer = any(s > season for s in seasons_by_league[lid])
+
+        reached_sched = (
+            (not in_progress)
+            and min_g >= sched
+            and max_g >= sched
+            and (csv_confirmed or n_teams < 4 or (max_dt or "") >= f"{season}-09-20")
+        )
+        world_advanced_past_end = (
+            bool(world_date)
+            and (not in_progress)
+            and max_g >= 80
+            and min_g >= max_g - 2
+            and (max_dt or "") >= f"{season}-09-15"
+            and _safe_iso_gap_days(world_date, max_dt) >= 4
+        )
+
         is_done = (
             has_newer
             or (lid, season) in event_done
-            or (min_g >= sched and max_g >= sched)
+            or season in offseason_seasons
+            or reached_sched
+            or world_advanced_past_end
         )
         if is_done:
-            completed[(lid, season)] = (max_dt, sched)
+            eff_sched = max_g if (world_advanced_past_end and max_g > sched) else sched
+            completed[(lid, season)] = (max_dt, eff_sched)
     return completed
 
 
@@ -3987,7 +4396,7 @@ def recalculate_milestones(
             conn.execute("DELETE FROM milestones_achieved WHERE save_id = ?", (save_id,))
 
         # Ensure postseason flags, team subleagues (AL/NL/KBO), and PBP summaries are up to date
-        _mark_postseason_games(conn, save_id, seasons=inc_seasons_set)
+        _mark_postseason_games(conn, save_id, seasons=inc_seasons_set, save_path=save_path)
         _sync_team_subleagues(conn, save_id)
         _sync_pbp_summaries(conn, save_id, save_path)
 

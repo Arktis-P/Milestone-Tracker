@@ -73,6 +73,8 @@ class ParsedBoxScore:
     potg_name: str = ""
     box_file: str = ""
     is_exhibition: bool = False
+    box_record_games: Optional[int] = None
+    box_is_playoff: Optional[int] = None
     away_batting: List[BatterLine] = field(default_factory=list)
     home_batting: List[BatterLine] = field(default_factory=list)
     away_pitching: List[PitcherLine] = field(default_factory=list)
@@ -167,38 +169,62 @@ def _parse_stat_note_counts(notes_html: str, labels: Tuple[str, ...]) -> Dict[in
     return counts
 
 
-def _parse_linescore(raw: str) -> Tuple[str, str, int, int, int, int, int, int, int, bool]:
-    """Extract away/home team names, R, H, E, innings, and whether W-L records are present."""
+def _parse_linescore(
+    raw: str,
+) -> Tuple[str, str, int, int, int, int, int, int, int, bool, Optional[int]]:
+    """
+    Extract away/home team names, R, H, E, innings, whether W-L(-T) records are present,
+    and max team record games (W+L+T) parsed from linescore labels.
+    """
     m = re.search(
         r'<table class="data" width="630px"[^>]*>(.*?)</table>',
         raw,
         re.DOTALL | re.IGNORECASE,
     )
     if not m:
-        return "", "", 0, 0, 0, 0, 0, 0, 9, False
+        return "", "", 0, 0, 0, 0, 0, 0, 9, False, None
     rows = RE_TR.findall(m.group(1))
     if len(rows) < 3:
-        return "", "", 0, 0, 0, 0, 0, 0, 9, False
+        return "", "", 0, 0, 0, 0, 0, 0, 9, False, None
 
     header_cells = [_clean_text(h) for h in RE_TH.findall(rows[0])]
     # Inning columns are between team name (idx 0) and R, H, E (last 3)
     innings = max(1, len(header_cells) - 4)
 
-    def parse_row(row_html: str) -> Tuple[str, int, int, int, bool]:
+    def parse_row(row_html: str) -> Tuple[str, int, int, int, bool, Optional[int]]:
         tds = [_clean_text(td) for td in RE_TD.findall(row_html)]
         if len(tds) < 4:
-            return "", 0, 0, 0, False
-        has_wl = bool(re.search(r"\(\d+-\d+\)\s*$", tds[0]))
-        # Strip record like "Boston Red Sox (1-0)" -> "Boston Red Sox"
-        tname = re.sub(r"\s*\(\d+-\d+\)\s*$", "", tds[0]).strip()
+            return "", 0, 0, 0, False, None
+        m_wl = re.search(r"\((\d+)-(\d+)(?:-(\d+))?\)\s*$", tds[0])
+        has_wl = bool(m_wl)
+        rec_g: Optional[int] = None
+        if m_wl:
+            rec_g = int(m_wl.group(1)) + int(m_wl.group(2)) + (int(m_wl.group(3)) if m_wl.group(3) else 0)
+        # Strip record like "Boston Red Sox (1-0)" or KBO "LG Twins (70-62-2)"
+        tname = re.sub(r"\s*\(\d+-\d+(?:-\d+)?\)\s*$", "", tds[0]).strip()
         r = _safe_int(tds[-3])
         h = _safe_int(tds[-2])
         e = _safe_int(tds[-1])
-        return tname, r, h, e, has_wl
+        return tname, r, h, e, has_wl, rec_g
 
-    away_name, away_r, away_h, away_e, away_wl = parse_row(rows[1])
-    home_name, home_r, home_h, home_e, home_wl = parse_row(rows[2])
-    return away_name, home_name, away_r, home_r, away_h, home_h, away_e, home_e, innings, (away_wl or home_wl)
+    away_name, away_r, away_h, away_e, away_wl, away_rg = parse_row(rows[1])
+    home_name, home_r, home_h, home_e, home_wl, home_rg = parse_row(rows[2])
+    has_wl = away_wl or home_wl
+    rec_vals = [v for v in (away_rg, home_rg) if v is not None]
+    box_rec_games: Optional[int] = max(rec_vals) if rec_vals else 0
+    return (
+        away_name,
+        home_name,
+        away_r,
+        home_r,
+        away_h,
+        home_h,
+        away_e,
+        home_e,
+        innings,
+        has_wl,
+        box_rec_games,
+    )
 
 
 def _parse_batting_table(table_html: str, notes_html: str) -> List[BatterLine]:
@@ -380,6 +406,7 @@ def parse_box_score_file(path: Path) -> Optional[ParsedBoxScore]:
         home_e,
         innings,
         has_wl,
+        box_record_games,
     ) = _parse_linescore(raw)
 
     sortable_tables = RE_DATA_TABLE.findall(raw)
@@ -412,20 +439,77 @@ def parse_box_score_file(path: Path) -> Optional[ParsedBoxScore]:
     if m_att:
         attendance = _safe_int(m_att.group(1))
 
-    # Detect Spring Training / All-Star / Future Stars exhibition games
+    # Detect Spring Training / Preseason / All-Star / Future Stars exhibition games
+    # using multiple signals: ballpark, team names, title/header text, and linescore W-L record.
     bp_low = ballpark.lower()
     teams_low = f"{away_name} {home_name}".lower()
+    header_text = _clean_text(raw[:4000])
+    header_low = header_text.lower()
+    league_tag = f"{league_abbr} {league_name}".upper()
+    is_mlb_or_kbo = ("MLB" in league_tag) or ("MAJOR LEAGUE" in league_tag) or ("KBO" in league_tag)
     month_str = game_date[5:7] if len(game_date) >= 7 else ""
+
+    has_exhibition_header = bool(
+        re.search(
+            r"\b(?:spring\s*training|pre-?season|exhibition|all-?star\s*game|futures?\s*game|cactus\s*league|grapefruit\s*league)\b|"
+            r"시범경기|스프링\s*트레이닝|프리시즌|연습경기|평가전|친선경기|올스타전|올스타\s*게임|퓨처스\s*올스타",
+            header_low,
+            re.IGNORECASE,
+        )
+    )
+    has_exhibition_ballpark = any(
+        kw in bp_low
+        for kw in ("spring", "시범경기", "스프링", "exhibition", "cactus", "grapefruit", "훈련장", "캠프")
+    )
+    has_exhibition_team = any(
+        kw in teams_low
+        for kw in (
+            "all-star",
+            "all star",
+            "future star",
+            "futures",
+            "올스타",
+            "퓨처스",
+            "미래의 스타",
+            "미래의 별",
+        )
+    )
+    # In MLB/KBO, February games are always Spring Training / exhibition;
+    # Jan-Mar games without a regular-season W-L record are also Spring Training / exhibition;
+    # July games without W-L between non-standard All-Star squads (e.g. Dream vs Nanum / AL vs NL) are All-Star exhibitions.
+    is_allstar_squad_pair = (
+        not has_wl
+        and month_str == "07"
+        and (
+            ("dream" in teams_low and "nanum" in teams_low)
+            or ("드림" in teams_low and "나눔" in teams_low)
+            or ("american" in teams_low and "national" in teams_low)
+            or ("아메리칸" in teams_low and "내셔널" in teams_low)
+        )
+    )
     is_exhibition = (
-        ("spring" in bp_low)
-        or ("시범경기" in bp_low)
-        or ("all-star" in teams_low)
-        or ("future star" in teams_low)
-        or ("올스타" in teams_low)
-        or ("퓨처스" in teams_low)
-        or ("미래의 스타" in teams_low)
-        or ("미래의 별" in teams_low)
-        or ((not has_wl) and month_str in ("02", "03"))
+        has_exhibition_header
+        or has_exhibition_ballpark
+        or has_exhibition_team
+        or is_allstar_squad_pair
+        or ((not has_wl) and month_str in ("01", "02", "03"))
+        or (is_mlb_or_kbo and month_str == "02")
+    )
+
+    # Detect explicit Postseason / Playoff markers in box score title or header
+    box_is_playoff = (
+        1
+        if (
+            not is_exhibition
+            and re.search(
+                r"\b(?:postseason|playoffs?|wild\s*card|division\s*series|championship\s*series|"
+                r"world\s*series|korean\s*series|alds|nlds|alcs|nlcs|alwc|nlwc)\b|"
+                r"포스트시즌|플레이오프|준플레이오프|와일드카드|한국\s*시리즈|월드\s*시리즈|디비전\s*시리즈|챔피언십\s*시리즈",
+                header_low,
+                re.IGNORECASE,
+            )
+        )
+        else 0
     )
 
     return ParsedBoxScore(
@@ -452,6 +536,8 @@ def parse_box_score_file(path: Path) -> Optional[ParsedBoxScore]:
         potg_name=potg_name,
         box_file=path.name,
         is_exhibition=is_exhibition,
+        box_record_games=box_record_games,
+        box_is_playoff=box_is_playoff,
         away_batting=away_batting,
         home_batting=home_batting,
         away_pitching=away_pitching,

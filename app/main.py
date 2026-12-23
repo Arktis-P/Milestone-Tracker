@@ -4439,15 +4439,33 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
             d["opponent_name"] = loc_t(d["opponent_name"])
             feats.append(d)
 
-        events = [
-            dict(r)
-            for r in conn.execute(
-                """SELECT * FROM league_events
-                   WHERE save_id = ? AND (primary_player_id = ? OR player_ids_json LIKE ?)
-                   ORDER BY message_id DESC LIMIT 60""",
-                (sid, player_id, f"%{player_id}%"),
+        events = []
+        seen_ev_sigs = set()
+        for r in conn.execute(
+            """SELECT * FROM league_events
+               WHERE save_id = ? AND (primary_player_id = ? OR player_ids_json LIKE ?)
+               ORDER BY message_id DESC LIMIT 120""",
+            (sid, player_id, f"%{player_id}%"),
+        ):
+            if r["primary_player_id"] != player_id:
+                try:
+                    pids = json.loads(r["player_ids_json"] or "[]")
+                    if player_id not in pids:
+                        continue
+                except (ValueError, TypeError):
+                    continue
+            ev_sig = (
+                r["event_type"] or "",
+                r["event_date"] or "",
+                r["title"] or "",
+                (r["body"] or "")[:120],
             )
-        ]
+            if ev_sig in seen_ev_sigs:
+                continue
+            seen_ev_sigs.add(ev_sig)
+            events.append(dict(r))
+            if len(events) >= 60:
+                break
 
         ps_bat_seasons = []
         for r in conn.execute(
