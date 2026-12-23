@@ -1131,13 +1131,16 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
         existing_msg_ids: Set[int] = set()
         existing_sigs_by_raw_mid: Dict[int, Set[Tuple[str, str]]] = defaultdict(set)
         existing_event_sigs: Set[Tuple[str, str, str, str]] = set()
+        existing_season_tb_sigs: Set[Tuple[int, str, str]] = set()
         for r in conn.execute(
-            "SELECT message_id, event_type, event_date, title, substr(COALESCE(body, ''), 1, 120) AS bhead FROM league_events WHERE save_id = ?",
+            "SELECT message_id, event_type, event_date, season, title, substr(COALESCE(body, ''), 1, 120) AS bhead FROM league_events WHERE save_id = ?",
             (save_id,),
         ):
             mid_val = int(r["message_id"])
             title_s = r["title"] or ""
             bhead_s = r["bhead"] or ""
+            ev_dt_s = r["event_date"] or ""
+            season_v = int(r["season"]) if r["season"] else (int(ev_dt_s[:4]) if len(ev_dt_s) >= 4 and ev_dt_s[:4].isdigit() else 0)
             sig_tb = (title_s, bhead_s)
             existing_msg_ids.add(mid_val)
             # Index by exact message_id (handles raw_mid >= 100,000 directly!)
@@ -1147,7 +1150,8 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 existing_sigs_by_raw_mid[mid_val % 1_000_000].add(sig_tb)
             elif mid_val >= 190_000_000:
                 existing_sigs_by_raw_mid[mid_val % 100_000].add(sig_tb)
-            existing_event_sigs.add((r["event_type"] or "", r["event_date"] or "", title_s, bhead_s))
+            existing_event_sigs.add((r["event_type"] or "", ev_dt_s, title_s, bhead_s))
+            existing_season_tb_sigs.add((season_v, title_s, bhead_s if bhead_s else ev_dt_s))
         tracked_leagues_map = {
             r["league_id"]: r["tracked"]
             for r in conn.execute("SELECT league_id, tracked FROM leagues WHERE save_id = ?", (save_id,))
@@ -1626,17 +1630,26 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 if _is_blocked_by_rollback_cutoff(pm.event_date, msg_mtime, cutoff_date, cutoff_inclusive, cutoff_mtime):
                     continue
                 # Post-parse content-based deduplication: prevents duplicates even when
-                # raw_mid >= 100,000, peek text differed, or OOTP wrote duplicate news files.
-                pm_tb_sig = (pm.title, pm.clean_body[:120])
-                pm_ev_sig = (pm.event_type, pm.event_date or "", pm.title, pm.clean_body[:120])
-                if (known_sigs and pm_tb_sig in known_sigs) or (pm_ev_sig in existing_event_sigs):
+                # raw_mid >= 100,000, peek text differed, interpolated event_date shifted,
+                # event_type was normalized after insert, or OOTP wrote duplicate news files.
+                pm_bhead = pm.clean_body[:120]
+                pm_ev_dt = pm.event_date or ""
+                pm_season_v = int(pm.season) if pm.season else (int(pm_ev_dt[:4]) if len(pm_ev_dt) >= 4 and pm_ev_dt[:4].isdigit() else 0)
+                pm_tb_sig = (pm.title, pm_bhead)
+                pm_ev_sig = (pm.event_type, pm_ev_dt, pm.title, pm_bhead)
+                pm_season_tb_sig = (pm_season_v, pm.title, pm_bhead if pm_bhead else pm_ev_dt)
+                if (
+                    (known_sigs and pm_tb_sig in known_sigs)
+                    or (pm_ev_sig in existing_event_sigs)
+                    or (pm_season_tb_sig in existing_season_tb_sigs)
+                ):
                     _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
                     continue
                 # Avoid colliding with an older season's event that used the same file number
                 stored_mid = raw_mid
                 if stored_mid in existing_msg_ids:
                     base_yr = pm.season or 2026
-                    stride = 1_000_000 if raw_mid >= 100_000 else 1_000_000
+                    stride = 1_000_000
                     stored_mid = base_yr * stride + raw_mid
                     while stored_mid in existing_msg_ids:
                         stored_mid += stride
@@ -1644,6 +1657,7 @@ def sync_save(save_id: int, include_all_leagues: bool = False) -> Dict[str, Any]
                 existing_msg_ids.add(stored_mid)
                 existing_sigs_by_raw_mid[raw_mid].add(pm_tb_sig)
                 existing_event_sigs.add(pm_ev_sig)
+                existing_season_tb_sigs.add(pm_season_tb_sig)
                 _SKIPPED_MSG_MTIME_CACHE[(save_id, entry.name)] = msg_mtime
                 parsed_msgs.append(pm)
 
@@ -2461,7 +2475,10 @@ FIP_CONSTANT = 3.10
 def deduplicate_league_events(conn: sqlite3.Connection, save_id: Optional[int] = None) -> int:
     """
     Removes duplicate rows in `league_events` sharing the same
-    (save_id, event_type, event_date, title, body[:120]), keeping the earliest row (MIN(id)).
+    (save_id, season, title, body[:120] or event_date when body is empty),
+    keeping the earliest row (MIN(id)). This also cleans duplicates whose
+    interpolated `event_date` shifted slightly or whose `event_type` was
+    normalized after insertion.
     Returns the number of deleted duplicate rows.
     """
     if save_id is not None:
@@ -2472,7 +2489,10 @@ def deduplicate_league_events(conn: sqlite3.Connection, save_id: Optional[int] =
                      SELECT MIN(id)
                      FROM league_events
                      WHERE save_id = ?
-                     GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+                     GROUP BY save_id,
+                              COALESCE(season, CAST(substr(COALESCE(event_date, ''), 1, 4) AS INTEGER), 0),
+                              COALESCE(title, ''),
+                              CASE WHEN COALESCE(body, '') = '' THEN COALESCE(event_date, '') ELSE substr(body, 1, 120) END
                  )""",
             (save_id, save_id),
         )
@@ -2482,7 +2502,10 @@ def deduplicate_league_events(conn: sqlite3.Connection, save_id: Optional[int] =
                WHERE id NOT IN (
                    SELECT MIN(id)
                    FROM league_events
-                   GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+                   GROUP BY save_id,
+                            COALESCE(season, CAST(substr(COALESCE(event_date, ''), 1, 4) AS INTEGER), 0),
+                            COALESCE(title, ''),
+                            CASE WHEN COALESCE(body, '') = '' THEN COALESCE(event_date, '') ELSE substr(body, 1, 120) END
                )"""
         )
     return cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
@@ -2612,6 +2635,12 @@ def _infer_league_season_schedules(
         lid, season = k
         abbr = league_abbrs.get(lid, "")
         default_sched = 144 if "KBO" in abbr else 162
+        # Filter out stray exhibition/All-Star teams (e.g. 1-game teams) when real teams played 40+ games
+        if any(g >= 40 for g in tg_map.values()):
+            real_tg = {t: g for t, g in tg_map.items() if g >= 20}
+            if len(real_tg) >= 4:
+                tg_map = real_tg
+
         n_teams = len(tg_map)
         counts = sorted(tg_map.values())
         max_g = counts[-1] if counts else 0
@@ -2633,7 +2662,7 @@ def _infer_league_season_schedules(
             }
             continue
 
-        last_dts = team_last_dt[k]
+        last_dts = {t: team_last_dt[k][t] for t in tg_map}
         season_max_dt = max(last_dts.values()) if last_dts else ""
         bottom_half = counts[: max(1, n_teams // 2)]
         bottom_max_g = bottom_half[-1]
@@ -2646,8 +2675,9 @@ def _infer_league_season_schedules(
 
         def _pick_stopped_sched(vals: List[int]) -> int:
             freq = Counter(vals)
-            repeated = [v for v, c in freq.items() if c >= 2]
-            return max(repeated) if repeated else max(vals)
+            # Pick the most frequent game count (the non-playoff cluster);
+            # break ties by smaller game count (non-playoff < eliminated playoff teams).
+            return min(freq.items(), key=lambda kv: (-kv[1], kv[0]))[0]
 
         # 1. Explicit CSV schedule_length for this season year
         if csv_confirmed:
@@ -2789,8 +2819,6 @@ def _mark_postseason_games(
 
         if box_is_po == 1:
             is_ps = 1
-        elif box_rec_g is not None and box_rec_g >= 20:
-            is_ps = 0
         elif (
             box_rec_g is not None
             and box_rec_g <= 7

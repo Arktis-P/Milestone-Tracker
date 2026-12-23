@@ -911,13 +911,17 @@ def init_db(db_path: Path = DB_PATH) -> None:
         conn.execute("UPDATE localization_names SET source = 'manual' WHERE is_manual = 1 AND source != 'manual'")
         conn.execute("UPDATE localization_names SET first_seen_at = updated_at WHERE first_seen_at IS NULL AND updated_at IS NOT NULL")
 
-        # Clean up any duplicate league_events rows caused by message_id >= 100000 modulo mismatch
+        # Clean up any duplicate league_events rows (handles message_id >= 100000,
+        # interpolated event_date drift, and post-insert event_type normalization)
         conn.execute(
             """DELETE FROM league_events
                WHERE id NOT IN (
                    SELECT MIN(id)
                    FROM league_events
-                   GROUP BY save_id, event_type, COALESCE(event_date, ''), COALESCE(title, ''), substr(COALESCE(body, ''), 1, 120)
+                   GROUP BY save_id,
+                            COALESCE(season, CAST(substr(COALESCE(event_date, ''), 1, 4) AS INTEGER), 0),
+                            COALESCE(title, ''),
+                            CASE WHEN COALESCE(body, '') = '' THEN COALESCE(event_date, '') ELSE substr(body, 1, 120) END
                )"""
         )
 

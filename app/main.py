@@ -317,6 +317,29 @@ def _event_matches_watchlist(ev_dict: Dict[str, Any], watch_ids: set) -> bool:
     return False
 
 
+def _event_matches_team(
+    ev_dict: Dict[str, Any],
+    team_id: int,
+    filter_team_en: Optional[str] = None,
+) -> bool:
+    if not team_id:
+        return True
+    ptid = ev_dict.get("primary_team_id")
+    if ptid is not None and int(ptid) == int(team_id):
+        return True
+    tjson = ev_dict.get("team_ids_json")
+    if tjson:
+        try:
+            tids = json.loads(tjson)
+            if isinstance(tids, list) and any(int(x) == int(team_id) for x in tids if x is not None):
+                return True
+        except Exception:
+            pass
+    if filter_team_en and filter_team_en.lower() in (ev_dict.get("body") or "").lower():
+        return True
+    return False
+
+
 def _event_watch_sql(watch_ids: List[int], prefix: str = "e.") -> tuple[str, List[Any]]:
     """Builds an OR-able SQL clause matching league_events for any watched player_id."""
     if not watch_ids:
@@ -1787,6 +1810,10 @@ def api_milestones_unified(
                 et = d["event_type"]
                 if is_fluff_event(d.get("title", ""), d.get("body", "")):
                     continue
+                if team_id and not watched_only:
+                    ev_has_watch_pre = _event_matches_watchlist(d, watch_ids)
+                    if not ev_has_watch_pre and not _event_matches_team(d, team_id, filter_team_en):
+                        continue
 
                 parsed_list: List[Dict[str, Any]] = []
                 if et == "trade":
@@ -2403,8 +2430,8 @@ def api_events(
             sql += " AND (e.title LIKE ? OR e.body LIKE ?)"
             like = f"%{q}%"
             params.extend([like, like])
-        sql += " ORDER BY e.message_id DESC LIMIT ?"
-        params.append(limit * 2 if (notable_only or watched_only) else limit)
+        sql += " ORDER BY COALESCE(e.event_date, '') DESC, e.message_id DESC LIMIT ?"
+        params.append(limit * 3 if (notable_only or watched_only or team_id) else limit)
         rows = []
         for r in conn.execute(sql, params):
             d = dict(r)
@@ -2413,6 +2440,8 @@ def api_events(
             is_w = _event_matches_watchlist(d, watch_ids)
             if watched_only and not is_w:
                 continue
+            if team_id and not watched_only and not is_w and not _event_matches_team(d, team_id):
+                continue
             d["is_watched"] = is_w
             d["team_name"] = loc_t(d["team_name"])
             d["player_name"] = loc_p(d["player_name"], d.get("primary_player_id"))
@@ -2420,26 +2449,46 @@ def api_events(
             if len(rows) >= limit:
                 break
 
-        tc_sql = "SELECT event_type, COUNT(*) AS cnt FROM league_events WHERE save_id = ?"
-        tc_params: List[Any] = [sid]
-        if league_id:
-            tc_sql += " AND league_id = ?"; tc_params.append(league_id)
-        if watched_only:
-            if not watch_list:
-                tc_sql += " AND 0=1"
-            else:
-                w_sql, w_params = _event_watch_sql(watch_list, "")
-                tc_sql += f" AND {w_sql}"; tc_params.extend(w_params)
-        elif team_id:
-            if watch_list:
-                w_sql, w_params = _event_watch_sql(watch_list, "")
-                tc_sql += f" AND (primary_team_id = ? OR team_ids_json LIKE ? OR {w_sql})"
-                tc_params.extend([team_id, f"%{team_id}%"]); tc_params.extend(w_params)
-            else:
-                tc_sql += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"
-                tc_params.extend([team_id, f"%{team_id}%"])
-        tc_sql += " GROUP BY event_type ORDER BY cnt DESC"
-        type_counts = [dict(r) for r in conn.execute(tc_sql, tc_params)]
+        if watched_only or team_id:
+            tc_sql = "SELECT event_type, primary_player_id, primary_team_id, player_ids_json, team_ids_json FROM league_events WHERE save_id = ?"
+            tc_params: List[Any] = [sid]
+            if league_id:
+                tc_sql += " AND league_id = ?"; tc_params.append(league_id)
+            if watched_only:
+                if not watch_list:
+                    tc_sql += " AND 0=1"
+                else:
+                    w_sql, w_params = _event_watch_sql(watch_list, "")
+                    tc_sql += f" AND {w_sql}"; tc_params.extend(w_params)
+            elif team_id:
+                if watch_list:
+                    w_sql, w_params = _event_watch_sql(watch_list, "")
+                    tc_sql += f" AND (primary_team_id = ? OR team_ids_json LIKE ? OR {w_sql})"
+                    tc_params.extend([team_id, f"%{team_id}%"]); tc_params.extend(w_params)
+                else:
+                    tc_sql += " AND (primary_team_id = ? OR team_ids_json LIKE ?)"
+                    tc_params.extend([team_id, f"%{team_id}%"])
+            tc_map: Dict[str, int] = {}
+            for tr in conn.execute(tc_sql, tc_params):
+                td = dict(tr)
+                is_w = _event_matches_watchlist(td, watch_ids)
+                if watched_only and not is_w:
+                    continue
+                if team_id and not watched_only and not is_w and not _event_matches_team(td, team_id):
+                    continue
+                et_k = td["event_type"]
+                tc_map[et_k] = tc_map.get(et_k, 0) + 1
+            type_counts = [
+                {"event_type": k, "cnt": v}
+                for k, v in sorted(tc_map.items(), key=lambda x: -x[1])
+            ]
+        else:
+            tc_sql = "SELECT event_type, COUNT(*) AS cnt FROM league_events WHERE save_id = ?"
+            tc_params = [sid]
+            if league_id:
+                tc_sql += " AND league_id = ?"; tc_params.append(league_id)
+            tc_sql += " GROUP BY event_type ORDER BY cnt DESC"
+            type_counts = [dict(r) for r in conn.execute(tc_sql, tc_params)]
     return {"events": rows, "type_counts": type_counts}
 
 
@@ -4444,7 +4493,7 @@ def api_player_detail(player_id: int, league_id: Optional[int] = None):
         for r in conn.execute(
             """SELECT * FROM league_events
                WHERE save_id = ? AND (primary_player_id = ? OR player_ids_json LIKE ?)
-               ORDER BY message_id DESC LIMIT 120""",
+               ORDER BY COALESCE(event_date, '') DESC, message_id DESC LIMIT 120""",
             (sid, player_id, f"%{player_id}%"),
         ):
             if r["primary_player_id"] != player_id:

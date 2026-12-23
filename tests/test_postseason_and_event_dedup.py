@@ -388,6 +388,60 @@ class TestPostseasonAndEventDedup(unittest.TestCase):
                 1,
             )
 
+    def test_dedup_handles_date_drift_type_normalization_team_exact_match_and_date_order(self):
+        from fastapi.testclient import TestClient
+        from app import main
+
+        with mock.patch.object(main, "get_conn", side_effect=lambda *a, **kw: database.get_conn(self.db_path)):
+            with database.get_conn() as conn:
+                # 1) Same season/title/body duplicate with shifted interpolated date & normalized event_type
+                conn.execute(
+                    """INSERT INTO league_events (
+                         save_id, message_id, event_type, title, body, event_date, season,
+                         league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
+                       ) VALUES (1, 1001, 'award', 'KBO 최고 수비수 발표',
+                                 '키움 히어로즈 원연우가 최고의 수비수로 선정되었습니다.', '2039-11-10', 2039,
+                                 100, 1001, 1, '[1001]', '[1]')"""
+                )
+                conn.execute(
+                    """INSERT INTO league_events (
+                         save_id, message_id, event_type, title, body, event_date, season,
+                         league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
+                       ) VALUES (1, 2039001001, 'championship', 'KBO 최고 수비수 발표',
+                                 '키움 히어로즈 원연우가 최고의 수비수로 선정되었습니다.', '2039-11-12', 2039,
+                                 100, 1001, 1, '[1001]', '[1]')"""
+                )
+                # 2) Older event with HUGE synthetic message_id vs newer event with normal message_id
+                conn.execute(
+                    """INSERT INTO league_events (
+                         save_id, message_id, event_type, title, body, event_date, season,
+                         league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
+                       ) VALUES (1, 2038999999, 'trade', '2038 트레이드',
+                                 '2038년 트레이드 내용', '2038-07-01', 2038,
+                                 100, 1001, 1, '[1001]', '[1]')"""
+                )
+                # 3) Event belonging to team 10 (must NOT match team_id=1 via LIKE '%1%')
+                conn.execute(
+                    """INSERT INTO league_events (
+                         save_id, message_id, event_type, title, body, event_date, season,
+                         league_id, primary_player_id, primary_team_id, player_ids_json, team_ids_json
+                       ) VALUES (1, 1002, 'signing', 'Team 10 FA 영입',
+                                 '10번 팀 FA 계약', '2039-12-01', 2039,
+                                 100, 9999, 10, '[9999]', '[10]')"""
+                )
+                deleted = tracker.deduplicate_league_events(conn, save_id=1)
+                self.assertEqual(deleted, 1)
+
+            client = TestClient(main.app)
+            resp = client.get("/api/events?team_id=1")
+            self.assertEqual(resp.status_code, 200)
+            payload = resp.json()
+            titles = [e["title"] for e in payload["events"]]
+            # Team 10 event must be excluded, and 2039-11-10 must appear BEFORE 2038-07-01 despite smaller message_id
+            self.assertEqual(titles, ["KBO 최고 수비수 발표", "2038 트레이드"])
+            tc_map = {tc["event_type"]: tc["cnt"] for tc in payload["type_counts"]}
+            self.assertEqual(tc_map, {"award": 1, "trade": 1})
+
 
 if __name__ == "__main__":
     unittest.main()
