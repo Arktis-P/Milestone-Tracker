@@ -3,8 +3,8 @@
 1 ICON "launcher_native_compat.ico"
 
 VS_VERSION_INFO VERSIONINFO
-FILEVERSION 0,2,0,1
-PRODUCTVERSION 0,2,0,1
+FILEVERSION 0,2,0,2
+PRODUCTVERSION 0,2,0,2
 FILEFLAGSMASK 0x3fL
 FILEFLAGS 0x0L
 FILEOS VOS_NT_WINDOWS32
@@ -17,11 +17,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "Arktis-P"
             VALUE "FileDescription", "OOTP 27 Milestone Tracker"
-            VALUE "FileVersion", "0.2.0.1"
+            VALUE "FileVersion", "0.2.0.2"
             VALUE "InternalName", "Milestone Tracker"
             VALUE "OriginalFilename", "Milestone Tracker.exe"
             VALUE "ProductName", "OOTP 27 Milestone Tracker"
-            VALUE "ProductVersion", "0.2.0.1"
+            VALUE "ProductVersion", "0.2.0.2"
         END
     END
     BLOCK "VarFileInfo"
